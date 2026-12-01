@@ -2,7 +2,7 @@
 	"name": "worktree-sidebar",
 	"displayName": "Worktrees",
 	"description": "Browse and manage local Git worktrees in one VS Code window.",
-	"version": "0.3.6",
+	"version": "0.3.7",
 	"publisher": "local-worktrees",
 	"icon": "assets/icons/extension-icon.png",
 	"license": "MIT",
@@ -121,6 +121,11 @@
 				"category": "Worktrees"
 			},
 			{
+				"command": "worktreeSidebar.revealFile",
+				"title": "Reveal in Worktree File Tree",
+				"category": "Worktrees"
+			},
+			{
 				"command": "worktreeSidebar.copy",
 				"title": "Copy Path",
 				"category": "Worktrees"
@@ -222,6 +227,13 @@
 			}
 		],
 		"menus": {
+			"editor/title/context": [
+				{
+					"command": "worktreeSidebar.revealFile",
+					"when": "resourceScheme == file",
+					"group": "2_files@2"
+				}
+			],
 			"view/title": [
 				{
 					"command": "worktreeSidebar.create",

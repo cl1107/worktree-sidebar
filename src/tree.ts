@@ -217,6 +217,30 @@ export class WorktreeTree implements vscode.TreeDataProvider<Node>, vscode.Dispo
 			.sort((a, b) => b.location.length - a.location.length)[0];
 	}
 
+	async resolveFileNode(uri: vscode.Uri): Promise<FileNode> {
+		await this.loading;
+		const location = await canonical(path.dirname(uri.fsPath));
+		const worktree = this.activeWorktree(location);
+		if (!worktree) {
+			throw new Error('This file is outside the worktrees shown in the Worktrees sidebar.');
+		}
+
+		const relative = path.relative(worktree.location, path.join(location, path.basename(uri.fsPath)));
+		let node: WorktreeNode | FileNode = worktree;
+		for (const name of relative.split(path.sep)) {
+			const children: Node[] = await this.getChildren(node);
+			const child = children.find(item => 'uri' in item && path.basename(item.uri.fsPath) === name);
+			if (child?.kind !== 'directory' && child?.kind !== 'file') {
+				throw new Error('This file is hidden or unavailable in the Worktree File Tree.');
+			}
+			node = child;
+		}
+		if (node.kind !== 'file') {
+			throw new Error('This file is hidden or unavailable in the Worktree File Tree.');
+		}
+		return node;
+	}
+
 	async getChildren(node?: Node): Promise<Node[]> {
 		if (!node) {
 			await this.loading;

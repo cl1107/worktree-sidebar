@@ -18,7 +18,7 @@ async function until(predicate, message) {
 exports.run = async () => {
 	const root = process.env.WORKTREE_TEST_ROOT;
 	const extension = vscode.extensions.getExtension('local-worktrees.worktree-sidebar');
-	const { tree } = await extension.activate();
+	const { tree, view } = await extension.activate();
 	const errors = [];
 	const original = {};
 	for (const name of ['showQuickPick', 'showInputBox', 'showWarningMessage', 'showInformationMessage', 'showErrorMessage', 'createQuickPick']) {
@@ -58,6 +58,29 @@ exports.run = async () => {
 		assert.equal(documents[0].fileName.endsWith('/A 中文/same.md'), true);
 		assert.equal(documents[1].fileName.endsWith('/B branch/same.md'), true);
 		mark('Native editor opened and independently saved two same-name TreeItem URIs');
+
+		const nestedRoot = path.join(root, 'main', 'nested directory');
+		const nested = vscode.Uri.file(path.join(nestedRoot, 'deeper', 'same.md'));
+		await fs.mkdir(path.dirname(nested.fsPath), { recursive: true });
+		await fs.writeFile(nested.fsPath, 'nested\n');
+		try {
+			await vscode.window.showTextDocument(nested);
+			await vscode.window.showTextDocument(documents[1]);
+			await run('revealFile', nested);
+			assert.equal(view.visible, true);
+			assert.equal(view.selection[0]?.uri.fsPath, nested.fsPath);
+			await run('revealFile', documents[0].uri);
+			assert.equal(view.selection[0]?.uri.fsPath, documents[0].uri.fsPath);
+			await run('revealFile', undefined);
+			assert.equal(view.selection[0]?.uri.fsPath, documents[1].uri.fsPath);
+			await run('revealFile', vscode.Uri.file(path.join(root, 'test.code-workspace')));
+			assert.match(errors.pop(), /outside the worktrees/);
+			await run('revealFile', vscode.Uri.file(path.join(root, 'A 中文', '.git')));
+			assert.match(errors.pop(), /hidden or unavailable/);
+		} finally {
+			await fs.rm(nestedRoot, { recursive: true });
+		}
+		mark('Reveal selected a nested file outside the workspace folders and distinguished same-name files by URI');
 
 		const watched = node('A 中文');
 		tree.expand(watched);

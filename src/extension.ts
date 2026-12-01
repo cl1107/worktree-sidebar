@@ -49,10 +49,10 @@ export async function activate(context: vscode.ExtensionContext) {
 		}),
 	);
 
-	function register(name: string, action: (node?: Node) => unknown) {
-		context.subscriptions.push(vscode.commands.registerCommand('worktreeSidebar.' + name, async node => {
+	function register<T = Node>(name: string, action: (argument?: T) => unknown) {
+		context.subscriptions.push(vscode.commands.registerCommand('worktreeSidebar.' + name, async (argument?: T) => {
 			try {
-				return await action(node);
+				return await action(argument);
 			} catch (error) {
 				log.error(String(error));
 				if (await vscode.window.showErrorMessage(error instanceof Error ? error.message : String(error), 'Show Log') === 'Show Log') {
@@ -135,6 +135,14 @@ export async function activate(context: vscode.ExtensionContext) {
 
 	register('refresh', () => tree.refresh());
 	register('log', () => log.show());
+	register<unknown>('revealFile', async argument => {
+		const uri = argument ?? vscode.window.activeTextEditor?.document.uri;
+		if (!(uri instanceof vscode.Uri) || uri.scheme !== 'file') {
+			throw new Error('Select a local file to reveal in the Worktree File Tree.');
+		}
+		const file = await tree.resolveFileNode(uri);
+		await view.reveal(file, { select: true, focus: true });
+	});
 	register('create', async node => {
 		const repoNode = await pickRepo(node);
 		if (!repoNode) {
@@ -659,5 +667,5 @@ export async function activate(context: vscode.ExtensionContext) {
 		}
 	}
 	await tree.refresh();
-	return { tree };
+	return { tree, view };
 }
