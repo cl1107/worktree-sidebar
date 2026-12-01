@@ -1,0 +1,470 @@
+{
+	"name": "worktree-sidebar",
+	"displayName": "Worktrees",
+	"description": "Browse and manage local Git worktrees in one VS Code window.",
+	"version": "0.3.6",
+	"publisher": "local-worktrees",
+	"icon": "assets/icons/extension-icon.png",
+	"license": "MIT",
+	"engines": {
+		"vscode": "^1.95.0"
+	},
+	"categories": [
+		"SCM Providers"
+	],
+	"main": "./out/extension.js",
+	"extensionKind": [
+		"workspace"
+	],
+	"capabilities": {
+		"untrustedWorkspaces": {
+			"supported": false
+		},
+		"virtualWorkspaces": {
+			"supported": false
+		}
+	},
+	"scripts": {
+		"build": "tsc -p .",
+		"test": "npm run build && node --test test/git.test.cjs",
+		"vscode:prepublish": "npm run build",
+		"package": "vsce package --allow-missing-repository"
+	},
+	"devDependencies": {
+		"@types/node": "^22.0.0",
+		"@types/vscode": "~1.95.0",
+		"@vscode/vsce": "^3.0.0",
+		"typescript": "~5.9.0"
+	},
+	"contributes": {
+		"viewsContainers": {
+			"activitybar": [
+				{
+					"id": "worktreeSidebar",
+					"title": "Worktrees",
+					"icon": "media/worktrees.svg"
+				}
+			]
+		},
+		"views": {
+			"worktreeSidebar": [
+				{
+					"id": "worktreeSidebar.tree",
+					"name": "Worktrees"
+				}
+			]
+		},
+		"viewsWelcome": [
+			{
+				"view": "worktreeSidebar.tree",
+				"contents": "Open a local Git repository or one of its worktrees.\n[Refresh](command:worktreeSidebar.refresh)"
+			}
+		],
+		"commands": [
+			{
+				"command": "worktreeSidebar.create",
+				"title": "New Worktree",
+				"category": "Worktrees",
+				"icon": "$(add)"
+			},
+			{
+				"command": "worktreeSidebar.refresh",
+				"title": "Refresh",
+				"category": "Worktrees",
+				"icon": "$(refresh)"
+			},
+			{
+				"command": "worktreeSidebar.cleanup",
+				"title": "Review Merged Worktrees",
+				"category": "Worktrees"
+			},
+			{
+				"command": "worktreeSidebar.terminal",
+				"title": "Open or Focus Terminal",
+				"category": "Worktrees",
+				"icon": "$(terminal)"
+			},
+			{
+				"command": "worktreeSidebar.agent",
+				"title": "Open or Focus Agent",
+				"category": "Worktrees",
+				"icon": "$(hubot)"
+			},
+			{
+				"command": "worktreeSidebar.newTerminal",
+				"title": "New Terminal",
+				"category": "Worktrees"
+			},
+			{
+				"command": "worktreeSidebar.newAgent",
+				"title": "Start New Agent Session",
+				"category": "Worktrees"
+			},
+			{
+				"command": "worktreeSidebar.folderTerminal",
+				"title": "Open Terminal Here",
+				"category": "Worktrees"
+			},
+			{
+				"command": "worktreeSidebar.newWindow",
+				"title": "Open in New Window",
+				"category": "Worktrees"
+			},
+			{
+				"command": "worktreeSidebar.addFolder",
+				"title": "Add to Current Workspace",
+				"category": "Worktrees"
+			},
+			{
+				"command": "worktreeSidebar.reveal",
+				"title": "Reveal in Finder",
+				"category": "Worktrees"
+			},
+			{
+				"command": "worktreeSidebar.copy",
+				"title": "Copy Path",
+				"category": "Worktrees"
+			},
+			{
+				"command": "worktreeSidebar.lock",
+				"title": "Lock Worktree",
+				"category": "Worktrees"
+			},
+			{
+				"command": "worktreeSidebar.unlock",
+				"title": "Unlock Worktree",
+				"category": "Worktrees"
+			},
+			{
+				"command": "worktreeSidebar.remove",
+				"title": "Remove Worktree",
+				"category": "Worktrees"
+			},
+			{
+				"command": "worktreeSidebar.log",
+				"title": "Show Worktrees Log",
+				"category": "Worktrees"
+			},
+			{
+				"command": "worktreeSidebar.codex",
+				"title": "Open or Focus Codex",
+				"category": "Worktrees",
+				"icon": {
+					"light": "assets/icons/light/codex.svg",
+					"dark": "assets/icons/dark/codex.svg"
+				}
+			},
+			{
+				"command": "worktreeSidebar.grok",
+				"title": "Open or Focus Grok",
+				"category": "Worktrees",
+				"icon": {
+					"light": "assets/icons/light/grok.svg",
+					"dark": "assets/icons/dark/grok.svg"
+				}
+			},
+			{
+				"command": "worktreeSidebar.agy",
+				"title": "Open or Focus Antigravity",
+				"category": "Worktrees",
+				"icon": {
+					"light": "assets/icons/light/antigravity.svg",
+					"dark": "assets/icons/dark/antigravity.svg"
+				}
+			},
+			{
+				"command": "worktreeSidebar.copilot",
+				"title": "Open or Focus Copilot CLI",
+				"category": "Worktrees",
+				"icon": "$(copilot)"
+			},
+			{
+				"command": "worktreeSidebar.moreAgents",
+				"title": "Agent Sessions",
+				"category": "Worktrees",
+				"icon": "$(ellipsis)"
+			},
+			{
+				"command": "worktreeSidebar.pull",
+				"title": "Pull Worktree",
+				"category": "Worktrees",
+				"icon": "$(cloud-download)"
+			},
+			{
+				"command": "worktreeSidebar.push",
+				"title": "Push Worktree",
+				"category": "Worktrees",
+				"icon": "$(cloud-upload)"
+			},
+			{
+				"command": "worktreeSidebar.changes",
+				"title": "View Changes in Source Control",
+				"category": "Worktrees",
+				"icon": "$(source-control)"
+			},
+			{
+				"command": "worktreeSidebar.runTask",
+				"title": "Run Task in Worktree",
+				"category": "Worktrees",
+				"icon": "$(run)"
+			},
+			{
+				"command": "worktreeSidebar.moveChanges",
+				"title": "Move Changes to Worktree…",
+				"category": "Worktrees",
+				"icon": "$(arrow-swap)"
+			},
+			{
+				"command": "worktreeSidebar.findFile",
+				"title": "Find File in Worktree",
+				"category": "Worktrees",
+				"icon": "$(search)"
+			}
+		],
+		"menus": {
+			"view/title": [
+				{
+					"command": "worktreeSidebar.create",
+					"when": "view == worktreeSidebar.tree",
+					"group": "navigation@1"
+				},
+				{
+					"command": "worktreeSidebar.refresh",
+					"when": "view == worktreeSidebar.tree",
+					"group": "navigation@2"
+				},
+				{
+					"command": "worktreeSidebar.log",
+					"when": "view == worktreeSidebar.tree",
+					"group": "diagnostics"
+				}
+			],
+			"view/item/context": [
+				{
+					"command": "worktreeSidebar.create",
+					"when": "view == worktreeSidebar.tree && viewItem =~ /^repo/",
+					"group": "inline"
+				},
+				{
+					"command": "worktreeSidebar.cleanup",
+					"when": "view == worktreeSidebar.tree && viewItem =~ /^repo/",
+					"group": "management"
+				},
+				{
+					"command": "worktreeSidebar.findFile",
+					"when": "view == worktreeSidebar.tree && viewItem =~ /^worktreeAvailable/",
+					"group": "inline@0"
+				},
+				{
+					"command": "worktreeSidebar.terminal",
+					"when": "view == worktreeSidebar.tree && viewItem =~ /^worktreeAvailable/",
+					"group": "inline@1"
+				},
+				{
+					"command": "worktreeSidebar.codex",
+					"when": "view == worktreeSidebar.tree && viewItem =~ /^worktreeAvailable/",
+					"group": "inline@2"
+				},
+				{
+					"command": "worktreeSidebar.grok",
+					"when": "view == worktreeSidebar.tree && viewItem =~ /^worktreeAvailable/",
+					"group": "inline@3"
+				},
+				{
+					"command": "worktreeSidebar.agy",
+					"when": "view == worktreeSidebar.tree && viewItem =~ /^worktreeAvailable/",
+					"group": "inline@4"
+				},
+				{
+					"command": "worktreeSidebar.copilot",
+					"when": "view == worktreeSidebar.tree && viewItem =~ /^worktreeAvailable/",
+					"group": "inline@5"
+				},
+				{
+					"command": "worktreeSidebar.moreAgents",
+					"when": "view == worktreeSidebar.tree && viewItem =~ /^worktreeAvailable/",
+					"group": "inline@6"
+				},
+				{
+					"command": "worktreeSidebar.newTerminal",
+					"when": "view == worktreeSidebar.tree && viewItem =~ /^worktreeAvailable/",
+					"group": "terminal@1"
+				},
+				{
+					"command": "worktreeSidebar.newAgent",
+					"when": "view == worktreeSidebar.tree && viewItem =~ /^worktreeAvailable/",
+					"group": "terminal@2"
+				},
+				{
+					"command": "worktreeSidebar.newWindow",
+					"when": "view == worktreeSidebar.tree && viewItem =~ /^worktreeAvailable/",
+					"group": "location@0"
+				},
+				{
+					"command": "worktreeSidebar.addFolder",
+					"when": "view == worktreeSidebar.tree && viewItem =~ /^worktreeAvailable/",
+					"group": "location@1"
+				},
+				{
+					"command": "worktreeSidebar.reveal",
+					"when": "view == worktreeSidebar.tree && viewItem =~ /^worktreeAvailable/",
+					"group": "location@2"
+				},
+				{
+					"command": "worktreeSidebar.copy",
+					"when": "view == worktreeSidebar.tree && viewItem =~ /^worktree/",
+					"group": "location@4"
+				},
+				{
+					"command": "worktreeSidebar.lock",
+					"when": "view == worktreeSidebar.tree && viewItem =~ /^worktree.*LinkedUnlocked(?:Branch)?$/",
+					"group": "management@1"
+				},
+				{
+					"command": "worktreeSidebar.unlock",
+					"when": "view == worktreeSidebar.tree && viewItem =~ /^worktree.*LinkedLocked(?:Branch)?$/",
+					"group": "management@1"
+				},
+				{
+					"command": "worktreeSidebar.remove",
+					"when": "view == worktreeSidebar.tree && viewItem =~ /^worktreeAvailableLinked/",
+					"group": "management@2"
+				},
+				{
+					"command": "worktreeSidebar.folderTerminal",
+					"when": "view == worktreeSidebar.tree && viewItem =~ /^directory/",
+					"group": "terminal"
+				},
+				{
+					"command": "worktreeSidebar.pull",
+					"when": "view == worktreeSidebar.tree && viewItem =~ /^worktreeAvailable.*Branch$/",
+					"group": "git@1"
+				},
+				{
+					"command": "worktreeSidebar.push",
+					"when": "view == worktreeSidebar.tree && viewItem =~ /^worktreeAvailable.*Branch$/",
+					"group": "git@2"
+				},
+				{
+					"command": "worktreeSidebar.changes",
+					"when": "view == worktreeSidebar.tree && viewItem =~ /^worktreeAvailable/",
+					"group": "git@0"
+				},
+				{
+					"command": "worktreeSidebar.runTask",
+					"when": "view == worktreeSidebar.tree && viewItem =~ /^worktreeAvailable/",
+					"group": "terminal@3"
+				},
+				{
+					"command": "worktreeSidebar.moveChanges",
+					"when": "view == worktreeSidebar.tree && viewItem =~ /^worktreeAvailable/",
+					"group": "git@3"
+				}
+			],
+			"commandPalette": [
+				{
+					"command": "worktreeSidebar.folderTerminal",
+					"when": "false"
+				},
+				{
+					"command": "worktreeSidebar.lock",
+					"when": "false"
+				},
+				{
+					"command": "worktreeSidebar.unlock",
+					"when": "false"
+				}
+			]
+		},
+		"configuration": {
+			"title": "Worktrees",
+			"properties": {
+				"worktreeSidebar.hiddenNames": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					},
+					"default": [
+						".git",
+						"node_modules"
+					],
+					"scope": "application",
+					"description": "File or directory names to hide in the Worktrees view."
+				},
+				"worktreeSidebar.terminalLocation": {
+					"type": "string",
+					"enum": [
+						"panel",
+						"editor"
+					],
+					"default": "editor",
+					"scope": "application",
+					"description": "Where to open Worktrees terminals."
+				},
+				"worktreeSidebar.agentPresets": {
+					"type": "array",
+					"scope": "application",
+					"description": "CLI launch presets. Use an interactive shell for aliases such as agy.",
+					"items": {
+						"type": "object",
+						"required": [
+							"id",
+							"name",
+							"executable",
+							"args"
+						],
+						"additionalProperties": false,
+						"properties": {
+							"id": {
+								"type": "string"
+							},
+							"name": {
+								"type": "string"
+							},
+							"executable": {
+								"type": "string"
+							},
+							"args": {
+								"type": "array",
+								"items": {
+									"type": "string"
+								}
+							},
+							"interactiveShell": {
+								"type": "boolean",
+								"default": false
+							}
+						}
+					},
+					"default": [
+						{
+							"id": "codex",
+							"name": "Codex",
+							"executable": "codex",
+							"args": []
+						},
+						{
+							"id": "grok",
+							"name": "Grok",
+							"executable": "grok",
+							"args": []
+						},
+						{
+							"id": "agy",
+							"name": "Antigravity",
+							"executable": "agy",
+							"args": [],
+							"interactiveShell": true
+						},
+						{
+							"id": "copilot",
+							"name": "Copilot CLI",
+							"executable": "copilot",
+							"args": []
+						}
+					]
+				}
+			}
+		}
+	}
+}

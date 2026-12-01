@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="2.75 1.65 20.7 20.7" width="24" height="24" fill="none">
+  <g stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+    <!-- Git/worktree trunk -->
+    <path d="M6.5 4.5v15" />
+    <path d="M6.5 7.5h2.2c1.1 0 1.8-.3 2.6-1l1.2-1H13.5" />
+    <path d="M6.5 12h7" />
+    <path d="M6.5 16.5h2.2c1.1 0 1.8.3 2.6 1l1.2 1H13.5" />
+    <!-- Worktree panels -->
+    <rect x="13.5" y="3.5" width="6.5" height="4" rx="1.1" />
+    <rect x="13.5" y="10" width="6.5" height="4" rx="1.1" />
+    <rect x="13.5" y="16.5" width="6.5" height="4" rx="1.1" />
+    <!-- Nodes -->
+    <circle cx="6.5" cy="4.5" r="1.2" fill="currentColor" stroke="none" />
+    <circle cx="6.5" cy="12" r="1.2" fill="currentColor" stroke="none" />
+    <circle cx="6.5" cy="19.5" r="1.2" fill="currentColor" stroke="none" />
+  </g>
+</svg>

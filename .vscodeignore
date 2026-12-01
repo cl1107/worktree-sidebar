@@ -1,0 +1,8 @@
+src/**
+test/**
+tsconfig.json
+package-lock.json
+.gitignore
+*.vsix
+
+VERIFICATION.md
