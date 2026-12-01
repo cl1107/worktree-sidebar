@@ -132,7 +132,7 @@ export class Terminals implements vscode.Disposable {
 		const sessions = this.sessions(node).filter(([, info]) => !!info.agent);
 		const choices: SessionChoice[] = [];
 		if (editors.length) {
-			choices.push({ label: 'Open Codex Editors', kind: vscode.QuickPickItemKind.Separator });
+			choices.push({ label: 'Open Agent Editors', kind: vscode.QuickPickItemKind.Separator });
 			for (const editor of editors) {
 				choices.push({ label: editor.label, action: { type: 'focus', focus: editor.focus } });
 			}

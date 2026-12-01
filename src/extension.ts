@@ -1,6 +1,7 @@
 import * as path from 'node:path';
 import { realpath, stat } from 'node:fs/promises';
 import * as vscode from 'vscode';
+import { AgyGui } from './agyGui';
 import { CodexGui, useCodexGui } from './codexGui';
 import { available, canonical, contains, MoveEndpoint, OccupiedBranch, remotes, Repository, RepositoryQueue, syncBranch, syncTarget, Worktree } from './git';
 import { WorktreeTasks } from './worktreeActions';
@@ -25,11 +26,13 @@ type Target = { ref: string; commit: string };
 export async function activate(context: vscode.ExtensionContext) {
 	const log = vscode.window.createOutputChannel('Worktrees', { log: true });
 	const terminals = new Terminals(() => tree.changed.fire(undefined));
-	const codex: CodexGui = new CodexGui(context.extensionUri, String(context.extension.packageJSON.version), log, () => tree.changed.fire(undefined),
+	const version = String(context.extension.packageJSON.version);
+	const codex: CodexGui = new CodexGui(context.extensionUri, version, log, () => tree.changed.fire(undefined),
 		location => tree.activeWorktree(location)?.location);
+	const agy: AgyGui = new AgyGui(context.extensionUri, version, log, () => tree.changed.fire(undefined));
 	let gitApi: GitApi | undefined;
 	const tree = new WorktreeTree(log, node => terminals.count(node), () => gitApi?.repositories.map(repo => repo.rootUri) ?? [],
-		node => codex.count(node));
+		node => codex.count(node), node => agy.count(node));
 	const view = vscode.window.createTreeView('worktreeSidebar.tree', {
 		treeDataProvider: tree,
 		dragAndDropController: {
@@ -47,7 +50,7 @@ export async function activate(context: vscode.ExtensionContext) {
 			tree.scheduleStatus();
 		}
 	}, 15000);
-	context.subscriptions.push(log, terminals, codex, tree, view, tasks, new vscode.Disposable(() => clearInterval(statusPoll)),
+	context.subscriptions.push(log, terminals, codex, agy, tree, view, tasks, new vscode.Disposable(() => clearInterval(statusPoll)),
 		view.onDidChangeVisibility(event => { if (event.visible) { tree.scheduleStatus(); } }),
 		vscode.workspace.onDidSaveTextDocument(() => tree.scheduleStatus()),
 		vscode.tasks.onDidEndTask(() => tree.scheduleStatus()),
@@ -267,6 +270,8 @@ export async function activate(context: vscode.ExtensionContext) {
 			const checkout = { ...node, entry, location };
 			if (preset && useCodexGui(preset)) {
 				codex.open(checkout, preset, fresh);
+			} else if (preset?.id === 'agy' && vscode.workspace.getConfiguration('worktreeSidebar').get('agyInterface') === 'gui') {
+				agy.open(checkout, preset, fresh);
 			} else {
 				await terminals.open(checkout, cwd, fresh, preset);
 			}
@@ -297,7 +302,7 @@ export async function activate(context: vscode.ExtensionContext) {
 	}
 	register('moreAgents', async node => {
 		const worktree = await pickWorktree(node);
-		const preset = worktree && await terminals.sessionMenu(worktree, codex.choices(worktree));
+		const preset = worktree && await terminals.sessionMenu(worktree, [...codex.choices(worktree), ...agy.choices(worktree)]);
 		if (worktree && preset) {
 			await openSession(worktree, true, preset);
 		}
@@ -561,6 +566,9 @@ export async function activate(context: vscode.ExtensionContext) {
 		}
 		if (codex.inDirectory(location)) {
 			throw new Error('Close the Codex editors for this directory first.');
+		}
+		if (agy.inDirectory(location)) {
+			throw new Error('Close the Antigravity editors for this directory first.');
 		}
 	}
 

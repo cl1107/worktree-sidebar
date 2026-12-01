@@ -1,10 +1,13 @@
-import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { realpath, stat } from 'node:fs/promises';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as vscode from 'vscode';
+import { agentEditorHtml } from './agentEditor';
+import { CodexModelSelection, pickCodexModel } from './codexModel';
 import { available, canonical, contains } from './git';
-import { CodexRpc, message, record, RpcError, RpcId, ServerEvent } from './codexRpc';
+import { StdioRpc, message, record, RpcError, RpcId, ServerEvent } from './stdioRpc';
 import { CodexTranscript, Row, string } from './codexTranscript';
 import { directExecutable, Preset, SessionFocus } from './terminals';
 import { WorktreeNode, worktreeName } from './tree';
@@ -22,53 +25,11 @@ function page(value: unknown): Page {
 	return { data: result.data, nextCursor: result.nextCursor };
 }
 
-function escapeHtml(text: string): string {
-	return text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
-}
-
-function html(webview: vscode.Webview, media: vscode.Uri, branch: string, cwd: string): string {
-	const nonce = randomUUID();
-	const asset = (file: string) => webview.asWebviewUri(vscode.Uri.joinPath(media, file)).toString();
-	return `<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource}; script-src 'nonce-${nonce}'">
-<link rel="stylesheet" href="${asset('codex.css')}">
-<title>Codex · ${escapeHtml(branch)}</title>
-</head>
-<body>
-<header>
-	<div><strong>${escapeHtml(branch)}</strong><div id="cwd">${escapeHtml(cwd)}</div></div>
-	<button id="history" type="button">History</button>
-</header>
-<main id="scroll">
-	<button id="older" type="button" hidden>Load earlier messages</button>
-	<div id="transcript"></div>
-</main>
-<section id="approvals" aria-label="Codex requests"></section>
-<form id="composer">
-	<div id="status" role="status"></div>
-	<div id="error" role="alert" hidden></div>
-	<ul id="attachments" aria-label="Attached worktree files" hidden></ul>
-	<textarea id="prompt" aria-label="Message Codex" placeholder="Message Codex" rows="3"></textarea>
-	<div id="actions">
-		<span id="drop-hint">Hold Shift to drop files</span>
-		<button id="stop" type="button" hidden>Stop</button>
-		<button id="send" type="submit" disabled>Send</button>
-	</div>
-</form>
-<script nonce="${nonce}" src="${asset('codex.js')}"></script>
-</body>
-</html>`;
-}
-
 export function useCodexGui(preset?: Preset): boolean {
 	return preset?.id === 'codex' && vscode.workspace.getConfiguration('worktreeSidebar').get('codexInterface') === 'gui';
 }
 
-type Server = { rpc: CodexRpc; threads: Map<string, CodexSession>; idle?: NodeJS.Timeout };
+type Server = { rpc: StdioRpc; ready: Promise<unknown>; threads: Map<string, CodexSession>; idle?: NodeJS.Timeout };
 
 export class CodexGui implements vscode.Disposable {
 	private readonly sessions = new Set<CodexSession>();
@@ -132,7 +93,7 @@ export class CodexGui implements vscode.Disposable {
 		});
 		const session = new CodexSession(this, panel, cwd, branch, executable, number, threadId);
 		this.sessions.add(session);
-		panel.webview.html = html(panel.webview, this.media, branch, cwd);
+		panel.webview.html = agentEditorHtml(panel.webview, this.media, branch, cwd, { agent: 'Codex', files: true, model: true });
 		this.onChange();
 		return session;
 	}
@@ -141,7 +102,11 @@ export class CodexGui implements vscode.Disposable {
 		let server = this.servers.get(executable);
 		if (!server) {
 			const threads = new Map<string, CodexSession>();
-			const rpc = new CodexRpc(executable, this.version, event => {
+			const home = process.env.CODEX_HOME;
+			const cwd = home && path.isAbsolute(home) && existsSync(home) ? home : homedir();
+			const rpc = new StdioRpc({
+				executable, args: ['app-server'], cwd, label: 'Codex app-server',
+			}, event => {
 				const threadId = string(event.params.threadId);
 				const session = threadId ? threads.get(threadId) : undefined;
 				if (session) {
@@ -161,12 +126,19 @@ export class CodexGui implements vscode.Disposable {
 				}
 				threads.clear();
 			}, line => this.log.debug(line));
-			server = { rpc, threads };
+			const ready = rpc.request('initialize', {
+				clientInfo: { name: 'worktree_sidebar', title: 'Worktrees', version: this.version },
+			}).then(() => rpc.notify('initialized')).catch(error => {
+				const failure = new Error(`Codex app-server initialization failed: ${message(error)}`);
+				rpc.close(failure);
+				throw failure;
+			});
+			server = { rpc, ready, threads };
 			this.servers.set(executable, server);
 		}
 		clearTimeout(server.idle);
 		server.idle = undefined;
-		await server.rpc.ready;
+		await server.ready;
 		return server;
 	}
 
@@ -335,6 +307,8 @@ class CodexSession {
 	private olderRows: Row[] = [];
 	private approvalsChanged = false;
 	private sent?: string;
+	private selectedModel?: CodexModelSelection;
+	private effectiveModel?: CodexModelSelection;
 	private error?: string;
 
 	constructor(
@@ -421,7 +395,7 @@ class CodexSession {
 		const resumed = this.threadId !== undefined;
 		const result = record(await server.rpc.request(resumed ? 'thread/resume' : 'thread/start', resumed
 			? { threadId: this.threadId, cwd: this.cwd, excludeTurns: true }
-			: { cwd: this.cwd }));
+			: { cwd: this.cwd, model: this.selectedModel?.model }));
 		const thread = record(result?.thread);
 		const id = string(thread?.id);
 		const cwd = string(result?.cwd);
@@ -434,6 +408,10 @@ class CodexSession {
 				throw new Error(`Codex opened a different working directory: ${cwd}.`);
 			}
 			return server;
+		}
+		const model = string(result?.model);
+		if (model) {
+			this.effectiveModel = { model, effort: string(result?.reasoningEffort) };
 		}
 		this.threadId = id;
 		this.server = server;
@@ -520,6 +498,7 @@ class CodexSession {
 						}
 						const result = record(await server.rpc.request('turn/start', {
 							threadId: this.threadId, cwd: this.cwd, clientUserMessageId: submission,
+							...this.selectedModel,
 							input: [{ type: 'text', text: prompt, text_elements: [] }],
 						}));
 						const turn = record(result?.turn);
@@ -553,6 +532,15 @@ class CodexSession {
 					});
 					this.schedule();
 				}
+				break;
+			case 'model':
+				this.run(async () => {
+					const server = await this.connection();
+					const selection = await pickCodexModel(server.rpc, this.cancellation.token, this.selectedModel ?? this.effectiveModel);
+					if (selection) {
+						this.selectedModel = selection;
+					}
+				});
 				break;
 			case 'history':
 				this.run(async () => this.gui.history(this, await this.connection()));
@@ -761,6 +749,7 @@ class CodexSession {
 				status: this.interrupting ? 'Stopping…' : this.turn ? 'Codex is working…' : this.operation ? 'Loading…' : 'Ready',
 				busy: Boolean(this.operation || this.turn),
 				canStop: Boolean(this.turn && !this.interrupting),
+				model: this.selectedModel ?? this.effectiveModel,
 				hasOlder: typeof this.historyCursor === 'string',
 				error: this.error,
 			},

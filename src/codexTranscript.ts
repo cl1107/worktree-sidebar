@@ -1,4 +1,4 @@
-import { record } from './codexRpc';
+import { record } from './stdioRpc';
 
 export type Row = { id: string; label: string; text: string; detail?: string; folded?: boolean; status?: string };
 type Delta = { id: string; text?: string; detail?: string };

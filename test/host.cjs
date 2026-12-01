@@ -218,8 +218,43 @@ exports.run = async () => {
 		vscode.window.showQuickPick = async items => (await items)[0];
 		mark('Codex GUI uses editor tabs, isolates worktree sessions, focuses existing editors, and tracks new and closed sessions');
 
+		await config().update('agentPresets', [
+			{ id: 'agy', name: 'Antigravity', executable: script, args: [markerA] },
+		], vscode.ConfigurationTarget.Global);
+		assert.equal(config().get('agyInterface'), 'gui');
+		const agyTabs = () => vscode.window.tabGroups.all.flatMap(group => group.tabs)
+			.filter(tab => tab.input instanceof vscode.TabInputWebview && tab.label.startsWith('Antigravity · '));
+		await run('agy', aNode);
+		await run('agy', bNode);
+		await until(() => agyTabs().length === 2, 'Each worktree should open an Antigravity editor');
+		assert(!vscode.window.terminals.length);
+		assert(tree.getTreeItem(aNode).description.includes('1 Antigravity editor'));
+		await run('agy', aNode);
+		await until(() => vscode.window.tabGroups.activeTabGroup.activeTab?.label === 'Antigravity · feat/a #1',
+			'The Antigravity shortcut should focus the existing editor for its worktree');
+		choose('New Antigravity Session');
+		await run('moreAgents', aNode);
+		await until(() => agyTabs().some(tab => tab.label === 'Antigravity · feat/a #2'),
+			'The session menu should open a new Antigravity editor');
+		choose('Antigravity · feat/a #1');
+		await run('moreAgents', aNode);
+		await until(() => vscode.window.tabGroups.activeTabGroup.activeTab?.label === 'Antigravity · feat/a #1',
+			'The session menu should focus the selected Antigravity editor');
+		await vscode.window.tabGroups.close(agyTabs());
+		await until(() => !tree.getTreeItem(aNode).description.includes('Antigravity editor'),
+			'Closing Antigravity editors should clear the worktree badge');
+		await config().update('agyInterface', 'tui', vscode.ConfigurationTarget.Global);
+		await run('agy', aNode);
+		assert(vscode.window.terminals.some(terminal => terminal.name === 'Antigravity · feat/a #1'));
+		for (const terminal of vscode.window.terminals) { terminal.dispose(); }
+		await until(() => !vscode.window.terminals.length, 'Antigravity terminal should close');
+		await config().update('agyInterface', undefined, vscode.ConfigurationTarget.Global);
+		vscode.window.showQuickPick = async items => (await items)[0];
+		mark('Antigravity opens isolated editor tabs, tracks them in the session menu, and supports the terminal setting');
+
 		if (process.env.WORKTREE_TEST_INSTALLED_CLI === '1') {
 			await config().update('codexInterface', 'tui', vscode.ConfigurationTarget.Global);
+			await config().update('agyInterface', 'tui', vscode.ConfigurationTarget.Global);
 			for (const [id, interactiveShell] of [['codex', false], ['grok', false], ['agy', true], ['copilot', false]]) {
 				await config().update('agentPresets', [{ id, name: id, executable: id, args: ['--version'], interactiveShell }], vscode.ConfigurationTarget.Global);
 				let exit;
@@ -236,6 +271,7 @@ exports.run = async () => {
 				}
 			}
 			await config().update('codexInterface', undefined, vscode.ConfigurationTarget.Global);
+			await config().update('agyInterface', undefined, vscode.ConfigurationTarget.Global);
 			mark('Direct Codex, Grok, agy and Copilot CLI actions exited 0 from real VS Code editor terminals with --version');
 		}
 

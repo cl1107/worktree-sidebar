@@ -450,6 +450,14 @@
 					"scope": "application",
 					"description": "Interface used when opening new Codex sessions from Worktrees."
 				},
+				"worktreeSidebar.agyInterface": {
+					"type": "string",
+					"enum": ["tui", "gui"],
+					"enumDescriptions": ["Open Antigravity in a terminal.", "Open Antigravity in a worktree-bound editor using ACP."],
+					"default": "gui",
+					"scope": "application",
+					"description": "Interface used when opening new Antigravity sessions from Worktrees."
+				},
 				"worktreeSidebar.agentPresets": {
 					"type": "array",
 					"scope": "application",

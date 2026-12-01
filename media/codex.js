@@ -12,6 +12,7 @@
 	const status = document.getElementById('status');
 	const error = document.getElementById('error');
 	const prompt = document.getElementById('prompt');
+	const model = document.getElementById('model');
 	const stop = document.getElementById('stop');
 	const send = document.getElementById('send');
 	const entries = new Map();
@@ -22,10 +23,10 @@
 	let stopping = false;
 	let loadingOlder = false;
 	let loadingHistory = false;
+	let choosingModel = false;
 	let following = true;
 
 	prompt.value = saved?.draft ?? '';
-	approvals.setAttribute('aria-label', 'Codex approvals');
 	transcript.setAttribute('aria-label', 'Conversation');
 
 	function persistDraft() {
@@ -34,9 +35,14 @@
 
 	function refreshControls() {
 		const waiting = !state || state.busy || pendingDraft !== undefined;
-		const actionInProgress = loadingHistory || loadingOlder;
+		const actionInProgress = loadingHistory || loadingOlder || choosingModel;
 		send.disabled = waiting || actionInProgress || !prompt.value.trim();
 		history.disabled = waiting || actionInProgress;
+		if (model) {
+			model.disabled = waiting || actionInProgress;
+			const selection = state?.model;
+			model.textContent = selection ? [selection.model, selection.effort].filter(Boolean).join(' · ') : 'Model';
+		}
 		older.disabled = waiting || actionInProgress;
 		older.hidden = !state?.hasOlder;
 		stop.disabled = stopping;
@@ -215,6 +221,7 @@
 			if (!state.busy) {
 				loadingOlder = false;
 				loadingHistory = false;
+				choosingModel = false;
 			}
 		}
 		refreshControls();
@@ -230,44 +237,46 @@
 	scroll.addEventListener('scroll', () => {
 		following = scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop < 40;
 	});
-	const uriListTypes = ['application/vnd.code.uri-list', 'text/uri-list'];
-	const isFileDrag = transfer => transfer?.types.some(type => type === 'Files' || type === 'resourceurls' || uriListTypes.includes(type));
-	for (const name of ['dragenter', 'dragover']) {
-		document.addEventListener(name, event => {
-			if (isFileDrag(event.dataTransfer)) {
-				event.preventDefault();
-				event.dataTransfer.dropEffect = 'copy';
-				composer.classList.add('file-drag');
+	if (document.body.dataset.files === 'enabled') {
+		const uriListTypes = ['application/vnd.code.uri-list', 'text/uri-list'];
+		const isFileDrag = transfer => transfer?.types.some(type => type === 'Files' || type === 'resourceurls' || uriListTypes.includes(type));
+		for (const name of ['dragenter', 'dragover']) {
+			document.addEventListener(name, event => {
+				if (isFileDrag(event.dataTransfer)) {
+					event.preventDefault();
+					event.dataTransfer.dropEffect = 'copy';
+					composer.classList.add('file-drag');
+				}
+			});
+		}
+		document.addEventListener('dragleave', event => {
+			if (!event.relatedTarget) {
+				composer.classList.remove('file-drag');
 			}
 		});
-	}
-	document.addEventListener('dragleave', event => {
-		if (!event.relatedTarget) {
+		document.addEventListener('drop', event => {
 			composer.classList.remove('file-drag');
-		}
-	});
-	document.addEventListener('drop', event => {
-		composer.classList.remove('file-drag');
-		const transfer = event.dataTransfer;
-		if (!isFileDrag(transfer)) {
-			return;
-		}
-		event.preventDefault();
-		event.stopPropagation();
-		const uris = uriListTypes.flatMap(type => transfer.getData(type).split(/\r?\n/).filter(uri => uri.startsWith('file:')));
-		const resources = transfer.getData('resourceurls');
-		if (resources) {
-			try {
-				const files = JSON.parse(resources);
-				if (Array.isArray(files)) {
-					uris.push(...files.filter(uri => typeof uri === 'string' && uri.startsWith('file:')));
-				}
-			} catch {
-				// URI lists also carry the file paths when supplied by the drag source.
+			const transfer = event.dataTransfer;
+			if (!isFileDrag(transfer)) {
+				return;
 			}
-		}
-		vscode.postMessage({ type: 'dropFiles', uris });
-	});
+			event.preventDefault();
+			event.stopPropagation();
+			const uris = uriListTypes.flatMap(type => transfer.getData(type).split(/\r?\n/).filter(uri => uri.startsWith('file:')));
+			const resources = transfer.getData('resourceurls');
+			if (resources) {
+				try {
+					const files = JSON.parse(resources);
+					if (Array.isArray(files)) {
+						uris.push(...files.filter(uri => typeof uri === 'string' && uri.startsWith('file:')));
+					}
+				} catch {
+					// URI lists also carry the file paths when supplied by the drag source.
+				}
+			}
+			vscode.postMessage({ type: 'dropFiles', uris });
+		});
+	}
 	prompt.addEventListener('input', () => {
 		if (pendingDraft) {
 			pendingDraft.revised = true;
@@ -297,6 +306,11 @@
 		stopping = true;
 		refreshControls();
 		vscode.postMessage({ type: 'stop' });
+	});
+	model?.addEventListener('click', () => {
+		choosingModel = true;
+		refreshControls();
+		vscode.postMessage({ type: 'model' });
 	});
 	history.addEventListener('click', () => {
 		loadingHistory = true;
