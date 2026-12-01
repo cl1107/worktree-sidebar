@@ -3,7 +3,7 @@
 Worktrees 是 macOS 本地 VS Code 扩展。在同一窗口的活动栏打开 **Worktrees**，即可浏览当前 Git 仓库的主 checkout 和其他 worktree。需要 VS Code 1.95+ 和支持 `git worktree list --porcelain -z` 的系统 Git。
 
 - 展开 worktree 和文件夹可按需浏览文件。点击文件直接打开对应路径。可悬停编辑器标签查看同名文件的完整路径。
-- worktree 行上的终端、Codex、Grok、Antigravity 和 Copilot CLI 按钮会直接打开或唤回对应终端，默认显示在编辑器区域。「…」打开当前 worktree 的 Agent 会话菜单。可切到任意已打开的编号终端，也可为四个内置预设或额外配置的预设另开会话。快捷图标会唤回该 Agent 最近使用的终端。右键可以另开会话、在新窗口打开、显式加入当前工作区、在 Finder 显示或复制路径。跨分支搜索可使用多根工作区，并通过 `./<工作区文件夹名>/` 限定范围。
+- worktree 行上的终端、Codex、Grok、Antigravity 和 Copilot CLI 按钮会打开或唤回对应会话，默认显示在编辑器区域。「…」打开当前 worktree 的 Agent 会话菜单，可切到已打开的编号会话或另开会话。右键可以另开会话、在新窗口打开、显式加入当前工作区、在 Finder 显示或复制路径。跨分支搜索可使用多根工作区，并通过 `./<工作区文件夹名>/` 限定范围。
 - 点击 worktree 行上的放大镜（**Find File in Worktree**），按文件名或相对路径搜索并按回车打开。搜索包含已跟踪文件和 Git 未忽略的未跟踪文件，并沿用扩展的隐藏名称设置。
 - Worktree 行显示改动文件数和相对本机上游引用的领先/落后提交数。右键 **View Changes in Source Control** 将所选 worktree 打开到 VS Code 原生源代码管理，无需加入工作区。在仓库列表里可选择对应 worktree，像平常一样查看 Diff、暂存和提交。
 - 右键 **Run Task in Worktree** 可运行项目的 npm scripts 或输入 shell 命令，执行目录指向所选 worktree。已加入工作区的 worktree 也可运行其 VS Code 文件夹任务，沿用任务自身配置。
@@ -11,9 +11,19 @@ Worktrees 是 macOS 本地 VS Code 扩展。在同一窗口的活动栏打开 **
 - 顶部 **New Worktree** 可从本地分支或本机已有远端跟踪引用新建分支，也可检出已有本地分支。预览中可以确认分支、提交和目标目录。
 - 右键 worktree 可 **Pull Worktree** 或 **Push Worktree**。Pull 要求干净的 worktree，并只允许快进。Push 默认推到当前分支跟踪的上游。首次推送可以选择远端并确认建立跟踪。
 - 仓库菜单的 **Review Merged Worktrees** 按所选引用的提交图检查合并结果。Squash 或 rebase 产生的新提交可能无法覆盖原分支的 SHA，可在核对后通过普通 **Remove Worktree** 移除。两种入口均保留本地分支。
-- 移除使用普通 Git 移除，要求目录干净、解锁、从当前工作区移出并关闭相关终端和未保存编辑器。Detached HEAD 先创建保留分支。请在确认时检查其他窗口、外部进程及目录中的忽略文件。
+- 移除使用普通 Git 移除，要求目录干净、解锁、从当前工作区移出，关闭相关终端和 Codex 编辑器，并处理未保存的文件。Detached HEAD 先创建保留分支。请在确认时检查其他窗口、外部进程及目录中的忽略文件。
 
-在 **Worktrees** 设置中可修改 `hiddenNames`、`terminalLocation` 和 `agentPresets`。预设配置使用 `id`、`name`、`executable`、`args` 和可选的 `interactiveShell`。直接执行支持绝对路径或 VS Code 的 PATH。Zsh 或 Bash 的 alias（如 `agy`）请用交互 shell。终端唤回针对当前窗口，本机已有的 CLI 会话可使用各工具自己的恢复命令。
+## Codex GUI
+
+在 VS Code 用户设置中将 `worktreeSidebar.codexInterface` 设为 `gui`，然后点击目标 worktree 行上的 Codex 图标。默认使用 `gui`，可改为 `tui` 打开终端。GUI 将所选 worktree 的绝对路径设为 Codex 会话工作目录，可以在同一窗口并行使用多个 worktree。编辑器显示流式回复、命令输出、文件改动和审批请求，可停止当前回复。打开 **History** 后可直接输入关键词，搜索当前 worktree 的 Codex 会话标题。选择结果可恢复会话并继续对话。
+
+在 VS Code 文件资源管理器、编辑器或 Worktrees 文件树右键选择 **Add to Codex**，可将文件加到所属 worktree 的 Codex 输入区。也可以从文件资源管理器或 Worktrees 文件树拖入同一 worktree 的 Codex 编辑器，放下时请按住 Shift。发送消息时会带上所选文件的相对路径。
+
+GUI 直接从 Codex 预设的 `executable` 启动本机 CLI 的 `app-server`，沿用 CLI 的登录状态和 Codex 配置。可以使用 VS Code 的 PATH 或指定绝对路径。GUI 启动参数由扩展管理，预设的 `args` 和 `interactiveShell` 用于 TUI。建议使用已验证的 Codex CLI 0.167.2 或更新版本。进程在首次发送消息或查看历史时启动，同一窗口中使用相同可执行文件的会话共享进程。
+
+## 其他设置
+
+在 **Worktrees** 设置中可修改 `hiddenNames`、`terminalLocation` 和 `agentPresets`。终端预设配置使用 `id`、`name`、`executable`、`args` 和可选的 `interactiveShell`。直接执行支持绝对路径或 VS Code 的 PATH。Zsh 或 Bash 的 alias（如 `agy`）请用交互 shell。终端唤回针对当前窗口，本机已有的 CLI 会话可使用各工具自己的恢复命令。
 
 在扩展面板使用 **Install from VSIX…** 安装。出现 Git 错误时可以从面板菜单或命令面板打开 **Worktrees: Show Worktrees Log**。
 

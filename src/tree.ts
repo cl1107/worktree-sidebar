@@ -33,6 +33,7 @@ export class WorktreeTree implements vscode.TreeDataProvider<Node>, vscode.Dispo
 		private readonly log: vscode.LogOutputChannel,
 		private readonly terminals: (node: WorktreeNode) => number,
 		private readonly gitRoots: () => readonly vscode.Uri[],
+		private readonly codexEditors: (node: WorktreeNode) => number,
 	) {}
 
 	refresh(): Promise<void> {
@@ -177,6 +178,7 @@ export class WorktreeTree implements vscode.TreeDataProvider<Node>, vscode.Dispo
 					(entry.main ? 'Main' : entry.locked === undefined ? 'LinkedUnlocked' : 'LinkedLocked') +
 					(entry.branch ? 'Branch' : '');
 				const count = this.terminals(node);
+				const codex = this.codexEditors(node);
 				const status = this.statuses.get(node.location);
 				const sync = status?.ahead !== undefined && status.behind !== undefined
 					? `↑${status.ahead} ↓${status.behind}`
@@ -189,6 +191,7 @@ export class WorktreeTree implements vscode.TreeDataProvider<Node>, vscode.Dispo
 					sync,
 					!entry.bare && !node.available && 'Path unavailable',
 					count > 0 && `${count} terminal${count === 1 ? '' : 's'}`,
+					codex > 0 && `${codex} Codex editor${codex === 1 ? '' : 's'}`,
 				].filter(Boolean);
 				item.description = states.join(' · ');
 				item.accessibilityInformation = { label: [worktreeName(entry), ...states].join(', ') };

@@ -26,7 +26,7 @@ export const primaryAgents = ['codex', 'grok', 'agy', 'copilot'];
 
 const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
 
-async function directExecutable(name: string): Promise<string> {
+export async function directExecutable(name: string): Promise<string> {
 	const candidates = path.isAbsolute(name) ? [name] : path.basename(name) === name && name !== '.' && name !== '..'
 		? (process.env.PATH ?? '').split(path.delimiter).filter(dir => path.isAbsolute(dir)).map(dir => path.join(dir, name))
 		: [];
@@ -46,7 +46,8 @@ async function directExecutable(name: string): Promise<string> {
 }
 
 type ManagedTerminal = { repo: string; location: string; cwd: string; agent?: { id: string; number: number; counterKey: string } };
-type SessionChoice = vscode.QuickPickItem & { action?: { type: 'focus'; terminal: vscode.Terminal } | { type: 'new'; preset: Preset } };
+export type SessionFocus = { label: string; focus(): void };
+type SessionChoice = vscode.QuickPickItem & { action?: { type: 'focus'; focus(): void } | { type: 'new'; preset: Preset } };
 
 export class Terminals implements vscode.Disposable {
 	private readonly managed = new Map<vscode.Terminal, ManagedTerminal>();
@@ -127,13 +128,24 @@ export class Terminals implements vscode.Disposable {
 			.sort(([a], [b]) => (this.focused.get(b) ?? 0) - (this.focused.get(a) ?? 0));
 	}
 
-	async sessionMenu(node: WorktreeNode): Promise<Preset | undefined> {
+	async sessionMenu(node: WorktreeNode, editors: SessionFocus[]): Promise<Preset | undefined> {
 		const sessions = this.sessions(node).filter(([, info]) => !!info.agent);
 		const choices: SessionChoice[] = [];
+		if (editors.length) {
+			choices.push({ label: 'Open Codex Editors', kind: vscode.QuickPickItemKind.Separator });
+			for (const editor of editors) {
+				choices.push({ label: editor.label, action: { type: 'focus', focus: editor.focus } });
+			}
+		}
 		if (sessions.length) {
 			choices.push({ label: 'Open Agent Terminals', kind: vscode.QuickPickItemKind.Separator });
 			for (const [terminal] of sessions) {
-				choices.push({ label: terminal.name, action: { type: 'focus', terminal } });
+				choices.push({ label: terminal.name, action: { type: 'focus', focus: () => {
+					if (terminal.exitStatus || !this.managed.has(terminal)) {
+						throw new Error('This Agent terminal has closed. Open the session menu again.');
+					}
+					this.focus(terminal);
+				} } });
 			}
 		}
 		const presets = this.presets();
@@ -149,16 +161,13 @@ export class Terminals implements vscode.Disposable {
 		}
 		const choice = (await vscode.window.showQuickPick(choices, {
 			title: `Agent Sessions · ${worktreeName(node.entry)}`,
-			placeHolder: 'Focus an existing terminal or start a new session',
+			placeHolder: 'Focus an existing session or start a new one',
 		}))?.action;
 		if (choice?.type === 'new') {
 			return choice.preset;
 		}
 		if (choice?.type === 'focus') {
-			if (choice.terminal.exitStatus || !this.managed.has(choice.terminal)) {
-				throw new Error('This Agent terminal has closed. Open the session menu again.');
-			}
-			this.focus(choice.terminal);
+			choice.focus();
 		}
 	}
 

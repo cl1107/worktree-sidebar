@@ -1,5 +1,7 @@
 import * as path from 'node:path';
+import { realpath, stat } from 'node:fs/promises';
 import * as vscode from 'vscode';
+import { CodexGui, useCodexGui } from './codexGui';
 import { available, canonical, contains, MoveEndpoint, OccupiedBranch, remotes, Repository, RepositoryQueue, syncBranch, syncTarget, Worktree } from './git';
 import { WorktreeTasks } from './worktreeActions';
 import { Preset, primaryAgents, Terminals } from './terminals';
@@ -23,9 +25,21 @@ type Target = { ref: string; commit: string };
 export async function activate(context: vscode.ExtensionContext) {
 	const log = vscode.window.createOutputChannel('Worktrees', { log: true });
 	const terminals = new Terminals(() => tree.changed.fire(undefined));
+	const codex: CodexGui = new CodexGui(context.extensionUri, String(context.extension.packageJSON.version), log, () => tree.changed.fire(undefined),
+		location => tree.activeWorktree(location)?.location);
 	let gitApi: GitApi | undefined;
-	const tree = new WorktreeTree(log, node => terminals.count(node), () => gitApi?.repositories.map(repo => repo.rootUri) ?? []);
-	const view = vscode.window.createTreeView('worktreeSidebar.tree', { treeDataProvider: tree });
+	const tree = new WorktreeTree(log, node => terminals.count(node), () => gitApi?.repositories.map(repo => repo.rootUri) ?? [],
+		node => codex.count(node));
+	const view = vscode.window.createTreeView('worktreeSidebar.tree', {
+		treeDataProvider: tree,
+		dragAndDropController: {
+			dragMimeTypes: [],
+			dropMimeTypes: [],
+			handleDrag() {
+				// The callback enables dragging. VS Code supplies the TreeItem resource URIs.
+			},
+		},
+	});
 	const queue = new RepositoryQueue();
 	const tasks = new WorktreeTasks();
 	const statusPoll = setInterval(() => {
@@ -33,7 +47,7 @@ export async function activate(context: vscode.ExtensionContext) {
 			tree.scheduleStatus();
 		}
 	}, 15000);
-	context.subscriptions.push(log, terminals, tree, view, tasks, new vscode.Disposable(() => clearInterval(statusPoll)),
+	context.subscriptions.push(log, terminals, codex, tree, view, tasks, new vscode.Disposable(() => clearInterval(statusPoll)),
 		view.onDidChangeVisibility(event => { if (event.visible) { tree.scheduleStatus(); } }),
 		vscode.workspace.onDidSaveTextDocument(() => tree.scheduleStatus()),
 		vscode.tasks.onDidEndTask(() => tree.scheduleStatus()),
@@ -143,6 +157,31 @@ export async function activate(context: vscode.ExtensionContext) {
 		const file = await tree.resolveFileNode(uri);
 		await view.reveal(file, { select: true, focus: true });
 	});
+	register<vscode.Uri | Node>('addToCodex', async argument => {
+		const uri = argument === undefined ? vscode.window.activeTextEditor?.document.uri
+			: argument instanceof vscode.Uri ? argument : argument.kind === 'file' ? argument.uri : undefined;
+		if (uri?.scheme !== 'file') {
+			throw new Error('Select a local file to add to Codex.');
+		}
+		const file = await realpath(uri.fsPath);
+		let node = tree.activeWorktree(file);
+		if (!node) {
+			await tree.refresh();
+			node = tree.activeWorktree(file);
+		}
+		if (!node || !(await stat(file)).isFile()) {
+			throw new Error('Select a file in a worktree shown in the Worktrees sidebar.');
+		}
+		const worktree = node;
+		await queue.run(worktree.parent.repo.id, async () => {
+			const entry = await worktree.parent.repo.get(worktree.entry.path);
+			const location = await worktree.parent.repo.verifyCheckout(entry);
+			if (!contains(location, file)) {
+				throw new Error('The file is outside the selected worktree.');
+			}
+			codex.open({ ...worktree, entry, location }, terminals.get('codex'), false, file);
+		});
+	});
 	register('create', async node => {
 		const repoNode = await pickRepo(node);
 		if (!repoNode) {
@@ -217,7 +256,7 @@ export async function activate(context: vscode.ExtensionContext) {
 		}
 	});
 
-	async function openTerminal(node: WorktreeNode, fresh: boolean, preset?: Preset, folder?: vscode.Uri) {
+	async function openSession(node: WorktreeNode, fresh: boolean, preset?: Preset, folder?: vscode.Uri) {
 		await queue.run(node.parent.repo.id, async () => {
 			const entry = await node.parent.repo.get(node.entry.path);
 			const location = await node.parent.repo.verifyCheckout(entry);
@@ -225,7 +264,12 @@ export async function activate(context: vscode.ExtensionContext) {
 			if (!contains(location, cwd) || !await available(cwd)) {
 				throw new Error('The terminal directory is unavailable or outside this worktree.');
 			}
-			await terminals.open({ ...node, entry, location }, cwd, fresh, preset);
+			const checkout = { ...node, entry, location };
+			if (preset && useCodexGui(preset)) {
+				codex.open(checkout, preset, fresh);
+			} else {
+				await terminals.open(checkout, cwd, fresh, preset);
+			}
 		});
 	}
 
@@ -238,7 +282,7 @@ export async function activate(context: vscode.ExtensionContext) {
 			if (worktree) {
 				const preset = agent ? await terminals.pick() : undefined;
 				if (!agent || preset) {
-					await openTerminal(worktree, fresh, preset);
+					await openSession(worktree, fresh, preset);
 				}
 			}
 		});
@@ -247,15 +291,15 @@ export async function activate(context: vscode.ExtensionContext) {
 		register(id, async node => {
 			const worktree = await pickWorktree(node);
 			if (worktree) {
-				await openTerminal(worktree, false, terminals.get(id));
+				await openSession(worktree, false, terminals.get(id));
 			}
 		});
 	}
 	register('moreAgents', async node => {
 		const worktree = await pickWorktree(node);
-		const preset = worktree && await terminals.sessionMenu(worktree);
+		const preset = worktree && await terminals.sessionMenu(worktree, codex.choices(worktree));
 		if (worktree && preset) {
-			await openTerminal(worktree, true, preset);
+			await openSession(worktree, true, preset);
 		}
 	});
 	async function showSourceControl(location: string): Promise<void> {
@@ -386,7 +430,7 @@ export async function activate(context: vscode.ExtensionContext) {
 			while (parent.kind !== 'worktree') {
 				parent = parent.parent;
 			}
-			await openTerminal(parent, true, undefined, node.uri);
+			await openSession(parent, true, undefined, node.uri);
 		}
 	});
 
@@ -514,6 +558,9 @@ export async function activate(context: vscode.ExtensionContext) {
 		}
 		if (terminals.inDirectory(location)) {
 			throw new Error('Close the Worktrees terminals for this directory first.');
+		}
+		if (codex.inDirectory(location)) {
+			throw new Error('Close the Codex editors for this directory first.');
 		}
 	}
 

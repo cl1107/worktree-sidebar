@@ -121,6 +121,11 @@
 				"category": "Worktrees"
 			},
 			{
+				"command": "worktreeSidebar.addToCodex",
+				"title": "Add to Codex",
+				"category": "Worktrees"
+			},
+			{
 				"command": "worktreeSidebar.revealFile",
 				"title": "Reveal in Worktree File Tree",
 				"category": "Worktrees"
@@ -227,7 +232,26 @@
 			}
 		],
 		"menus": {
+			"explorer/context": [
+				{
+					"command": "worktreeSidebar.addToCodex",
+					"when": "resourceScheme == file && !explorerResourceIsFolder",
+					"group": "navigation@90"
+				}
+			],
+			"editor/context": [
+				{
+					"command": "worktreeSidebar.addToCodex",
+					"when": "resourceScheme == file",
+					"group": "navigation@90"
+				}
+			],
 			"editor/title/context": [
+				{
+					"command": "worktreeSidebar.addToCodex",
+					"when": "resourceScheme == file",
+					"group": "2_files@3"
+				},
 				{
 					"command": "worktreeSidebar.revealFile",
 					"when": "resourceScheme == file",
@@ -252,6 +276,11 @@
 				}
 			],
 			"view/item/context": [
+				{
+					"command": "worktreeSidebar.addToCodex",
+					"when": "view == worktreeSidebar.tree && viewItem == file",
+					"group": "navigation@1"
+				},
 				{
 					"command": "worktreeSidebar.create",
 					"when": "view == worktreeSidebar.tree && viewItem =~ /^repo/",
@@ -412,6 +441,14 @@
 					"default": "editor",
 					"scope": "application",
 					"description": "Where to open Worktrees terminals."
+				},
+				"worktreeSidebar.codexInterface": {
+					"type": "string",
+					"enum": ["tui", "gui"],
+					"enumDescriptions": ["Open Codex in a terminal.", "Open Codex in a worktree-bound editor using app-server."],
+					"default": "gui",
+					"scope": "application",
+					"description": "Interface used when opening new Codex sessions from Worktrees."
 				},
 				"worktreeSidebar.agentPresets": {
 					"type": "array",

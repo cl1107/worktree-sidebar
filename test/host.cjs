@@ -142,6 +142,7 @@ exports.run = async () => {
 				return item;
 			};
 		};
+		await config().update('codexInterface', 'tui', vscode.ConfigurationTarget.Global);
 		await run('codex', aNode);
 		const codex1 = vscode.window.terminals.find(terminal => terminal.name === 'Codex · feat/a #1');
 		assert(codex1);
@@ -186,7 +187,39 @@ exports.run = async () => {
 		vscode.window.showQuickPick = async items => (await items)[0];
 		mark('Session menu starts concurrent instances, focuses an exact instance, tracks recency, and removes closed instances');
 
+		await config().update('codexInterface', undefined, vscode.ConfigurationTarget.Global);
+		assert.equal(config().get('codexInterface'), 'gui');
+		const codexTabs = () => vscode.window.tabGroups.all.flatMap(group => group.tabs)
+			.filter(tab => tab.input instanceof vscode.TabInputWebview && tab.label.startsWith('Codex · '));
+		await run('codex', aNode);
+		await run('codex', bNode);
+		await until(() => codexTabs().length === 2, 'Each worktree should open a Codex editor');
+		assert.equal(vscode.window.terminals.length, 0);
+		assert(tree.getTreeItem(aNode).description.includes('1 Codex editor'));
+		await run('codex', aNode);
+		await until(() => vscode.window.tabGroups.activeTabGroup.activeTab?.label === 'Codex · feat/a #1', 'The shortcut should focus the current worktree’s editor');
+		assert.equal(codexTabs().length, 2);
+		const filesB = await tree.getChildren(bNode);
+		await run('addToCodex', filesB.find(file => path.basename(file.uri.fsPath) === 'same.md'));
+		await until(() => vscode.window.tabGroups.activeTabGroup.activeTab?.label === 'Codex · feat/b #1', 'A Worktrees file should focus its own worktree’s Codex editor');
+		await run('addToCodex', documents[0].uri);
+		await until(() => vscode.window.tabGroups.activeTabGroup.activeTab?.label === 'Codex · feat/a #1', 'An Explorer or editor URI should focus its own worktree’s Codex editor');
+		assert.equal(codexTabs().length, 2);
+		choose('New Codex Session');
+		await run('moreAgents', aNode);
+		await until(() => codexTabs().some(tab => tab.label === 'Codex · feat/a #2'), 'The session menu should start a new Codex editor');
+		choose('Codex · feat/a #1');
+		await run('moreAgents', aNode);
+		await until(() => vscode.window.tabGroups.activeTabGroup.activeTab?.label === 'Codex · feat/a #1', 'The session menu should focus the selected Codex editor');
+		assert.equal(codexTabs().length, 3);
+		await vscode.window.tabGroups.close(codexTabs());
+		await until(() => !tree.getTreeItem(aNode).description.includes('Codex editor'), 'The closed editors should clear the worktree badge');
+		await config().update('codexInterface', undefined, vscode.ConfigurationTarget.Global);
+		vscode.window.showQuickPick = async items => (await items)[0];
+		mark('Codex GUI uses editor tabs, isolates worktree sessions, focuses existing editors, and tracks new and closed sessions');
+
 		if (process.env.WORKTREE_TEST_INSTALLED_CLI === '1') {
+			await config().update('codexInterface', 'tui', vscode.ConfigurationTarget.Global);
 			for (const [id, interactiveShell] of [['codex', false], ['grok', false], ['agy', true], ['copilot', false]]) {
 				await config().update('agentPresets', [{ id, name: id, executable: id, args: ['--version'], interactiveShell }], vscode.ConfigurationTarget.Global);
 				let exit;
@@ -202,6 +235,7 @@ exports.run = async () => {
 					close.dispose();
 				}
 			}
+			await config().update('codexInterface', undefined, vscode.ConfigurationTarget.Global);
 			mark('Direct Codex, Grok, agy and Copilot CLI actions exited 0 from real VS Code editor terminals with --version');
 		}
 
@@ -264,6 +298,12 @@ exports.run = async () => {
 		assert.match(errors.pop(), /Close the Worktrees terminals/);
 		for (const terminal of vscode.window.terminals) { terminal.dispose(); }
 		await until(() => !vscode.window.terminals.length, 'Terminals should close');
+		await config().update('codexInterface', 'gui', vscode.ConfigurationTarget.Global);
+		await run('codex', node('Created 中文'));
+		await run('remove', node('Created 中文'));
+		assert.match(errors.pop(), /Close the Codex editors/);
+		await vscode.window.tabGroups.close(codexTabs());
+		await config().update('codexInterface', undefined, vscode.ConfigurationTarget.Global);
 		const untracked = path.join(destination, 'late.txt');
 		vscode.window.showWarningMessage = async () => { await fs.writeFile(untracked, 'late'); return 'Remove Worktree'; };
 		await run('remove', node('Created 中文'));
@@ -274,7 +314,7 @@ exports.run = async () => {
 		await run('remove', node('Created 中文'));
 		assert.equal(node('Created 中文'), undefined);
 		assert(await repo.resolve('refs/heads/feat/created'));
-		mark('Removal blocked for locked, workspace root, unsaved external editor, managed terminal and late untracked file; clean remove retains branch');
+		mark('Removal blocked for locked, workspace root, unsaved external editor, managed terminal, Codex editor and late untracked file; clean remove retains branch');
 
 		const detached = path.join(root, 'Detached');
 		await repo.run('worktree', 'add', '--detach', '--', detached, 'HEAD');
