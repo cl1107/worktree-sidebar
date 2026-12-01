@@ -92,8 +92,13 @@ export class Terminals implements vscode.Disposable {
 		return presets;
 	}
 
+	private defaultPreset(id: string): Preset | undefined {
+		const defaults = vscode.workspace.getConfiguration('worktreeSidebar').inspect<unknown>('agentPresets')?.defaultValue;
+		return Array.isArray(defaults) ? defaults.filter(isPreset).find(preset => preset.id === id) : undefined;
+	}
+
 	get(id: string): Preset {
-		const preset = this.presets().find(preset => preset.id === id);
+		const preset = this.presets().find(preset => preset.id === id) ?? this.defaultPreset(id);
 		if (!preset) {
 			throw new Error(`Configure the ${id} preset in Worktrees settings or restore the default presets.`);
 		}
