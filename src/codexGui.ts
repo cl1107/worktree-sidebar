@@ -5,16 +5,17 @@ import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as vscode from 'vscode';
 import { agentEditorHtml, markdownAssets, openTranscriptLink } from './agentEditor';
+import { agentIcon } from './agentIcons';
 import {
 	chooseCodexPermission, codexLaunchPermission, CodexPermission, codexPermissionLabel, CodexSkill, codexTurnPermission,
 	copyResponse, withFileReferences,
 } from './chatComposer';
 import { ChatDiffs, ContextUsage, codexContextUsage, compactCodexChat, forkCodexChat, pickChatName, renameCodexChat, revertCodexChat } from './chatActions';
-import { ChatDrafts, ChatIdentity, DraftImage, newChatIdentity, readDraftImages } from './chatDrafts';
+import { ChatDrafts, ChatIdentity, ChatModel, readChatModel, DraftImage, newChatIdentity, readDraftImages } from './chatDrafts';
 import { WorktreeCompletion, filterChatCompletions, codexSkillCompletions, CodexSkillCompletion } from './chatCompletion';
 import { codexImageInput, readWorktreeChatImage } from './chatImages';
 import { ChatQueue, QueuedPrompt } from './chatQueue';
-import { CodexModelSelection, pickCodexModel } from './codexModel';
+import { pickCodexModel } from './codexModel';
 import { available, canonical, contains } from './git';
 import { StdioRpc, message, record, RpcError, RpcId, ServerEvent } from './stdioRpc';
 import { CodexTranscript, Row, string } from './codexTranscript';
@@ -41,12 +42,14 @@ export function useCodexGui(preset?: Preset): boolean {
 }
 
 const permissionPreference = 'codexGui.defaultPermission';
+const modelPreference = 'codexGui.defaultModel';
 
 type Server = { rpc: StdioRpc; ready: Promise<unknown>; threads: Map<string, CodexSession>; idle?: NodeJS.Timeout };
 
 export class CodexGui implements vscode.Disposable {
 	private readonly sessions = new Set<CodexSession>();
 	private readonly servers = new Map<string, Server>();
+	private readonly icon: ReturnType<typeof agentIcon>;
 	private readonly media: vscode.Uri;
 	private readonly markdown: vscode.Uri;
 
@@ -60,6 +63,7 @@ export class CodexGui implements vscode.Disposable {
 		readonly drafts: ChatDrafts,
 		readonly diffs: ChatDiffs,
 	) {
+		this.icon = agentIcon(extension, 'codex');
 		this.media = vscode.Uri.joinPath(extension, 'media');
 		this.markdown = markdownAssets(extension);
 	}
@@ -128,12 +132,18 @@ export class CodexGui implements vscode.Disposable {
 			enableScripts: true,
 			localResourceRoots: [this.media, this.markdown],
 		});
+		panel.iconPath = this.icon;
 		panel.webview.options = { enableScripts: true, localResourceRoots: [this.media, this.markdown] };
 		const saved = restored
 			? this.drafts.panelPermission('codex', chat)
 			: threadId ? undefined : this.globalState.get(permissionPreference);
 		const permission = saved === 'auto' || saved === 'full' ? saved : 'manual';
-		const session = new CodexSession(this, panel, cwd, branch, executable, number, permission, chat, threadId);
+		const model = this.drafts.model('codex', chat)
+			?? (threadId ? undefined : readChatModel(this.globalState.get(modelPreference)));
+		const session = new CodexSession(this, panel, cwd, branch, executable, number, permission, chat, model, threadId);
+		if (model && !threadId) {
+			this.drafts.saveModel('codex', chat, model);
+		}
 		this.drafts.savePanelPermission('codex', chat, permission);
 		this.sessions.add(session);
 		panel.webview.html = agentEditorHtml(panel.webview, this.media, this.markdown, branch, cwd, { agent: 'Codex', files: true, model: true });
@@ -143,6 +153,10 @@ export class CodexGui implements vscode.Disposable {
 
 	rememberPermission(mode: CodexPermission): Thenable<void> {
 		return this.globalState.update(permissionPreference, mode);
+	}
+
+	rememberModel(model: ChatModel): Thenable<void> {
+		return this.globalState.update(modelPreference, model);
 	}
 
 	async server(executable: string): Promise<Server> {
@@ -364,8 +378,8 @@ class CodexSession {
 	private readonly queue: ChatQueue<CodexPrompt['input']>;
 	private completionSkills?: { time: number; promise: Promise<CodexSkillCompletion[]> };
 	private readonly pickedSkills = new Map<string, CodexSkill>();
-	private selectedModel?: CodexModelSelection;
-	private effectiveModel?: CodexModelSelection;
+	private effectiveModel?: ChatModel;
+	private prewarming = false;
 	private error?: string;
 
 	constructor(
@@ -377,6 +391,7 @@ class CodexSession {
 		readonly number: number,
 		private permissionMode: CodexPermission,
 		private readonly chat: ChatIdentity,
+		private selectedModel: ChatModel | undefined,
 		public threadId?: string,
 	) {
 		this.completion = new WorktreeCompletion(cwd);
@@ -486,6 +501,9 @@ class CodexSession {
 		}
 		this.threadId = id;
 		this.chat.nativeId = id;
+		if (!resumed && this.selectedModel) {
+			this.gui.drafts.saveModel('codex', this.chat, this.selectedModel);
+		}
 		this.saveDraft();
 		this.server = server;
 		server.threads.set(id, this);
@@ -666,6 +684,16 @@ class CodexSession {
 							await this.loadHistory(server);
 						}
 					});
+				} else if (!this.threadId && !this.resolvedExecutable && !this.prewarming && !this.error) {
+					this.prewarming = true;
+					void this.connection().catch(error => {
+						if (!this.closed && !this.operation) {
+							this.error = this.gui.report(error);
+						}
+					}).finally(() => {
+						this.prewarming = false;
+						this.schedule();
+					});
 				}
 				this.drainQueue();
 				break;
@@ -762,6 +790,8 @@ class CodexSession {
 					const selection = await pickCodexModel(server.rpc, this.cancellation.token, this.selectedModel ?? this.effectiveModel);
 					if (selection) {
 						this.selectedModel = selection;
+						this.gui.drafts.saveModel('codex', this.chat, selection);
+						await this.gui.rememberModel(selection);
 					}
 				});
 				break;
@@ -1142,7 +1172,8 @@ class CodexSession {
 			deltas: reset ? undefined : changes.deltas,
 			older: reset ? undefined : older,
 			state: {
-				status: this.interrupting ? 'Stopping…' : this.turn ? 'Codex is working…' : this.operation ? 'Loading…' : 'Ready',
+				status: this.interrupting ? 'Stopping…' : this.turn ? 'Codex is working…' : this.operation ? 'Loading…' : 'Preparing Codex…',
+				preparing: this.prewarming,
 				busy: Boolean(this.operation || this.turn),
 				canStop: Boolean(this.turn && !this.interrupting),
 				chatName: this.chatName, usage: this.usage,

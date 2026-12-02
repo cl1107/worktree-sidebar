@@ -112,9 +112,13 @@ export class AgyOptions {
 		return await vscode.window.showQuickPick(offered, { title }, token);
 	}
 
-	offersMode(value: string): boolean {
-		const mode = this.options.get('mode') ?? this.legacyMode;
-		return mode?.choices.some(choice => choice.value === value) === true;
+	current(category: string): string | undefined {
+		return this.options.get(category)?.current;
+	}
+
+	offers(category: string, value: string): boolean {
+		const option = this.options.get(category) ?? (category === 'mode' ? this.legacyMode : undefined);
+		return option?.choices.some(choice => choice.value === value) === true;
 	}
 
 	async apply(category: string, value: string, sessionId: string, rpc: { request(method: string, params: object): Promise<unknown> }): Promise<void> {

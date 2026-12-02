@@ -1,0 +1,135 @@
+const assert = require('node:assert/strict');
+const Module = require('node:module');
+const test = require('node:test');
+
+const vscode = {
+	Uri: { joinPath: () => ({ toString: () => 'asset' }) },
+	ViewColumn: { Active: 1 },
+	CancellationTokenSource: class { token = {}; },
+	window: {
+		createWebviewPanel: () => ({
+			onDidDispose() {}, onDidChangeViewState() {},
+			webview: { asWebviewUri: uri => uri, onDidReceiveMessage() {}, async postMessage() {} },
+		}),
+	},
+};
+const load = Module._load;
+let CodexGui, AgyGui, ChatDrafts, newChatIdentity;
+try {
+	Module._load = function (name, ...args) {
+		return name === 'vscode' ? vscode : load.call(this, name, ...args);
+	};
+	({ CodexGui } = require('../out/codexGui'));
+	({ AgyGui } = require('../out/agyGui'));
+	({ ChatDrafts, newChatIdentity } = require('../out/chatDrafts'));
+} finally {
+	Module._load = load;
+}
+
+function store() {
+	const values = new Map();
+	return { get: (key, fallback) => values.get(key) ?? fallback, update: async (key, value) => values.set(key, value) };
+}
+
+test('new Codex chats inherit the last model and historical chats keep their own model', async () => {
+	const state = store();
+	const log = { error: assert.fail };
+	const drafts = new ChatDrafts(store(), log);
+	const gui = () => new CodexGui({}, 'test', log, () => {}, () => undefined, state, drafts, {});
+	const saved = { model: 'new-model', effort: 'high' };
+	await gui().rememberModel(saved);
+	assert.deepEqual(gui().create('/tree-b', 'b', 'codex').selectedModel, saved);
+	const historical = newChatIdentity('/tree-a', 'old-thread');
+	const original = { model: 'original-model', effort: 'low' };
+	drafts.saveModel('codex', historical, original);
+	assert.deepEqual(gui().create('/tree-a', 'a', 'codex', 'old-thread').selectedModel, original);
+	assert.equal(gui().create('/tree-a', 'a', 'codex', 'other-thread').selectedModel, undefined);
+});
+
+test('a new Antigravity chat applies its own saved model and effort before use', async () => {
+	const state = store();
+	const log = { error: assert.fail };
+	const drafts = new ChatDrafts(store(), log);
+	const gui = () => new AgyGui({}, 'test', log, () => {}, state, drafts, {});
+	await state.update('codexGui.defaultModel', { model: 'codex-only' });
+	await gui().rememberModel({ model: 'gemini-b', effort: 'high' });
+	const reopened = gui();
+	reopened.create('/tree-b', 'b', 'agy');
+	const [session] = reopened.sessions;
+	const calls = [];
+	const values = { model: 'gemini-a', thought_level: 'low' };
+	const config = () => Object.entries(values).map(([id, currentValue]) => ({
+		category: id, id, currentValue, type: 'select',
+		options: (id === 'model' ? ['gemini-a', 'gemini-b'] : ['low', 'high']).map(value => ({ value, name: value })),
+	}));
+	session.rpc = { request: async (method, params) => {
+		calls.push(method);
+		if (method === 'session/new') {
+			return { sessionId: 'new-session', configOptions: config() };
+		}
+		assert.equal(method, 'session/set_config_option');
+		values[params.configId] = params.value;
+		return { configOptions: config() };
+	} };
+	await session.attach();
+	assert.deepEqual(calls, ['session/new', 'session/set_config_option', 'session/set_config_option']);
+	assert.deepEqual(values, { model: 'gemini-b', thought_level: 'high' });
+});
+
+for (const firstEvent of ['tool', 'permission']) {
+	test('Antigravity acknowledges a prompt when the first event is ' + firstEvent, async () => {
+		const log = { error: assert.fail };
+		const gui = new AgyGui({}, 'test', log, () => {}, store(), new ChatDrafts(store(), log), {});
+		gui.create('/tree', 'main', 'agy', 'session');
+		const [session] = gui.sessions;
+		let finish;
+		const rpc = { request: () => new Promise(resolve => { finish = resolve; }) };
+		session.rpc = rpc;
+		session.attached = true;
+		session.verifyDirectory = async () => {};
+		session.draftText = 'Review the code';
+		const pending = session.prompt({ id: 'request-1', text: 'Review the code', input: { files: [], images: [] } }, true);
+		await new Promise(resolve => setImmediate(resolve));
+		assert.equal(session.sent, undefined);
+		const update = value => session.event(rpc, { method: 'session/update', params: { sessionId: 'session', update: value } });
+		if (firstEvent === 'tool') {
+			update({ sessionUpdate: 'tool_call', toolCallId: 'inspect', title: 'Inspect files' });
+		} else {
+			session.event(rpc, { id: 1, method: 'session/request_permission', params: {
+				sessionId: 'session', toolCall: { title: 'Inspect files' }, options: [{ optionId: 'allow', name: 'Allow' }],
+			} });
+			assert.equal(session.approvals.size, 1);
+			session.approvals.clear();
+		}
+		assert.equal(session.sent, 'request-1');
+		assert.equal(session.draftText, '');
+		update({ sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'Review the code' } });
+		assert.deepEqual([...session.rows.values()].filter(row => row.label === 'You').map(row => row.text), ['Review the code']);
+		assert.equal([...session.rows.values()][0].label, 'You');
+		finish({ stopReason: 'end_turn' });
+		await pending;
+	});
+}
+
+test('opening an Antigravity editor starts one background session that the first send can reuse', async () => {
+	const log = { error: assert.fail };
+	const gui = new AgyGui({}, 'test', log, () => {}, store(), new ChatDrafts(store(), log), {});
+	gui.create('/tree', 'main', 'agy');
+	const [session] = gui.sessions;
+	let finish;
+	const calls = [];
+	session.rpc = { request: method => {
+		calls.push(method);
+		return new Promise(resolve => { finish = resolve; });
+	} };
+	session.receive({ type: 'ready' });
+	await new Promise(resolve => setImmediate(resolve));
+	assert.equal(session.prewarming, true);
+	assert.equal(session.busy, false);
+	assert.deepEqual(calls, ['session/new']);
+	const firstSend = session.attach();
+	finish({ sessionId: 'prepared' });
+	await firstSend;
+	assert.equal(session.sessionId, 'prepared');
+	assert.deepEqual(calls, ['session/new']);
+});

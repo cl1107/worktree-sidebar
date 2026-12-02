@@ -5,6 +5,15 @@ import { QueuedPrompt } from './chatQueue';
 import { ChatImage, parseChatImages } from './chatImages';
 import { record } from './stdioRpc';
 
+export type ChatModel = { model: string; effort?: string };
+
+export function readChatModel(value: unknown): ChatModel | undefined {
+	const saved = record(value);
+	if (typeof saved?.model === 'string' && saved.model) {
+		return { model: saved.model, effort: typeof saved.effort === 'string' && saved.effort ? saved.effort : undefined };
+	}
+}
+
 export type ChatIdentity = { cwd: string; key: string; nativeId?: string };
 export type DraftImage = ChatImage & { id: string; name: string };
 type Draft = { text: string; files: string[]; time: number; images?: boolean };
@@ -59,6 +68,14 @@ export class ChatDrafts {
 
 	saveQueue<Input>(agent: string, chat: ChatIdentity, items: readonly QueuedPrompt<Input>[]): void {
 		this.write('chatQueue:' + this.key(agent, chat), items.length ? items : undefined);
+	}
+
+	model(agent: string, chat: ChatIdentity): ChatModel | undefined {
+		return readChatModel(this.store.get('chatModel:' + this.key(agent, chat)));
+	}
+
+	saveModel(agent: string, chat: ChatIdentity, model: ChatModel): void {
+		this.write('chatModel:' + this.key(agent, chat), model);
 	}
 
 	panelPermission(agent: string, chat: ChatIdentity): unknown {

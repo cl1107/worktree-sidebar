@@ -15,11 +15,11 @@ Worktrees 是 macOS 本地 VS Code 扩展。在同一窗口的活动栏打开 **
 
 ## Codex GUI
 
-在 VS Code 用户设置中将 `worktreeSidebar.codexInterface` 设为 `gui`，然后点击目标 worktree 行上的 Codex 图标。默认使用 `gui`，可改为 `tui` 打开终端。GUI 将所选 worktree 的绝对路径设为 Codex 会话工作目录，可以在同一窗口并行使用多个 worktree。编辑器显示流式回复、命令输出、文件改动和审批请求，可停止当前回复。打开 **History** 后可直接输入关键词，搜索当前 worktree 的 Codex 会话标题。选择结果可恢复会话并继续对话。输入区的 **Model** 可选择模型和推理强度，应用于后续消息。
+在 VS Code 用户设置中将 `worktreeSidebar.codexInterface` 设为 `gui`，然后点击目标 worktree 行上的 Codex 图标。默认使用 `gui`，可改为 `tui` 打开终端。GUI 将所选 worktree 的绝对路径设为 Codex 会话工作目录，可以在同一窗口并行使用多个 worktree。编辑器显示流式回复、命令输出、文件改动和审批请求，可停止当前回复。打开 **History** 后可直接输入关键词，搜索当前 worktree 的 Codex 会话标题。选择结果可恢复会话并继续对话。输入区的 **Model** 可选择模型和推理强度。Codex 与 Antigravity 分别保存最近的选择，新会话和重启 VS Code 后也会沿用。已选过模型的历史会话会恢复该会话的选择。
 
 在 VS Code 文件资源管理器、编辑器或 Worktrees 文件树右键选择 **Add to Codex**，可将文件加到所属 worktree 的 Codex 输入区。也可以从文件资源管理器或 Worktrees 文件树拖入同一 worktree 的 Codex 编辑器，放下时请按住 Shift。发送消息时会带上所选文件的相对路径。
 
-GUI 直接从 Codex 预设的 `executable` 启动本机 CLI 的 `app-server`，沿用 CLI 的登录状态和 Codex 配置。可以使用 VS Code 的 PATH 或指定绝对路径。GUI 启动参数由扩展管理，预设的 `args` 和 `interactiveShell` 用于 TUI。建议使用已验证的 Codex CLI 0.167.2 或更新版本。进程在首次发送消息或查看历史时启动，同一窗口中使用相同可执行文件的会话共享进程。
+GUI 直接从 Codex 预设的 `executable` 启动本机 CLI 的 `app-server`，沿用 CLI 的登录状态和 Codex 配置。可以使用 VS Code 的 PATH 或指定绝对路径。GUI 启动参数由扩展管理，预设的 `args` 和 `interactiveShell` 用于 TUI。建议使用已验证的 Codex CLI 0.167.2 或更新版本。打开聊天编辑器时会在后台启动 Codex 进程，同一窗口中使用相同可执行文件的会话共享进程。
 
 ## Antigravity GUI
 

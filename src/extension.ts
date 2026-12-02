@@ -27,7 +27,7 @@ type Target = { ref: string; commit: string };
 
 export async function activate(context: vscode.ExtensionContext) {
 	const log = vscode.window.createOutputChannel('Worktrees', { log: true });
-	const terminals = new Terminals(() => tree.changed.fire(undefined));
+	const terminals = new Terminals(context.extensionUri, () => tree.changed.fire(undefined));
 	const version = String(context.extension.packageJSON.version);
 	const drafts = new ChatDrafts(context.workspaceState, log);
 	const chatDiffs = new ChatDiffs();

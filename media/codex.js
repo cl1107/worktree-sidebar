@@ -189,13 +189,8 @@
 		entry.actions.classList.toggle('has-turn', Boolean(row.turnId));
 		entry.diff.hidden = !row.hasDiff;
 		if (row.images?.length && !entry.media.childElementCount) {
-			const thumbnails = row.images.filter(url => /^data:image\/(?:png|jpeg|gif|webp);base64,/.test(url)).map(url => {
-				const picture = node('img', 'chat-transcript-image');
-				picture.src = url;
-				picture.alt = 'Attached image';
-				picture.loading = 'lazy';
-				return picture;
-			});
+			const thumbnails = row.images.filter(url => /^data:image\/(?:png|jpeg|gif|webp);base64,/.test(url))
+				.map(url => window.chatImages.thumbnail(url, 'attached image', true));
 			entry.media.replaceChildren(...thumbnails);
 			entry.media.hidden = !thumbnails.length;
 		}
@@ -482,8 +477,9 @@
 				contextUsage.title = usage.used.toLocaleString() + ' / ' + usage.limit.toLocaleString() + ' context tokens';
 				contextUsage.setAttribute('aria-valuetext', contextUsage.title);
 			}
-			if (status.textContent !== (state.busy ? state.status : '')) {
-				status.textContent = state.busy ? state.status : '';
+			const statusText = state.busy || state.preparing ? state.status : '';
+			if (status.textContent !== statusText) {
+				status.textContent = statusText;
 			}
 			error.hidden = !state.error;
 			error.textContent = state.error ?? '';

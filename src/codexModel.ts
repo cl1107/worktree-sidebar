@@ -1,7 +1,6 @@
 import * as vscode from 'vscode';
+import type { ChatModel } from './chatDrafts';
 import { record } from './stdioRpc';
-
-export type CodexModelSelection = { model: string; effort?: string };
 
 type ModelChoice = vscode.QuickPickItem & {
 	model: string;
@@ -40,8 +39,8 @@ function parseModel(value: unknown): ModelChoice | undefined {
 export async function pickCodexModel(
 	rpc: { request(method: string, params: object): Promise<unknown> },
 	token: vscode.CancellationToken,
-	current?: CodexModelSelection,
-): Promise<CodexModelSelection | undefined> {
+	current?: ChatModel,
+): Promise<ChatModel | undefined> {
 	const models = new Map<string, ModelChoice>();
 	const cursors = new Set<string>();
 	let cursor: string | null = null;

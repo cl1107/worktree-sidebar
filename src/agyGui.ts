@@ -1,13 +1,14 @@
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { agyCompactCommand, agyContextUsage, agyFileSnapshots, ChatDiffs, ContextUsage, FileSnapshot, pickChatName } from './chatActions';
-import { ChatDrafts, ChatIdentity, DraftImage, newChatIdentity, readDraftImages } from './chatDrafts';
+import { ChatDrafts, ChatIdentity, ChatModel, readChatModel, DraftImage, newChatIdentity, readDraftImages } from './chatDrafts';
 import { WorktreeCompletion, filterChatCompletions } from './chatCompletion';
 import { acpImageInput, chatImageDataUrl, parseChatImages, readWorktreeChatImage } from './chatImages';
 import { ChatQueue, QueuedPrompt } from './chatQueue';
 import { AgyOptions, AgySettingChoice } from './agyOptions';
 import { copyResponse, withFileReferences } from './chatComposer';
 import { agentEditorHtml, markdownAssets, openTranscriptLink } from './agentEditor';
+import { agentIcon } from './agentIcons';
 import { Row, string } from './codexTranscript';
 import { available, canonical, contains } from './git';
 import { message, record, RpcError, RpcId, ServerEvent, StdioRpc } from './stdioRpc';
@@ -15,6 +16,7 @@ import { directExecutable, Preset, SessionFocus } from './terminals';
 import { WorktreeNode, worktreeName } from './tree';
 
 const permissionPreference = 'agyGui.defaultPermission';
+const modelPreference = 'agyGui.defaultModel';
 
 type AgyPrompt = QueuedPrompt<{ files: string[]; images: DraftImage[] }>;
 
@@ -25,6 +27,7 @@ type PendingApproval = { id: RpcId; view: Approval };
 
 export class AgyGui implements vscode.Disposable {
 	private readonly sessions = new Set<AgySession>();
+	private readonly icon: ReturnType<typeof agentIcon>;
 	private readonly media: vscode.Uri;
 	private readonly markdown: vscode.Uri;
 
@@ -37,6 +40,7 @@ export class AgyGui implements vscode.Disposable {
 		readonly drafts: ChatDrafts,
 		readonly diffs: ChatDiffs,
 	) {
+		this.icon = agentIcon(extension, 'agy');
 		this.media = vscode.Uri.joinPath(extension, 'media');
 		this.markdown = markdownAssets(extension);
 	}
@@ -83,6 +87,7 @@ export class AgyGui implements vscode.Disposable {
 			enableScripts: true,
 			localResourceRoots: [this.media, this.markdown],
 		});
+		panel.iconPath = this.icon;
 		panel.webview.options = { enableScripts: true, localResourceRoots: [this.media, this.markdown] };
 		const preference = restored
 			? this.drafts.panelPermission('agy', chat)
@@ -90,7 +95,12 @@ export class AgyGui implements vscode.Disposable {
 		const saved = record(preference);
 		const full = saved?.action === 'full';
 		const mode = saved?.action === 'option' ? string(saved.value) : undefined;
-		const session = new AgySession(this, panel, cwd, branch, executable, number, this.version, full, mode, chat, sessionId);
+		const model = this.drafts.model('agy', chat)
+			?? (sessionId ? undefined : readChatModel(this.globalState.get(modelPreference)));
+		const session = new AgySession(this, panel, cwd, branch, executable, number, this.version, full, mode, chat, model, sessionId);
+		if (model && !sessionId) {
+			this.drafts.saveModel('agy', chat, model);
+		}
 		this.sessions.add(session);
 		if (full || mode) {
 			this.drafts.savePanelPermission('agy', chat, full ? { action: 'full' } : { action: 'option', value: mode });
@@ -105,6 +115,10 @@ export class AgyGui implements vscode.Disposable {
 
 	rememberPermission(choice: AgySettingChoice): Thenable<void> {
 		return this.globalState.update(permissionPreference, choice.action === 'full' ? { action: 'full' } : { action: 'option', value: choice.value });
+	}
+
+	rememberModel(model: ChatModel): Thenable<void> {
+		return this.globalState.update(modelPreference, model);
 	}
 
 	resume(source: AgySession, sessionId: string): void {
@@ -169,6 +183,8 @@ class AgySession {
 	private readonly completion: WorktreeCompletion;
 	private readonly queue: ChatQueue<AgyPrompt['input']>;
 	private draftPrompt?: AgyPrompt;
+	private renderedDraftPrompt = false;
+	private prewarming = false;
 	private error?: string;
 	private timer?: NodeJS.Timeout;
 	focused = performance.now();
@@ -184,6 +200,7 @@ class AgySession {
 		private fullAccess: boolean,
 		private initialMode: string | undefined,
 		private readonly chat: ChatIdentity,
+		private selectedModel: ChatModel | undefined,
 		public sessionId?: string,
 	) {
 		this.completion = new WorktreeCompletion(cwd);
@@ -321,12 +338,22 @@ class AgySession {
 			}
 			const mode = this.initialMode;
 			if (mode && this.sessionId) {
-				if (this.options.offersMode(mode)) {
+				if (this.options.offers('mode', mode)) {
 					await this.options.apply('mode', mode, this.sessionId, rpc);
 				} else {
 					void vscode.window.showWarningMessage('Antigravity does not offer your saved permission mode. This session uses the available default.');
 				}
 				this.initialMode = undefined;
+			}
+			const selected = this.selectedModel;
+			if (selected && this.sessionId) {
+				if (this.options.offers('model', selected.model)) {
+					await this.options.apply('model', selected.model, this.sessionId, rpc);
+					if (selected.effort && this.options.offers('thought_level', selected.effort)) {
+						await this.options.apply('thought_level', selected.effort, this.sessionId, rpc);
+					}
+				}
+				this.gui.drafts.saveModel('agy', this.chat, selected);
 			}
 		} catch (error) {
 			rpc.close(new Error(message(error)));
@@ -517,6 +544,17 @@ class AgySession {
 				this.publish(true);
 				if (this.sessionId && !this.attached && !this.error) {
 					this.run(async () => { await this.attach(); });
+				} else if (!this.sessionId && !this.prewarming && !this.error) {
+					this.prewarming = true;
+					void this.attach().catch(error => {
+						if (!this.closed && !this.busy && !this.error) {
+							this.error = this.gui.report(error);
+						}
+					}).finally(() => {
+						this.prewarming = false;
+						this.schedule();
+					});
+					this.schedule();
 				}
 				this.drainQueue();
 				break;
@@ -681,6 +719,13 @@ class AgySession {
 			return false;
 		}
 		await this.options.apply(category, choice.value, this.sessionId, rpc);
+		const model = this.options.current('model');
+		if (model) {
+			const selection = { model, effort: this.options.current('thought_level') };
+			this.selectedModel = selection;
+			this.gui.drafts.saveModel('agy', this.chat, selection);
+			await this.gui.rememberModel(selection);
+		}
 		return true;
 	}
 
@@ -738,6 +783,25 @@ class AgySession {
 		}
 	}
 
+	private acknowledgeDraftPrompt(echoed: boolean): void {
+		const item = this.draftPrompt;
+		if (!item) {
+			return;
+		}
+		this.draftPrompt = undefined;
+		this.acceptPrompt(item);
+		if (!echoed) {
+			this.renderedDraftPrompt = true;
+			this.upsert({
+				id: 'message:' + ++this.sequence,
+				label: 'You',
+				text: withFileReferences(item.text, item.input.files),
+				images: item.input.images.map(chatImageDataUrl),
+			});
+		}
+		this.schedule();
+	}
+
 	private async prompt(item: AgyPrompt, draft: boolean): Promise<void> {
 		await this.verifyDirectory();
 		const rpc = await this.attach();
@@ -750,6 +814,7 @@ class AgySession {
 		this.prompting = true;
 		this.turnSequence++;
 		this.draftPrompt = draft ? item : undefined;
+		this.renderedDraftPrompt = false;
 		this.chunk = undefined;
 		this.schedule();
 		try {
@@ -760,12 +825,11 @@ class AgySession {
 			if (!string(response?.stopReason)) {
 				throw new Error('Antigravity returned an invalid prompt response.');
 			}
-			if (this.draftPrompt) {
-				this.acceptPrompt(this.draftPrompt);
-			}
+			this.acknowledgeDraftPrompt(false);
 		} finally {
 			this.prompting = false;
 			this.draftPrompt = undefined;
+			this.renderedDraftPrompt = false;
 			this.stopping = false;
 			this.chunk = undefined;
 			if (this.rpc === rpc) {
@@ -792,6 +856,7 @@ class AgySession {
 				}
 				return;
 			}
+			this.acknowledgeDraftPrompt(false);
 			this.permission(rpc, id, params);
 			return;
 		}
@@ -811,6 +876,9 @@ class AgySession {
 			return;
 		}
 		this.options.update(update);
+		if (kind === 'plan' || kind === 'tool_call' || kind === 'tool_call_update' || kind === 'agent_message_chunk' || kind === 'agent_thought_chunk') {
+			this.acknowledgeDraftPrompt(false);
+		}
 		switch (kind) {
 			case 'usage_update':
 				this.usage = agyContextUsage(update);
@@ -835,9 +903,13 @@ class AgySession {
 			case 'agent_thought_chunk': {
 				const content = record(update.content);
 				const text = content?.type === 'text' ? string(content.text) : content?.type === 'image' ? '[Image]' : undefined;
-				if ((text || content?.type === 'image') && kind === 'user_message_chunk' && this.draftPrompt) {
-					this.acceptPrompt(this.draftPrompt);
-					this.draftPrompt = undefined;
+				if (kind === 'user_message_chunk') {
+					if (this.renderedDraftPrompt) {
+						break;
+					}
+					if (text) {
+						this.acknowledgeDraftPrompt(true);
+					}
 				}
 				if (content?.type === 'image' && kind !== 'agent_thought_chunk') {
 					try {
@@ -948,6 +1020,22 @@ class AgySession {
 		}, 32);
 	}
 
+	private status(): string {
+		if (this.stopping) {
+			return 'Stopping…';
+		}
+		if (this.approvals.size) {
+			return 'Waiting for approval…';
+		}
+		if (this.prompting) {
+			return this.draftPrompt ? 'Sending…' : 'Antigravity is working…';
+		}
+		if (this.prewarming || (this.busy && !this.attached)) {
+			return 'Preparing Antigravity…';
+		}
+		return this.busy ? 'Loading…' : 'Ready';
+	}
+
 	private publish(reset: boolean): void {
 		const rows = [...(reset ? this.rows.values() : this.changed)];
 		this.reset = false;
@@ -956,9 +1044,9 @@ class AgySession {
 		void this.panel.webview.postMessage({
 			type: 'update', reset, chat: this.chat, draft: reset ? this.draftText : undefined, draftImages: reset ? this.draftImages : undefined, rows, sent: this.sent, queue: this.queue.view(), attachments: [...this.references], approvals: [...this.approvals.values()].map(approval => approval.view),
 			state: {
-				model: model ? { model, effort: this.options.label('thought_level') } : undefined,
+				model: model ? { model, effort: this.options.label('thought_level') } : this.attached ? undefined : this.selectedModel,
 				permission: this.fullAccess ? 'Full access' : this.options.label('mode'),
-				status: this.stopping ? 'Stopping…' : this.prompting ? 'Antigravity is working…' : this.busy ? 'Loading…' : 'Ready',
+				status: this.status(), preparing: this.prewarming,
 				busy: this.busy || this.approvals.size > 0, canStop: this.prompting && !this.stopping, chatName: this.chatName, usage: this.usage,
 				canQueue: this.prompting && !this.stopping, canImages: this.canImages !== false, error: this.error,
 			},

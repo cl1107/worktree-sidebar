@@ -2,6 +2,7 @@ import { constants } from 'node:fs';
 import { access, stat } from 'node:fs/promises';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
+import { agentIcon } from './agentIcons';
 import { contains } from './git';
 import { WorktreeNode, worktreeName } from './tree';
 
@@ -56,7 +57,7 @@ export class Terminals implements vscode.Disposable {
 	private sequence = 0;
 	private readonly listeners: vscode.Disposable[];
 
-	constructor(private readonly onChange: () => void) {
+	constructor(private readonly extension: vscode.Uri, private readonly onChange: () => void) {
 		this.listeners = [
 			vscode.window.onDidCloseTerminal(terminal => {
 				this.focused.delete(terminal);
@@ -198,6 +199,11 @@ export class Terminals implements vscode.Disposable {
 			const counterKey = JSON.stringify([repo, node.location, id]);
 			const number = (this.counters.get(counterKey) ?? 0) + 1;
 			agent = { id, number, counterKey };
+			if (id === 'codex' || id === 'grok' || id === 'agy') {
+				options.iconPath = agentIcon(this.extension, id);
+			} else {
+				options.iconPath = new vscode.ThemeIcon(id === 'copilot' ? 'copilot' : 'hubot');
+			}
 			options.name += ` #${number}`;
 		}
 		const terminal = vscode.window.createTerminal(options);

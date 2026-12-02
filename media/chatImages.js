@@ -59,6 +59,58 @@
 		return images;
 	}
 
+	let preview;
+
+	function openPreview(source, name) {
+		if (!preview) {
+			const dialog = document.createElement('dialog');
+			dialog.className = 'chat-image-dialog';
+			dialog.setAttribute('aria-label', 'Image preview');
+			const close = document.createElement('button');
+			close.type = 'button';
+			close.className = 'secondary';
+			close.textContent = '×';
+			close.setAttribute('aria-label', 'Close image preview');
+			close.autofocus = true;
+			close.addEventListener('click', () => dialog.close());
+			dialog.addEventListener('click', event => {
+				if (event.target === dialog) {
+					dialog.close();
+				}
+			});
+			const image = document.createElement('img');
+			dialog.addEventListener('close', () => {
+				if (!dialog.open) {
+					image.removeAttribute('src');
+				}
+			});
+			dialog.append(close, image);
+			document.body.append(dialog);
+			preview = { dialog, image };
+		}
+		const { dialog, image } = preview;
+		image.src = source;
+		image.alt = name;
+		dialog.showModal();
+	}
+
+	function thumbnail(source, name, inTranscript = false) {
+		const button = document.createElement('button');
+		button.type = 'button';
+		button.className = 'chat-image-thumbnail';
+		button.setAttribute('aria-label', 'Enlarge ' + name);
+		const image = document.createElement('img');
+		image.src = source;
+		image.alt = '';
+		if (inTranscript) {
+			image.className = 'chat-transcript-image';
+			image.loading = 'lazy';
+		}
+		button.append(image);
+		button.addEventListener('click', () => openPreview(source, name));
+		return button;
+	}
+
 	function create({ saved, changed, controlsChanged }) {
 		const list = document.getElementById('chat-images');
 		const picker = document.getElementById('chat-image-input');
@@ -80,9 +132,6 @@
 			list.replaceChildren(...images.map(image => {
 				const item = document.createElement('li');
 				item.className = 'chat-image-attachment';
-				const thumbnail = document.createElement('img');
-				thumbnail.src = dataUrl(image);
-				thumbnail.alt = '';
 				const name = document.createElement('span');
 				name.className = 'chat-image-name';
 				name.textContent = image.name;
@@ -99,7 +148,7 @@
 					changed();
 					prompt.focus();
 				});
-				item.append(thumbnail, name, remove);
+				item.append(thumbnail(dataUrl(image), image.name), name, remove);
 				return item;
 			}));
 			list.hidden = !images.length;
@@ -256,5 +305,5 @@
 		};
 	}
 
-	window.chatImages = { create, installMarkdownImages, dataUrl };
+	window.chatImages = { create, installMarkdownImages, thumbnail, dataUrl };
 })();
