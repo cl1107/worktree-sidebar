@@ -3,26 +3,27 @@
 	flex-wrap: wrap;
 	gap: 6px;
 	list-style: none;
-	margin: 0;
-	padding: 8px 10px 0;
+	margin: 0 0 6px;
+	padding: 2px 2px 0;
 }
 
 .chat-image-attachment {
 	display: flex;
 	align-items: center;
 	gap: 6px;
-	max-width: 12rem;
-	padding: 3px 4px;
-	border: 1px solid var(--separator);
-	border-radius: 5px;
+	max-width: 13rem;
+	padding: 3px 4px 3px 4px;
+	border: 1px solid var(--border-subtle, var(--separator));
+	border-radius: var(--radius-sm, 8px);
+	background: var(--surface);
 }
 
 .chat-image-attachment img {
-	width: 32px;
-	height: 32px;
+	width: 30px;
+	height: 30px;
 	flex: none;
-	object-fit: contain;
-	border-radius: 3px;
+	object-fit: cover;
+	border-radius: 5px;
 }
 
 .chat-image-name {
@@ -30,17 +31,31 @@
 	overflow: hidden;
 	text-overflow: ellipsis;
 	white-space: nowrap;
-	font-size: 0.9em;
+	font-size: 0.86em;
+	color: var(--fg-secondary);
 }
 
 .chat-image-attachment button {
-	min-width: 26px;
-	padding-inline: 4px;
+	width: 22px;
+	min-width: 22px;
+	height: 22px;
+	min-height: 22px;
+	padding: 0;
+	border: 0;
+	border-radius: 5px;
+	background: transparent;
+	color: var(--muted);
+}
+
+.chat-image-attachment button:hover:not(:disabled) {
+	background: var(--surface-hover);
+	color: var(--fg);
 }
 
 #chat-image-error {
-	margin: 4px 10px 0;
-	color: var(--vscode-errorForeground);
+	margin: 2px 4px 6px;
+	color: var(--danger, var(--vscode-errorForeground));
+	font-size: 0.88em;
 	overflow-wrap: anywhere;
 }
 
@@ -49,7 +64,7 @@
 	max-width: 100%;
 	max-height: 26rem;
 	object-fit: contain;
-	border-radius: 4px;
+	border-radius: var(--radius-sm, 8px);
 }
 
 button.chat-image-thumbnail {
@@ -57,14 +72,14 @@ button.chat-image-thumbnail {
 	min-height: 0;
 	padding: 0;
 	border: 0;
-	border-radius: 4px;
+	border-radius: var(--radius-sm, 8px);
 	background: transparent;
 	cursor: zoom-in;
 }
 
 button.chat-image-thumbnail:hover:not(:disabled) {
 	background: transparent;
-	outline: 1px solid var(--vscode-focusBorder);
+	outline: 1px solid var(--focus-ring, var(--vscode-focusBorder));
 }
 
 .chat-image-thumbnail img {
@@ -72,28 +87,36 @@ button.chat-image-thumbnail:hover:not(:disabled) {
 }
 
 .chat-image-dialog {
-	max-width: calc(100% - 24px);
-	max-height: calc(100% - 24px);
-	padding: 8px;
-	border: 1px solid var(--separator);
-	border-radius: 8px;
-	background: var(--vscode-editorWidget-background, var(--vscode-editor-background));
+	max-width: calc(100% - 28px);
+	max-height: calc(100% - 28px);
+	padding: 10px;
+	border: 1px solid var(--border-default, var(--separator));
+	border-radius: var(--radius-md, 12px);
+	background: var(--surface-elevated, var(--vscode-editorWidget-background));
+	box-shadow: var(--shadow-popover, 0 12px 32px rgb(0 0 0 / 0.35));
 }
 
 .chat-image-dialog::backdrop {
-	background: rgb(0 0 0 / 70%);
+	background: rgb(0 0 0 / 68%);
+	backdrop-filter: blur(4px);
 	cursor: zoom-out;
 }
 
 .chat-image-dialog button {
-	display: block;
+	display: flex;
+	width: 28px;
+	min-width: 28px;
+	height: 28px;
+	padding: 0;
 	margin: 0 0 8px auto;
+	border-radius: var(--radius-sm, 8px);
 }
 
 .chat-image-dialog img {
 	display: block;
-	max-width: calc(100vw - 42px);
-	max-height: calc(100dvh - 70px);
+	max-width: calc(100vw - 48px);
+	max-height: calc(100dvh - 80px);
 	margin-inline: auto;
+	border-radius: var(--radius-xs, 6px);
 	object-fit: contain;
 }

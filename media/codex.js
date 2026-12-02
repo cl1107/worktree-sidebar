@@ -22,26 +22,47 @@
 		token.attrSet('href', '#');
 		return renderer.renderToken(tokens, index, options);
 	};
+
 	const approvals = document.getElementById('approvals');
 	const history = document.getElementById('history');
 	const reference = document.getElementById('reference');
 	const skill = document.getElementById('skill');
 	const permissions = document.getElementById('permissions');
+	const permissionsLabel = document.getElementById('permissions-label');
 	const newChat = document.getElementById('new-chat');
 	const chatActions = document.getElementById('chat-actions');
 	const chatTitle = document.getElementById('chat-title');
 	const contextUsage = document.getElementById('context-usage');
+	const contextUsageText = document.getElementById('context-usage-text');
+	const contextRingFill = contextUsage?.querySelector('.context-ring-fill');
 	const older = document.getElementById('older');
 	const composer = document.getElementById('composer');
 	const attachments = document.getElementById('attachments');
 	const status = document.getElementById('status');
 	const error = document.getElementById('error');
 	const prompt = document.getElementById('prompt');
+	const modelPicker = document.getElementById('model-picker');
 	const model = document.getElementById('model');
+	const modelLabel = document.getElementById('model-label');
+	const modelMenu = document.getElementById('model-menu');
+	const modelSearchWrap = document.getElementById('model-search-wrap');
+	const modelSearch = document.getElementById('model-search');
+	const modelList = document.getElementById('model-list');
+	const modelEmpty = document.getElementById('model-empty');
+	const effortPicker = document.getElementById('effort-picker');
+	const effort = document.getElementById('effort');
+	const effortLabel = document.getElementById('effort-label');
+	const effortMenu = document.getElementById('effort-menu');
+	const effortHeader = document.getElementById('effort-header');
+	const effortList = document.getElementById('effort-list');
 	const queued = document.getElementById('queued');
 	const steer = document.getElementById('steer');
 	const stop = document.getElementById('stop');
 	const send = document.getElementById('send');
+	const sendDefaultHtml = send.innerHTML;
+
+	const svgNS = 'http://www.w3.org/2000/svg';
+	const ringCircumference = 2 * Math.PI * 6;
 	const entries = new Map();
 	const dirtyMarkdown = new Set();
 	const approvalCards = new Map();
@@ -53,12 +74,17 @@
 	let stopping = false;
 	let loadingOlder = false;
 	let loadingHistory = false;
-	let choosingModel = false;
 	let choosingPermission = false;
 
 	let following = true;
 	let lastQueue = '';
 	const queueEdits = new Map();
+
+	let openMenu = null;
+	let modelQuery = '';
+	let activeOptionIndex = -1;
+	let optimisticModel = null;
+	let optimisticEffort = null;
 
 	prompt.value = saved?.draft ?? '';
 	const postMessage = message => vscode.postMessage(message);
@@ -74,6 +100,38 @@
 	});
 	transcript.setAttribute('aria-label', 'Conversation');
 
+	function svgIcon(paths, className = 'icon') {
+		const svg = document.createElementNS(svgNS, 'svg');
+		svg.setAttribute('class', className);
+		svg.setAttribute('viewBox', '0 0 16 16');
+		svg.setAttribute('aria-hidden', 'true');
+		for (const d of paths) {
+			const path = document.createElementNS(svgNS, 'path');
+			path.setAttribute('d', d);
+			svg.append(path);
+		}
+		return svg;
+	}
+
+	const checkIcon = () => svgIcon(['M3.5 8.5 6.5 11.5 12.5 5'], 'icon picker-check');
+	const chevronRightIcon = () => svgIcon(['M6 4.25 10 8l-4 3.75'], 'icon disclosure-chevron');
+	const copyIcon = () => svgIcon([
+		'M5.75 5.75h6.5a1 1 0 0 1 1 1v6.5a1 1 0 0 1-1 1h-6.5a1 1 0 0 1-1-1v-6.5a1 1 0 0 1 1-1Z',
+		'M10.25 5.75V3.75a1 1 0 0 0-1-1h-5.5a1 1 0 0 0-1 1v5.5a1 1 0 0 0 1 1h2',
+	]);
+	const fileIcon = () => svgIcon([
+		'M4.25 2.5h4.5l3 3v8a1 1 0 0 1-1 1h-6.5a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1Z',
+		'M8.75 2.5v3h3',
+	]);
+	const closeIcon = () => svgIcon(['M4.5 4.5 11.5 11.5', 'M11.5 4.5 4.5 11.5']);
+	const arrowUpIcon = () => svgIcon(['M8 12.25V3.75', 'M4.5 7.25 8 3.75l3.5 3.5']);
+	const arrowDownIcon = () => svgIcon(['M8 3.75v8.5', 'M4.5 8.75 8 12.25l3.5-3.5']);
+	const alertIcon = () => svgIcon([
+		'M8 2.25 13.75 12.5a.75.75 0 0 1-.65 1.12H2.9a.75.75 0 0 1-.65-1.12L8 2.25Z',
+		'M8 6.25v3',
+		'M8 11.25h.01',
+	], 'icon approval-icon');
+
 	function persistDraft(report = true) {
 		vscode.setState({ draft: prompt.value, chat, pending: pendingDraft });
 		if (report) {
@@ -81,14 +139,358 @@
 		}
 	}
 
+	function normalizeEffortTier(value) {
+		if (!value) {
+			return '';
+		}
+		const lower = String(value).toLowerCase().trim();
+		if (lower === 'none' || lower === 'off') {
+			return 'none';
+		}
+		if (lower === 'minimal' || lower === 'min') {
+			return 'minimal';
+		}
+		if (lower === 'low') {
+			return 'low';
+		}
+		if (lower === 'medium' || lower === 'med' || lower === 'balanced' || lower === 'default') {
+			return 'medium';
+		}
+		if (lower === 'high') {
+			return 'high';
+		}
+		if (lower === 'xhigh' || lower === 'extra_high' || lower === 'extra high' || lower === 'max' || lower === 'maximum') {
+			return 'max';
+		}
+		return 'medium';
+	}
+
+	function currentPickerState() {
+		const picker = state?.modelPicker;
+		if (picker) {
+			return picker;
+		}
+		const fallback = state?.model;
+		return {
+			loading: false,
+			busy: false,
+			model: fallback?.model ? { value: fallback.model, label: fallback.model } : undefined,
+			effort: fallback?.effort ? { value: fallback.effort, label: fallback.effort } : undefined,
+			models: [],
+			efforts: [],
+			effortLabel: 'Reasoning effort',
+		};
+	}
+
+	function closePickers(restoreFocus = false) {
+		const previous = openMenu;
+		openMenu = null;
+		activeOptionIndex = -1;
+		if (modelMenu) {
+			modelMenu.hidden = true;
+			modelMenu.style.removeProperty('--menu-shift');
+		}
+		if (model) {
+			model.setAttribute('aria-expanded', 'false');
+		}
+		if (effortMenu) {
+			effortMenu.hidden = true;
+			effortMenu.style.removeProperty('--menu-shift');
+		}
+		if (effort) {
+			effort.setAttribute('aria-expanded', 'false');
+		}
+		if (restoreFocus) {
+			if (previous === 'model') {
+				model?.focus();
+			} else if (previous === 'effort') {
+				effort?.focus();
+			}
+		}
+	}
+
+	function positionMenu(menu) {
+		if (!menu || menu.hidden) {
+			return;
+		}
+		menu.style.setProperty('--menu-shift', '0px');
+		const rect = menu.getBoundingClientRect();
+		const margin = 10;
+		let shift = 0;
+		if (rect.left < margin) {
+			shift = margin - rect.left;
+		} else if (rect.right > window.innerWidth - margin) {
+			shift = window.innerWidth - margin - rect.right;
+		}
+		if (shift !== 0) {
+			menu.style.setProperty('--menu-shift', `${Math.round(shift)}px`);
+		}
+	}
+
+	function setHighlighted(list, index) {
+		const options = list ? [...list.querySelectorAll('.picker-option')] : [];
+		if (!options.length) {
+			activeOptionIndex = -1;
+			return;
+		}
+		activeOptionIndex = Math.max(0, Math.min(index, options.length - 1));
+		for (let i = 0; i < options.length; i++) {
+			options[i].dataset.highlighted = String(i === activeOptionIndex);
+		}
+		options[activeOptionIndex].scrollIntoView({ block: 'nearest' });
+	}
+
+	function renderModelMenu() {
+		if (!modelMenu || !modelList || !modelEmpty) {
+			return;
+		}
+		const picker = currentPickerState();
+		const models = picker.models ?? [];
+		const activeValue = optimisticModel ?? picker.model?.value;
+		const showSearch = models.length >= 7;
+		if (modelSearchWrap) {
+			modelSearchWrap.hidden = !showSearch;
+		}
+		const query = showSearch ? modelQuery.trim().toLowerCase() : '';
+		const filtered = query
+			? models.filter(item =>
+				item.label.toLowerCase().includes(query)
+				|| item.value.toLowerCase().includes(query)
+				|| (item.description ?? '').toLowerCase().includes(query))
+			: models;
+
+		modelList.replaceChildren();
+		if (picker.loading && !models.length) {
+			modelList.hidden = true;
+			modelEmpty.hidden = false;
+			modelEmpty.textContent = 'Loading models…';
+			return;
+		}
+		if (!filtered.length) {
+			modelList.hidden = true;
+			modelEmpty.hidden = false;
+			modelEmpty.textContent = models.length ? 'No matching models' : 'No models available';
+			return;
+		}
+
+		modelList.hidden = false;
+		modelEmpty.hidden = true;
+		let selectedIndex = -1;
+		filtered.forEach((item, index) => {
+			const selected = item.value === activeValue;
+			if (selected) {
+				selectedIndex = index;
+			}
+			const option = node('button', 'picker-option');
+			option.type = 'button';
+			option.setAttribute('role', 'option');
+			option.setAttribute('aria-selected', String(selected));
+			option.dataset.value = item.value;
+			const body = node('span', 'picker-option-body');
+			const titleRow = node('span', 'picker-option-title-row');
+			titleRow.append(node('span', 'picker-option-title', item.label));
+			if (item.default) {
+				titleRow.append(node('span', 'picker-badge', 'Default'));
+			}
+			body.append(titleRow);
+			if (item.description) {
+				body.append(node('span', 'picker-option-desc', item.description));
+			}
+			const checkSlot = node('span', 'picker-check-slot');
+			if (selected) {
+				checkSlot.append(checkIcon());
+			}
+			option.append(body, checkSlot);
+			option.addEventListener('pointerenter', () => setHighlighted(modelList, index));
+			option.addEventListener('mousedown', event => event.preventDefault());
+			option.addEventListener('click', () => chooseModel(item));
+			modelList.append(option);
+		});
+		if (openMenu === 'model') {
+			setHighlighted(modelList, selectedIndex >= 0 ? selectedIndex : 0);
+			requestAnimationFrame(() => positionMenu(modelMenu));
+		}
+	}
+
+	function renderEffortMenu() {
+		if (!effortMenu || !effortList) {
+			return;
+		}
+		const picker = currentPickerState();
+		const efforts = picker.efforts ?? [];
+		const activeValue = optimisticEffort ?? picker.effort?.value;
+		if (effortHeader) {
+			effortHeader.textContent = picker.effortLabel || 'Reasoning effort';
+		}
+		effortList.replaceChildren();
+		let selectedIndex = -1;
+		efforts.forEach((item, index) => {
+			const selected = item.value === activeValue;
+			if (selected) {
+				selectedIndex = index;
+			}
+			const option = node('button', 'picker-option picker-option-compact');
+			option.type = 'button';
+			option.setAttribute('role', 'option');
+			option.setAttribute('aria-selected', String(selected));
+			option.dataset.value = item.value;
+			const tier = normalizeEffortTier(item.value);
+			const dot = node('span', 'effort-dot');
+			if (tier) {
+				dot.dataset.tier = tier;
+			}
+			const body = node('span', 'picker-option-body');
+			const titleRow = node('span', 'picker-option-title-row');
+			titleRow.append(dot, node('span', 'picker-option-title', item.label));
+			if (item.default) {
+				titleRow.append(node('span', 'picker-badge', 'Default'));
+			}
+			body.append(titleRow);
+			if (item.description) {
+				body.append(node('span', 'picker-option-desc', item.description));
+			}
+			const checkSlot = node('span', 'picker-check-slot');
+			if (selected) {
+				checkSlot.append(checkIcon());
+			}
+			option.append(body, checkSlot);
+			option.addEventListener('pointerenter', () => setHighlighted(effortList, index));
+			option.addEventListener('mousedown', event => event.preventDefault());
+			option.addEventListener('click', () => chooseEffort(item));
+			effortList.append(option);
+		});
+		if (openMenu === 'effort') {
+			setHighlighted(effortList, selectedIndex >= 0 ? selectedIndex : 0);
+			requestAnimationFrame(() => positionMenu(effortMenu));
+		}
+	}
+
+	function chooseModel(item) {
+		const picker = currentPickerState();
+		closePickers(false);
+		prompt.focus();
+		if (item.value === picker.model?.value) {
+			return;
+		}
+		optimisticModel = item.value;
+		if (modelLabel) {
+			modelLabel.textContent = item.label;
+		}
+		postMessage({ type: 'selectModel', model: item.value });
+	}
+
+	function chooseEffort(item) {
+		const picker = currentPickerState();
+		closePickers(false);
+		prompt.focus();
+		if (item.value === picker.effort?.value) {
+			return;
+		}
+		optimisticEffort = item.value;
+		if (effortLabel) {
+			effortLabel.textContent = item.label;
+		}
+		if (effort) {
+			effort.dataset.tier = normalizeEffortTier(item.value);
+		}
+		postMessage({ type: 'selectEffort', effort: item.value });
+	}
+
+	function openPickerMenu(kind) {
+		if (openMenu === kind) {
+			closePickers(true);
+			return;
+		}
+		completion.close();
+		closePickers(false);
+		const picker = currentPickerState();
+		if (kind === 'model' && modelMenu && model) {
+			openMenu = 'model';
+			modelQuery = '';
+			if (modelSearch) {
+				modelSearch.value = '';
+			}
+			modelMenu.tabIndex = -1;
+			modelMenu.hidden = false;
+			model.setAttribute('aria-expanded', 'true');
+			if (!picker.models.length && !picker.loading) {
+				postMessage({ type: 'loadModels' });
+			}
+			renderModelMenu();
+			requestAnimationFrame(() => {
+				positionMenu(modelMenu);
+				if (modelSearch && modelSearchWrap && !modelSearchWrap.hidden) {
+					modelSearch.focus();
+				} else {
+					modelMenu.focus({ preventScroll: true });
+				}
+			});
+		} else if (kind === 'effort' && effortMenu && effort && picker.efforts.length > 0) {
+			openMenu = 'effort';
+			effortMenu.tabIndex = -1;
+			effortMenu.hidden = false;
+			effort.setAttribute('aria-expanded', 'true');
+			renderEffortMenu();
+			requestAnimationFrame(() => {
+				positionMenu(effortMenu);
+				effortMenu.focus({ preventScroll: true });
+			});
+		}
+	}
+
+	function refreshPickers(disabled) {
+		if (!modelPicker || !model || !modelLabel) {
+			return;
+		}
+		const picker = currentPickerState();
+		const pickerDisabled = disabled || Boolean(picker.busy);
+		model.disabled = pickerDisabled;
+		model.dataset.busy = String(Boolean(picker.busy));
+		const activeModelLabel = picker.model?.label
+			?? (picker.loading ? 'Loading…' : 'Model');
+		modelLabel.textContent = activeModelLabel;
+		model.title = picker.model
+			? `${picker.model.label} (${picker.model.value})`
+			: 'Choose model';
+
+		if (effortPicker && effort && effortLabel) {
+			const hasEfforts = picker.efforts.length > 0;
+			const shownEffort = picker.effort;
+			effortPicker.hidden = !hasEfforts && !shownEffort;
+			const effortText = shownEffort?.label ?? picker.efforts[0]?.label ?? '';
+			effortLabel.textContent = effortText;
+			const tier = normalizeEffortTier(shownEffort?.value ?? picker.efforts[0]?.value);
+			effort.dataset.tier = tier;
+			effort.disabled = pickerDisabled || !hasEfforts;
+			const effortHeading = picker.effortLabel || 'Reasoning effort';
+			effort.title = effortText ? `${effortHeading}: ${effortText}` : effortHeading;
+			effort.setAttribute('aria-label', effort.title);
+		}
+
+		if (pickerDisabled && openMenu) {
+			closePickers(false);
+		} else if (openMenu === 'model') {
+			renderModelMenu();
+		} else if (openMenu === 'effort') {
+			renderEffortMenu();
+		}
+	}
+
 	function refreshControls() {
 		const waiting = !state || state.busy || pendingDraft !== undefined;
-		const actionInProgress = loadingHistory || loadingOlder || choosingModel || choosingPermission || completion.isPending();
+		const actionInProgress = loadingHistory || loadingOlder || choosingPermission || completion.isPending();
 		const canSubmit = state && (!state.busy || state.canQueue) && pendingDraft === undefined
 			&& !actionInProgress && !images.reading && (Boolean(prompt.value.trim()) || images.items.length > 0);
 		send.disabled = !canSubmit;
-		send.textContent = state?.canQueue ? 'Queue' : '↑';
-		send.title = state?.canQueue ? 'Queue message' : 'Send message';
+		if (state?.canQueue) {
+			send.textContent = 'Queue';
+			send.title = 'Queue message';
+		} else {
+			if (send.innerHTML !== sendDefaultHtml) {
+				send.innerHTML = sendDefaultHtml;
+			}
+			send.title = 'Send message';
+		}
 		send.setAttribute('aria-label', send.title);
 		steer.disabled = !canSubmit || !state?.canSteer;
 		steer.hidden = !state?.canSteer;
@@ -99,12 +501,10 @@
 		reference.disabled = (!state?.canQueue && waiting) || actionInProgress;
 		skill.disabled = waiting || actionInProgress;
 		permissions.disabled = waiting || actionInProgress;
-		permissions.textContent = state?.permission ?? 'Permissions';
-		if (model) {
-			model.disabled = waiting || actionInProgress;
-			const selection = state?.model;
-			model.textContent = selection ? [selection.model, selection.effort].filter(Boolean).join(' · ') : 'Model';
+		if (permissionsLabel) {
+			permissionsLabel.textContent = state?.permission ?? 'Permissions';
 		}
+		refreshPickers(waiting || actionInProgress);
 		older.disabled = waiting || actionInProgress;
 		older.hidden = !state?.hasOlder;
 		stop.disabled = stopping;
@@ -117,15 +517,29 @@
 		if (className) {
 			element.className = className;
 		}
-		if (value) {
+		if (value !== undefined && value !== '') {
 			element.textContent = value;
 		}
 		return element;
 	}
 
+	function flashCopied(button, labelNode, defaultText) {
+		const target = labelNode ?? button;
+		clearTimeout(button._copyTimer);
+		target.textContent = 'Copied';
+		button.dataset.copied = 'true';
+		button._copyTimer = setTimeout(() => {
+			target.textContent = defaultText;
+			delete button.dataset.copied;
+		}, 1400);
+	}
+
 	function updateActivityLabel(group) {
 		const count = group.lastElementChild.childElementCount;
-		group.firstElementChild.textContent = `Activity · ${count} ${count === 1 ? 'step' : 'steps'}`;
+		const summaryLabel = group.querySelector('.activity-summary-label');
+		if (summaryLabel) {
+			summaryLabel.textContent = `Activity · ${count} ${count === 1 ? 'step' : 'steps'}`;
+		}
 	}
 
 	function appendEntry(destination, element, folded) {
@@ -136,11 +550,30 @@
 		let group = destination.lastElementChild;
 		if (!group?.classList.contains('activity')) {
 			group = node('details', 'activity');
-			group.append(node('summary'), node('div', 'activity-steps'));
+			const summary = node('summary', 'activity-summary');
+			summary.append(chevronRightIcon(), node('span', 'activity-summary-label'));
+			group.append(summary, node('div', 'activity-steps'));
 			destination.append(group);
 		}
 		group.lastElementChild.append(element);
 		updateActivityLabel(group);
+	}
+
+	function statusCategory(text) {
+		if (!text) {
+			return '';
+		}
+		const lower = String(text).toLowerCase();
+		if (lower.includes('fail') || lower.includes('error') || lower.includes('declin') || lower.includes('cancel')) {
+			return 'error';
+		}
+		if (lower.includes('progress') || lower.includes('running') || lower.includes('pending')) {
+			return 'running';
+		}
+		if (lower.includes('complet') || lower.includes('done') || lower.includes('success')) {
+			return 'done';
+		}
+		return 'neutral';
 	}
 
 	function upsert(row, destination) {
@@ -150,6 +583,9 @@
 			const renderMarkdown = !row.folded && !user;
 			const element = node(row.folded ? 'details' : 'article', row.folded ? 'entry step' : user ? 'entry user' : 'entry reply');
 			const heading = node(row.folded ? 'summary' : 'div', 'entry-heading');
+			if (row.folded) {
+				heading.append(chevronRightIcon());
+			}
 			const label = node('span', 'entry-label', row.label);
 			const badge = node('span', 'entry-status');
 			const body = node('div', renderMarkdown ? 'entry-body markdown' : 'entry-body');
@@ -161,24 +597,32 @@
 			media.hidden = true;
 			element.append(heading, media, body, detail);
 			const actions = node('div', 'message-actions');
-			const action = (className, label, callback) => {
-				const button = node('button', className, label);
+			const action = (className, text, callback, icon) => {
+				const button = node('button', className);
 				button.type = 'button';
-				button.addEventListener('click', callback);
+				const textNode = node('span', undefined, text);
+				if (icon) {
+					button.append(icon);
+				}
+				button.append(textNode);
+				button.addEventListener('click', () => callback(button, textNode));
 				actions.append(button);
 				return button;
 			};
 			if (renderMarkdown) {
-				const copy = action('copy-message', 'Copy', () => postMessage({ type: 'copyResponse', text: entry.text }));
+				const copy = action('ghost-action copy-message', 'Copy', (btn, span) => {
+					postMessage({ type: 'copyResponse', text: entry.text });
+					flashCopied(btn, span, 'Copy');
+				}, copyIcon());
 				copy.setAttribute('aria-label', 'Copy response as Markdown');
 			}
 			if (!row.folded) {
-				action('row-fork', 'Fork', () => postMessage({ type: 'rowFork', id: row.id }));
+				action('ghost-action row-fork', 'Fork', () => postMessage({ type: 'rowFork', id: row.id }));
 				if (user) {
-					action('row-fork', 'Rewind', () => postMessage({ type: 'rowRewind', id: row.id }));
+					action('ghost-action row-fork', 'Rewind', () => postMessage({ type: 'rowRewind', id: row.id }));
 				}
 			}
-			const diff = action('secondary', 'Open diff', () => postMessage({ type: 'openDiff', id: row.id }));
+			const diff = action('ghost-action diff-action', 'Open diff', () => postMessage({ type: 'openDiff', id: row.id }));
 			diff.hidden = true;
 			element.append(actions);
 			entry = { label, badge, body, detail, detailText, media, actions, diff, text: '', renderMarkdown };
@@ -195,6 +639,7 @@
 			entry.media.hidden = !thumbnails.length;
 		}
 		entry.badge.textContent = row.status ?? '';
+		entry.badge.dataset.tone = statusCategory(row.status);
 		setText(entry, row.text);
 		entry.detailText.data = row.detail ?? '';
 		entry.detail.hidden = !row.detail;
@@ -233,11 +678,16 @@
 				const frame = node('div', 'code-frame');
 				const bar = node('div', 'code-toolbar');
 				const language = [...code.classList].find(name => name.startsWith('language-'));
-				const label = node('span', '', language?.slice(9) || 'Code');
-				const copy = node('button', 'copy-message', 'Copy');
+				const label = node('span', 'code-lang', language?.slice(9) || 'code');
+				const copy = node('button', 'ghost-action copy-message');
 				copy.type = 'button';
+				const copyLabel = node('span', undefined, 'Copy');
+				copy.append(copyIcon(), copyLabel);
 				copy.setAttribute('aria-label', 'Copy code block');
-				copy.addEventListener('click', () => postMessage({ type: 'copyResponse', text: code.textContent }));
+				copy.addEventListener('click', () => {
+					postMessage({ type: 'copyResponse', text: code.textContent });
+					flashCopied(copy, copyLabel, 'Copy');
+				});
 				bar.append(label, copy);
 				const pre = code.parentElement;
 				pre.before(frame);
@@ -275,17 +725,26 @@
 		}
 		const cards = items.map((item, index) => {
 			const card = node('div', 'queued-message');
+			const badge = node('span', 'queued-badge', item.failed ? 'Paused' : 'Queued');
+			if (item.failed) {
+				badge.dataset.tone = 'error';
+			}
 			const text = node('textarea', 'queued-text');
 			text.value = queueEdits.get(item.id) ?? item.text;
 			text.rows = 1;
 			text.readOnly = !queueEdits.has(item.id);
 			text.setAttribute('aria-label', 'Queued message ' + (index + 1));
 			const actions = node('div', 'queued-actions');
-			const button = (label, action, title = label) => {
-				const control = node('button', 'secondary', label);
+			const button = (content, action, title) => {
+				const control = node('button', typeof content === 'string' ? 'ghost' : 'ghost icon-btn');
 				control.type = 'button';
-				control.title = title;
-				control.setAttribute('aria-label', title);
+				if (typeof content === 'string') {
+					control.textContent = content;
+				} else {
+					control.append(content);
+				}
+				control.title = title ?? (typeof content === 'string' ? content : '');
+				control.setAttribute('aria-label', control.title);
 				control.addEventListener('click', action);
 				actions.append(control);
 				return control;
@@ -314,7 +773,7 @@
 					cancel.hidden = true;
 					post('edit');
 				}
-			});
+			}, 'Edit queued message');
 			const cancel = button('Cancel', cancelEditing, 'Cancel queued edit');
 			cancel.hidden = text.readOnly;
 			text.addEventListener('input', () => queueEdits.set(item.id, text.value));
@@ -323,13 +782,13 @@
 					cancelEditing();
 				}
 			});
-			button('↑', () => post('up'), 'Move earlier').disabled = index === 0;
-			button('↓', () => post('down'), 'Move later').disabled = index === items.length - 1;
-			button('×', () => post('remove'), 'Remove queued message');
+			button(arrowUpIcon(), () => post('up'), 'Move earlier').disabled = index === 0;
+			button(arrowDownIcon(), () => post('down'), 'Move later').disabled = index === items.length - 1;
+			button(closeIcon(), () => post('remove'), 'Remove queued message');
 			if (item.failed) {
 				button('Resume', () => post('retry'), 'Resume queued message');
 			}
-			card.append(text, actions);
+			card.append(badge, text, actions);
 			return card;
 		});
 		queued.replaceChildren(...cards);
@@ -348,9 +807,11 @@
 				continue;
 			}
 			const card = node('section', 'approval');
+			const header = node('div', 'approval-header');
+			header.append(alertIcon(), node('strong', undefined, request.title));
 			const choices = node('div', 'approval-actions');
-			for (const decision of request.decisions) {
-				const button = node('button', 'secondary', decision.label);
+			request.decisions.forEach((decision, index) => {
+				const button = node('button', index === 0 ? 'primary' : 'secondary', decision.label);
 				button.type = 'button';
 				button.addEventListener('click', () => {
 					for (const choice of choices.children) {
@@ -359,8 +820,8 @@
 					vscode.postMessage({ type: 'approve', key: request.key, decision: decision.id });
 				});
 				choices.append(button);
-			}
-			card.append(node('strong', undefined, request.title));
+			});
+			card.append(header);
 			if (request.detail) {
 				card.append(node('pre', 'approval-detail', request.detail));
 			}
@@ -373,16 +834,17 @@
 	function updateAttachments(files) {
 		const chips = files.map(relative => {
 			const chip = node('li', 'attachment');
-			const label = node('span', undefined, relative);
+			const label = node('span', 'attachment-name', relative);
 			label.title = relative;
-			const remove = node('button', 'secondary', '×');
+			const remove = node('button', 'ghost icon-btn attachment-remove');
 			remove.type = 'button';
+			remove.append(closeIcon());
 			remove.setAttribute('aria-label', `Remove ${relative}`);
 			remove.addEventListener('click', () => {
 				vscode.postMessage({ type: 'removeFile', relative });
 				prompt.focus();
 			});
-			chip.append(label, remove);
+			chip.append(fileIcon(), label, remove);
 			return chip;
 		});
 		attachments.replaceChildren(...chips);
@@ -469,18 +931,33 @@
 		}
 		if (update.state) {
 			state = update.state;
+			optimisticModel = null;
+			optimisticEffort = null;
 			chatTitle.textContent = state.chatName || chatTitle.dataset.branch;
 			const usage = state.usage;
-			contextUsage.hidden = !usage;
-			if (usage) {
-				contextUsage.value = Math.min(100, Math.round(100 * usage.used / usage.limit));
-				contextUsage.title = usage.used.toLocaleString() + ' / ' + usage.limit.toLocaleString() + ' context tokens';
-				contextUsage.setAttribute('aria-valuetext', contextUsage.title);
+			if (contextUsage) {
+				contextUsage.hidden = !usage;
+				if (usage) {
+					const percent = Math.max(0, Math.min(100, Math.round(100 * usage.used / usage.limit)));
+					const text = `${usage.used.toLocaleString()} / ${usage.limit.toLocaleString()} context tokens (${percent}%)`;
+					contextUsage.title = text;
+					contextUsage.setAttribute('aria-valuenow', String(percent));
+					contextUsage.setAttribute('aria-valuetext', text);
+					contextUsage.dataset.critical = String(percent >= 85);
+					if (contextRingFill) {
+						contextRingFill.style.strokeDasharray = `${ringCircumference}`;
+						contextRingFill.style.strokeDashoffset = `${ringCircumference * (1 - percent / 100)}`;
+					}
+					if (contextUsageText) {
+						contextUsageText.textContent = `${percent}%`;
+					}
+				}
 			}
 			const statusText = state.busy || state.preparing ? state.status : '';
 			if (status.textContent !== statusText) {
 				status.textContent = statusText;
 			}
+			status.dataset.active = String(Boolean(statusText));
 			error.hidden = !state.error;
 			error.textContent = state.error ?? '';
 			if (pendingDraft && (!state.busy || state.error)) {
@@ -498,7 +975,6 @@
 			if (!state.busy) {
 				loadingOlder = false;
 				loadingHistory = false;
-				choosingModel = false;
 				choosingPermission = false;
 			}
 		}
@@ -510,15 +986,28 @@
 		if (following) {
 			scroll.scrollTop = scroll.scrollHeight;
 		}
+		if (openMenu === 'model') {
+			positionMenu(modelMenu);
+		} else if (openMenu === 'effort') {
+			positionMenu(effortMenu);
+		}
 	});
 	resize.observe(transcript);
 	resize.observe(scroll);
+	window.addEventListener('resize', () => {
+		if (openMenu === 'model') {
+			positionMenu(modelMenu);
+		} else if (openMenu === 'effort') {
+			positionMenu(effortMenu);
+		}
+	});
 	scroll.addEventListener('scroll', () => {
 		following = scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop < 40;
 		if (!following && scroll.scrollTop < 48 && !older.hidden && !older.disabled) {
 			older.click();
 		}
 	});
+
 	if (document.body.dataset.files === 'enabled') {
 		const uriListTypes = ['application/vnd.code.uri-list', 'text/uri-list'];
 		const isFileDrag = transfer => transfer?.types.some(type => type === 'Files' || type === 'resourceurls' || uriListTypes.includes(type));
@@ -559,8 +1048,15 @@
 			vscode.postMessage({ type: 'dropFiles', uris });
 		});
 	}
-	reference.addEventListener('click', () => completion.open('reference'));
-	skill.addEventListener('click', () => completion.open('skill'));
+
+	reference.addEventListener('click', () => {
+		closePickers(false);
+		completion.open('reference');
+	});
+	skill.addEventListener('click', () => {
+		closePickers(false);
+		completion.open('skill');
+	});
 	document.addEventListener('dragover', event => {
 		if (!event.dataTransfer?.types.includes('Files')) {
 			return;
@@ -574,6 +1070,7 @@
 		}
 	}, true);
 	permissions.addEventListener('click', () => {
+		closePickers(false);
 		choosingPermission = true;
 		refreshControls();
 		vscode.postMessage({ type: 'permissions' });
@@ -602,6 +1099,7 @@
 		if (steering ? steer.disabled : send.disabled) {
 			return;
 		}
+		closePickers(false);
 		completion.close();
 		pendingDraft = { id: crypto.randomUUID(), revised: false, images: images.items.map(image => image.id) };
 		persistDraft();
@@ -620,12 +1118,81 @@
 		refreshControls();
 		vscode.postMessage({ type: 'stop' });
 	});
-	model?.addEventListener('click', () => {
-		choosingModel = true;
-		refreshControls();
-		vscode.postMessage({ type: 'model' });
+
+	model?.addEventListener('click', event => {
+		event.stopPropagation();
+		openPickerMenu('model');
 	});
+	effort?.addEventListener('click', event => {
+		event.stopPropagation();
+		openPickerMenu('effort');
+	});
+	modelSearch?.addEventListener('input', () => {
+		modelQuery = modelSearch.value;
+		renderModelMenu();
+	});
+
+	function handleMenuKeydown(event) {
+		if (!openMenu) {
+			return;
+		}
+		const list = openMenu === 'model' ? modelList : effortList;
+		const options = list ? [...list.querySelectorAll('.picker-option')] : [];
+		if (event.key === 'Escape') {
+			event.preventDefault();
+			closePickers(true);
+			return;
+		}
+		if (!options.length) {
+			return;
+		}
+		if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+			event.preventDefault();
+			const delta = event.key === 'ArrowDown' ? 1 : -1;
+			const next = activeOptionIndex < 0 ? 0 : (activeOptionIndex + delta + options.length) % options.length;
+			setHighlighted(list, next);
+			if (document.activeElement !== modelSearch) {
+				options[next].focus();
+			}
+		} else if (event.key === 'Home') {
+			event.preventDefault();
+			setHighlighted(list, 0);
+			if (document.activeElement !== modelSearch) {
+				options[0].focus();
+			}
+		} else if (event.key === 'End') {
+			event.preventDefault();
+			setHighlighted(list, options.length - 1);
+			if (document.activeElement !== modelSearch) {
+				options[options.length - 1].focus();
+			}
+		} else if (event.key === 'Enter' && activeOptionIndex >= 0) {
+			event.preventDefault();
+			options[activeOptionIndex]?.click();
+		}
+	}
+
+	modelMenu?.addEventListener('keydown', handleMenuKeydown);
+	effortMenu?.addEventListener('keydown', handleMenuKeydown);
+	document.addEventListener('pointerdown', event => {
+		if (!openMenu) {
+			return;
+		}
+		const target = event.target;
+		if (modelPicker?.contains(target) || effortPicker?.contains(target)) {
+			return;
+		}
+		closePickers(false);
+	});
+	document.addEventListener('keydown', event => {
+		if (openMenu && event.key === 'Escape') {
+			event.preventDefault();
+			closePickers(true);
+		}
+	});
+
 	history.addEventListener('click', () => {
+		closePickers(false);
 		loadingHistory = true;
 		refreshControls();
 		vscode.postMessage({ type: 'history' });

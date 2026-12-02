@@ -15,7 +15,7 @@ import { ChatDrafts, ChatIdentity, ChatModel, readChatModel, DraftImage, newChat
 import { WorktreeCompletion, filterChatCompletions, codexSkillCompletions, CodexSkillCompletion } from './chatCompletion';
 import { codexImageInput, readWorktreeChatImage } from './chatImages';
 import { ChatQueue, QueuedPrompt } from './chatQueue';
-import { pickCodexModel } from './codexModel';
+import { CodexModelOption, codexModelPickerState, listCodexModels, pickCodexModel, resolveCodexSelection } from './codexModel';
 import { available, canonical, contains } from './git';
 import { StdioRpc, message, record, RpcError, RpcId, ServerEvent } from './stdioRpc';
 import { CodexTranscript, Row, string } from './codexTranscript';
@@ -44,7 +44,14 @@ export function useCodexGui(preset?: Preset): boolean {
 const permissionPreference = 'codexGui.defaultPermission';
 const modelPreference = 'codexGui.defaultModel';
 
-type Server = { rpc: StdioRpc; ready: Promise<unknown>; threads: Map<string, CodexSession>; idle?: NodeJS.Timeout };
+type Server = {
+	rpc: StdioRpc;
+	ready: Promise<unknown>;
+	threads: Map<string, CodexSession>;
+	idle?: NodeJS.Timeout;
+	models?: CodexModelOption[];
+	modelsRequest?: Promise<CodexModelOption[]>;
+};
 
 export class CodexGui implements vscode.Disposable {
 	private readonly sessions = new Set<CodexSession>();
@@ -202,6 +209,20 @@ export class CodexGui implements vscode.Disposable {
 		server.idle = undefined;
 		await server.ready;
 		return server;
+	}
+
+	async models(server: Server): Promise<CodexModelOption[]> {
+		if (server.models) {
+			return server.models;
+		}
+		server.modelsRequest ??= listCodexModels(server.rpc).then(list => {
+			server.models = list;
+			return list;
+		}).catch(error => {
+			server.modelsRequest = undefined;
+			throw error;
+		});
+		return server.modelsRequest;
 	}
 
 	async history(session: CodexSession, server: Server): Promise<void> {
@@ -379,6 +400,8 @@ class CodexSession {
 	private completionSkills?: { time: number; promise: Promise<CodexSkillCompletion[]> };
 	private readonly pickedSkills = new Map<string, CodexSkill>();
 	private effectiveModel?: ChatModel;
+	private modelCatalog?: CodexModelOption[];
+	private loadingModels = false;
 	private prewarming = false;
 	private error?: string;
 
@@ -507,6 +530,11 @@ class CodexSession {
 		this.saveDraft();
 		this.server = server;
 		server.threads.set(id, this);
+		if (server.models) {
+			this.modelCatalog = server.models;
+		} else {
+			void this.loadModels(false);
+		}
 		return server;
 	}
 
@@ -686,7 +714,7 @@ class CodexSession {
 					});
 				} else if (!this.threadId && !this.resolvedExecutable && !this.prewarming && !this.error) {
 					this.prewarming = true;
-					void this.connection().catch(error => {
+					void this.connection().then(server => this.loadModelsFrom(server, false)).catch(error => {
 						if (!this.closed && !this.operation) {
 							this.error = this.gui.report(error);
 						}
@@ -784,6 +812,35 @@ class CodexSession {
 					}
 				});
 				break;
+			case 'loadModels':
+				void this.loadModels(true);
+				break;
+			case 'selectModel': {
+				const model = string(input.model);
+				if (model && !this.operation && !this.turn && !this.closed) {
+					const preferredEffort = string(input.effort) ?? (this.selectedModel ?? this.effectiveModel)?.effort;
+					const selection = resolveCodexSelection(this.modelCatalog, model, preferredEffort);
+					this.selectedModel = selection;
+					this.gui.drafts.saveModel('codex', this.chat, selection);
+					void this.gui.rememberModel(selection).then(undefined, error => this.gui.report(error));
+					this.schedule();
+				}
+				break;
+			}
+			case 'selectEffort': {
+				const effort = string(input.effort);
+				const model = (this.selectedModel ?? this.effectiveModel)?.model
+					?? this.modelCatalog?.find(item => item.isDefault)?.value
+					?? this.modelCatalog?.[0]?.value;
+				if (effort && model && !this.operation && !this.turn && !this.closed) {
+					const selection = resolveCodexSelection(this.modelCatalog, model, effort);
+					this.selectedModel = selection;
+					this.gui.drafts.saveModel('codex', this.chat, selection);
+					void this.gui.rememberModel(selection).then(undefined, error => this.gui.report(error));
+					this.schedule();
+				}
+				break;
+			}
 			case 'model':
 				this.run(async () => {
 					const server = await this.connection();
@@ -816,6 +873,67 @@ class CodexSession {
 				}
 				break;
 			}
+		}
+	}
+
+	private async loadModelsFrom(server: Server, reportError: boolean): Promise<void> {
+		if (this.closed) {
+			return;
+		}
+		if (server.models) {
+			this.modelCatalog = server.models;
+			this.schedule();
+			return;
+		}
+		if (this.loadingModels) {
+			return;
+		}
+		this.loadingModels = true;
+		this.schedule();
+		try {
+			const models = await this.gui.models(server);
+			if (!this.closed) {
+				this.modelCatalog = models;
+			}
+		} catch (error) {
+			if (!this.closed) {
+				const text = this.gui.report(error);
+				if (reportError) {
+					this.error = text;
+				}
+			}
+		} finally {
+			this.loadingModels = false;
+			this.schedule();
+		}
+	}
+
+	private async loadModels(reportError: boolean): Promise<void> {
+		if (this.closed || this.loadingModels) {
+			return;
+		}
+		if (this.modelCatalog?.length) {
+			this.schedule();
+			return;
+		}
+		this.loadingModels = true;
+		this.schedule();
+		try {
+			const server = this.server ?? await this.connection();
+			const models = await this.gui.models(server);
+			if (!this.closed) {
+				this.modelCatalog = models;
+			}
+		} catch (error) {
+			if (!this.closed) {
+				const text = this.gui.report(error);
+				if (reportError) {
+					this.error = text;
+				}
+			}
+		} finally {
+			this.loadingModels = false;
+			this.schedule();
 		}
 	}
 
@@ -1180,6 +1298,7 @@ class CodexSession {
 				canQueue: Boolean(this.turn && !this.interrupting),
 				canSteer: Boolean(this.turn && !this.operation && !this.interrupting && !this.pending.size),
 				model: this.selectedModel ?? this.effectiveModel,
+				modelPicker: codexModelPickerState(this.modelCatalog, this.selectedModel ?? this.effectiveModel, this.loadingModels || this.prewarming),
 				permission: codexPermissionLabel(this.permissionMode),
 				canImages: true, canFork: Boolean(this.threadId),
 				hasOlder: typeof this.historyCursor === 'string',

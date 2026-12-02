@@ -1,5 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import * as vscode from 'vscode';
+import type { PickerOption } from './codexModel';
 import { string } from './codexTranscript';
 import { record } from './stdioRpc';
 
@@ -93,6 +94,26 @@ export class AgyOptions {
 	label(category: string): string | undefined {
 		const option = this.options.get(category) ?? (category === 'mode' ? this.legacyMode : undefined);
 		return option?.choices.find(choice => choice.value === option.current)?.label ?? option?.current;
+	}
+
+	selected(category: string): { value: string; label: string } | undefined {
+		const option = this.options.get(category) ?? (category === 'mode' ? this.legacyMode : undefined);
+		if (!option?.current) {
+			return;
+		}
+		return {
+			value: option.current,
+			label: option.choices.find(choice => choice.value === option.current)?.label ?? option.current,
+		};
+	}
+
+	pickerOptions(category: string): PickerOption[] {
+		const option = this.options.get(category) ?? (category === 'mode' ? this.legacyMode : undefined);
+		return (option?.choices ?? []).map(choice => ({
+			value: choice.value,
+			label: choice.label,
+			description: choice.detail,
+		}));
 	}
 
 	async pick(category: string, token: vscode.CancellationToken, fullAccess?: boolean): Promise<AgySettingChoice | undefined> {

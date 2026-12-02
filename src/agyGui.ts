@@ -6,6 +6,7 @@ import { WorktreeCompletion, filterChatCompletions } from './chatCompletion';
 import { acpImageInput, chatImageDataUrl, parseChatImages, readWorktreeChatImage } from './chatImages';
 import { ChatQueue, QueuedPrompt } from './chatQueue';
 import { AgyOptions, AgySettingChoice } from './agyOptions';
+import { formatEffortLabel, ModelPickerState } from './codexModel';
 import { copyResponse, withFileReferences } from './chatComposer';
 import { agentEditorHtml, markdownAssets, openTranscriptLink } from './agentEditor';
 import { agentIcon } from './agentIcons';
@@ -185,6 +186,7 @@ class AgySession {
 	private draftPrompt?: AgyPrompt;
 	private renderedDraftPrompt = false;
 	private prewarming = false;
+	private applyingModel = false;
 	private error?: string;
 	private timer?: NodeJS.Timeout;
 	focused = performance.now();
@@ -563,6 +565,34 @@ class AgySession {
 					this.run(() => this.choosePermissions());
 				}
 				break;
+			case 'loadModels':
+				if (!this.attached && !this.busy && !this.prewarming && !this.closed) {
+					this.prewarming = true;
+					void this.attach().catch(error => {
+						if (!this.closed && !this.busy) {
+							this.error = this.gui.report(error);
+						}
+					}).finally(() => {
+						this.prewarming = false;
+						this.schedule();
+					});
+					this.schedule();
+				}
+				break;
+			case 'selectModel': {
+				const model = string(input.model);
+				if (model && !this.approvals.size) {
+					this.run(() => this.applyModelOption('model', model));
+				}
+				break;
+			}
+			case 'selectEffort': {
+				const effort = string(input.effort);
+				if (effort && !this.approvals.size) {
+					this.run(() => this.applyModelOption('thought_level', effort));
+				}
+				break;
+			}
 			case 'model':
 				this.run(async () => {
 					if (await this.chooseModelOption('model') && this.options.label('thought_level')) {
@@ -709,6 +739,28 @@ class AgySession {
 			this.gui.drafts.savePanelPermission('agy', this.chat,
 				choice.action === 'full' ? { action: 'full' } : { action: 'option', value: choice.value });
 			await this.gui.rememberPermission(choice);
+		}
+	}
+
+	private async applyModelOption(category: 'model' | 'thought_level', value: string): Promise<void> {
+		this.applyingModel = true;
+		this.schedule();
+		try {
+			const rpc = await this.attach();
+			if (!this.sessionId || this.closed) {
+				return;
+			}
+			await this.options.apply(category, value, this.sessionId, rpc);
+			const model = this.options.current('model');
+			if (model) {
+				const selection = { model, effort: this.options.current('thought_level') };
+				this.selectedModel = selection;
+				this.gui.drafts.saveModel('agy', this.chat, selection);
+				await this.gui.rememberModel(selection);
+			}
+		} finally {
+			this.applyingModel = false;
+			this.schedule();
 		}
 	}
 
@@ -1041,10 +1093,22 @@ class AgySession {
 		this.reset = false;
 		this.changed.clear();
 		const model = this.options.label('model');
+		const modelPicker: ModelPickerState = {
+			loading: this.prewarming || (!this.attached && this.busy),
+			busy: this.applyingModel,
+			model: this.options.selected('model')
+				?? (!this.attached && this.selectedModel?.model ? { value: this.selectedModel.model, label: this.selectedModel.model } : undefined),
+			effort: this.options.selected('thought_level')
+				?? (!this.attached && this.selectedModel?.effort ? { value: this.selectedModel.effort, label: formatEffortLabel(this.selectedModel.effort) } : undefined),
+			models: this.options.pickerOptions('model'),
+			efforts: this.options.pickerOptions('thought_level'),
+			effortLabel: 'Thinking level',
+		};
 		void this.panel.webview.postMessage({
 			type: 'update', reset, chat: this.chat, draft: reset ? this.draftText : undefined, draftImages: reset ? this.draftImages : undefined, rows, sent: this.sent, queue: this.queue.view(), attachments: [...this.references], approvals: [...this.approvals.values()].map(approval => approval.view),
 			state: {
 				model: model ? { model, effort: this.options.label('thought_level') } : this.attached ? undefined : this.selectedModel,
+				modelPicker,
 				permission: this.fullAccess ? 'Full access' : this.options.label('mode'),
 				status: this.status(), preparing: this.prewarming,
 				busy: this.busy || this.approvals.size > 0, canStop: this.prompting && !this.stopping, chatName: this.chatName, usage: this.usage,

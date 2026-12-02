@@ -133,3 +133,128 @@ test('opening an Antigravity editor starts one background session that the first
 	assert.equal(session.sessionId, 'prepared');
 	assert.deepEqual(calls, ['session/new']);
 });
+
+test('Codex publishes modelPicker state and handles inline selectModel and selectEffort messages', async () => {
+	const state = store();
+	const log = { error: assert.fail };
+	const drafts = new ChatDrafts(store(), log);
+	const posted = [];
+	const originalCreate = vscode.window.createWebviewPanel;
+	vscode.window.createWebviewPanel = () => ({
+		onDidDispose() {}, onDidChangeViewState() {},
+		webview: {
+			asWebviewUri: uri => uri,
+			onDidReceiveMessage() {},
+			async postMessage(message) { posted.push(message); },
+		},
+	});
+	try {
+		const gui = new CodexGui({}, 'test', log, () => {}, () => undefined, state, drafts, {});
+		const session = gui.create('/tree-a', 'feat/ui', 'codex');
+		session.modelCatalog = [
+			{
+				value: 'gpt-5.4', label: 'GPT-5.4', description: 'Frontier coding model', defaultEffort: 'medium', isDefault: true,
+				efforts: [
+					{ value: 'low', label: 'Low' },
+					{ value: 'medium', label: 'Medium', default: true },
+					{ value: 'high', label: 'High' },
+				],
+			},
+			{
+				value: 'gpt-5.4-mini', label: 'GPT-5.4 Mini', description: 'Fast coding model', defaultEffort: 'low',
+				efforts: [
+					{ value: 'low', label: 'Low', default: true },
+					{ value: 'medium', label: 'Medium' },
+				],
+			},
+		];
+		session.ready = true;
+		session.publish(true);
+		const initial = posted.at(-1).state.modelPicker;
+		assert.equal(initial.model.value, 'gpt-5.4');
+		assert.equal(initial.effort.value, 'medium');
+		assert.deepEqual(initial.efforts.map(item => item.value), ['low', 'medium', 'high']);
+
+		session.receive({ type: 'selectEffort', effort: 'high' });
+		assert.deepEqual(session.selectedModel, { model: 'gpt-5.4', effort: 'high' });
+		assert.deepEqual(state.get('codexGui.defaultModel'), { model: 'gpt-5.4', effort: 'high' });
+
+		// Switching to a model without 'high' falls back to its defaultEffort ('low').
+		session.receive({ type: 'selectModel', model: 'gpt-5.4-mini' });
+		assert.deepEqual(session.selectedModel, { model: 'gpt-5.4-mini', effort: 'low' });
+		session.publish(false);
+		const updated = posted.at(-1).state.modelPicker;
+		assert.equal(updated.model.value, 'gpt-5.4-mini');
+		assert.equal(updated.effort.value, 'low');
+		assert.deepEqual(updated.efforts.map(item => item.value), ['low', 'medium']);
+	} finally {
+		vscode.window.createWebviewPanel = originalCreate;
+	}
+});
+
+test('Antigravity handles inline selectModel and selectEffort messages and refreshes efforts', async () => {
+	const state = store();
+	const log = { error: assert.fail };
+	const drafts = new ChatDrafts(store(), log);
+	const posted = [];
+	const originalCreate = vscode.window.createWebviewPanel;
+	vscode.window.createWebviewPanel = () => ({
+		onDidDispose() {}, onDidChangeViewState() {},
+		webview: {
+			asWebviewUri: uri => uri,
+			onDidReceiveMessage() {},
+			async postMessage(message) { posted.push(message); },
+		},
+	});
+	try {
+		const gui = new AgyGui({}, 'test', log, () => {}, state, drafts, {});
+		gui.create('/tree-b', 'feat/ui', 'agy');
+		const [session] = gui.sessions;
+		const values = { model: 'gemini-pro', thought_level: 'medium' };
+		const effortsByModel = {
+			'gemini-pro': ['low', 'medium', 'high'],
+			'gemini-flash': ['minimal', 'low'],
+		};
+		const config = () => [
+			{
+				category: 'model', id: 'model', currentValue: values.model, type: 'select',
+				options: [
+					{ value: 'gemini-pro', name: 'Gemini Pro' },
+					{ value: 'gemini-flash', name: 'Gemini Flash' },
+				],
+			},
+			{
+				category: 'thought_level', id: 'thought_level', currentValue: values.thought_level, type: 'select',
+				options: effortsByModel[values.model].map(value => ({ value, name: value.toUpperCase() })),
+			},
+		];
+		session.rpc = {
+			request: async (method, params) => {
+				if (method === 'session/new') {
+					return { sessionId: 'sess-1', configOptions: config() };
+				}
+				assert.equal(method, 'session/set_config_option');
+				values[params.configId] = params.value;
+				if (params.configId === 'model' && !effortsByModel[values.model].includes(values.thought_level)) {
+					values.thought_level = effortsByModel[values.model][0];
+				}
+				return { configOptions: config() };
+			},
+		};
+		await session.attach();
+		session.ready = true;
+		session.receive({ type: 'selectEffort', effort: 'high' });
+		await new Promise(resolve => setTimeout(resolve, 60));
+		assert.deepEqual(values, { model: 'gemini-pro', thought_level: 'high' });
+
+		session.receive({ type: 'selectModel', model: 'gemini-flash' });
+		await new Promise(resolve => setTimeout(resolve, 60));
+		assert.deepEqual(values, { model: 'gemini-flash', thought_level: 'minimal' });
+		const picker = posted.at(-1).state.modelPicker;
+		assert.equal(picker.model.value, 'gemini-flash');
+		assert.equal(picker.effort.value, 'minimal');
+		assert.deepEqual(picker.efforts.map(item => item.value), ['minimal', 'low']);
+	} finally {
+		vscode.window.createWebviewPanel = originalCreate;
+	}
+});
