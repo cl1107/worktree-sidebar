@@ -30,7 +30,7 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: npm run package -- --out worktree-sidebar.vsix
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7.0.2
         if: github.ref_type == 'tag'
         with:
           name: extension
@@ -52,7 +52,7 @@ jobs:
         with:
           node-version: 24
       - run: npm ci
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8.0.2
         with:
           name: extension
       - run: npm exec -- vsce publish --oidc --packagePath worktree-sidebar.vsix
