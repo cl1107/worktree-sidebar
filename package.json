@@ -2,7 +2,7 @@
 	"name": "worktree-sidebar",
 	"displayName": "Worktrees",
 	"description": "Browse and manage local Git worktrees in one VS Code window.",
-	"version": "0.3.7",
+	"version": "0.3.8",
 	"publisher": "local-worktrees",
 	"icon": "assets/icons/extension-icon.png",
 	"license": "MIT",
@@ -444,16 +444,28 @@
 				},
 				"worktreeSidebar.codexInterface": {
 					"type": "string",
-					"enum": ["tui", "gui"],
-					"enumDescriptions": ["Open Codex in a terminal.", "Open Codex in a worktree-bound editor using app-server."],
+					"enum": [
+						"tui",
+						"gui"
+					],
+					"enumDescriptions": [
+						"Open Codex in a terminal.",
+						"Open Codex in a worktree-bound editor using app-server."
+					],
 					"default": "gui",
 					"scope": "application",
 					"description": "Interface used when opening new Codex sessions from Worktrees."
 				},
 				"worktreeSidebar.agyInterface": {
 					"type": "string",
-					"enum": ["tui", "gui"],
-					"enumDescriptions": ["Open Antigravity in a terminal.", "Open Antigravity in a worktree-bound editor using ACP."],
+					"enum": [
+						"tui",
+						"gui"
+					],
+					"enumDescriptions": [
+						"Open Antigravity in a terminal.",
+						"Open Antigravity in a worktree-bound editor using ACP."
+					],
 					"default": "gui",
 					"scope": "application",
 					"description": "Interface used when opening new Antigravity sessions from Worktrees."
