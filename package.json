@@ -2,7 +2,7 @@
 	"name": "worktree-sidebar",
 	"displayName": "Worktrees",
 	"description": "Browse and manage local Git worktrees in one VS Code window.",
-	"version": "0.3.8",
+	"version": "0.4.0",
 	"publisher": "cl1107",
 	"icon": "assets/icons/extension-icon.png",
 	"license": "MIT",
