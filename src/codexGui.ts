@@ -4,13 +4,24 @@ import { realpath, stat } from 'node:fs/promises';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as vscode from 'vscode';
-import { agentEditorHtml } from './agentEditor';
+import { agentEditorHtml, markdownAssets, openTranscriptLink } from './agentEditor';
+import {
+	chooseCodexPermission, codexLaunchPermission, CodexPermission, codexPermissionLabel, CodexSkill, codexTurnPermission,
+	copyResponse, withFileReferences,
+} from './chatComposer';
+import { ChatDiffs, ContextUsage, codexContextUsage, compactCodexChat, forkCodexChat, pickChatName, renameCodexChat, revertCodexChat } from './chatActions';
+import { ChatDrafts, ChatIdentity, DraftImage, newChatIdentity, readDraftImages } from './chatDrafts';
+import { WorktreeCompletion, filterChatCompletions, codexSkillCompletions, CodexSkillCompletion } from './chatCompletion';
+import { codexImageInput, readWorktreeChatImage } from './chatImages';
+import { ChatQueue, QueuedPrompt } from './chatQueue';
 import { CodexModelSelection, pickCodexModel } from './codexModel';
 import { available, canonical, contains } from './git';
 import { StdioRpc, message, record, RpcError, RpcId, ServerEvent } from './stdioRpc';
 import { CodexTranscript, Row, string } from './codexTranscript';
 import { directExecutable, Preset, SessionFocus } from './terminals';
 import { WorktreeNode, worktreeName } from './tree';
+
+type CodexPrompt = QueuedPrompt<{ files: { relative: string }[]; skills: CodexSkill[]; images: DraftImage[] }>;
 
 type Decision = { id: string; label: string };
 type Approval = { key: string; title: string; detail: string; decisions: Decision[] };
@@ -29,12 +40,15 @@ export function useCodexGui(preset?: Preset): boolean {
 	return preset?.id === 'codex' && vscode.workspace.getConfiguration('worktreeSidebar').get('codexInterface') === 'gui';
 }
 
+const permissionPreference = 'codexGui.defaultPermission';
+
 type Server = { rpc: StdioRpc; ready: Promise<unknown>; threads: Map<string, CodexSession>; idle?: NodeJS.Timeout };
 
 export class CodexGui implements vscode.Disposable {
 	private readonly sessions = new Set<CodexSession>();
 	private readonly servers = new Map<string, Server>();
 	private readonly media: vscode.Uri;
+	private readonly markdown: vscode.Uri;
 
 	constructor(
 		extension: vscode.Uri,
@@ -42,8 +56,12 @@ export class CodexGui implements vscode.Disposable {
 		private readonly log: vscode.LogOutputChannel,
 		private readonly onChange: () => void,
 		private readonly worktreeForFile: (location: string) => string | undefined,
+		private readonly globalState: vscode.Memento,
+		readonly drafts: ChatDrafts,
+		readonly diffs: ChatDiffs,
 	) {
 		this.media = vscode.Uri.joinPath(extension, 'media');
+		this.markdown = markdownAssets(extension);
 	}
 
 	private matching(node: WorktreeNode): CodexSession[] {
@@ -85,17 +103,46 @@ export class CodexGui implements vscode.Disposable {
 		return file;
 	}
 
-	private create(cwd: string, branch: string, executable: string, threadId?: string): CodexSession {
+	newChat(session: CodexSession): void {
+		this.create(session.cwd, session.branch, session.executable);
+	}
+
+	restore(panel: vscode.WebviewPanel, chat: ChatIdentity, branch: string, executable: string): void {
+		const existing = chat.nativeId ? this.matchingByThread(chat.cwd, chat.nativeId) : undefined;
+		if (existing && !existing.closed) {
+			panel.dispose();
+			existing.focus();
+			return;
+		}
+		this.create(chat.cwd, branch, executable, chat.nativeId, chat, panel);
+	}
+
+	openFork(session: CodexSession, id: string): void {
+		this.create(session.cwd, session.branch, session.executable, id);
+	}
+
+	private create(cwd: string, branch: string, executable: string, threadId?: string,
+		chat = newChatIdentity(cwd, threadId), restored?: vscode.WebviewPanel): CodexSession {
 		const number = 1 + Math.max(0, ...[...this.sessions].filter(session => session.cwd === cwd).map(session => session.number));
-		const panel = vscode.window.createWebviewPanel('worktreeSidebar.codexGui', `Codex · ${branch} #${number}`, vscode.ViewColumn.Active, {
+		const panel = restored ?? vscode.window.createWebviewPanel('worktreeSidebar.codexGui', `Codex · ${branch} #${number}`, vscode.ViewColumn.Active, {
 			enableScripts: true,
-			localResourceRoots: [this.media],
+			localResourceRoots: [this.media, this.markdown],
 		});
-		const session = new CodexSession(this, panel, cwd, branch, executable, number, threadId);
+		panel.webview.options = { enableScripts: true, localResourceRoots: [this.media, this.markdown] };
+		const saved = restored
+			? this.drafts.panelPermission('codex', chat)
+			: threadId ? undefined : this.globalState.get(permissionPreference);
+		const permission = saved === 'auto' || saved === 'full' ? saved : 'manual';
+		const session = new CodexSession(this, panel, cwd, branch, executable, number, permission, chat, threadId);
+		this.drafts.savePanelPermission('codex', chat, permission);
 		this.sessions.add(session);
-		panel.webview.html = agentEditorHtml(panel.webview, this.media, branch, cwd, { agent: 'Codex', files: true, model: true });
+		panel.webview.html = agentEditorHtml(panel.webview, this.media, this.markdown, branch, cwd, { agent: 'Codex', files: true, model: true });
 		this.onChange();
 		return session;
+	}
+
+	rememberPermission(mode: CodexPermission): Thenable<void> {
+		return this.globalState.update(permissionPreference, mode);
 	}
 
 	async server(executable: string): Promise<Server> {
@@ -128,6 +175,7 @@ export class CodexGui implements vscode.Disposable {
 			}, line => this.log.debug(line));
 			const ready = rpc.request('initialize', {
 				clientInfo: { name: 'worktree_sidebar', title: 'Worktrees', version: this.version },
+				capabilities: { experimentalApi: true },
 			}).then(() => rpc.notify('initialized')).catch(error => {
 				const failure = new Error(`Codex app-server initialization failed: ${message(error)}`);
 				rpc.close(failure);
@@ -307,6 +355,15 @@ class CodexSession {
 	private olderRows: Row[] = [];
 	private approvalsChanged = false;
 	private sent?: string;
+	private draftText = '';
+	private chatName?: string;
+	private usage?: ContextUsage;
+	private draftImages: DraftImage[];
+	private draftImageKey?: string;
+	private readonly completion: WorktreeCompletion;
+	private readonly queue: ChatQueue<CodexPrompt['input']>;
+	private completionSkills?: { time: number; promise: Promise<CodexSkillCompletion[]> };
+	private readonly pickedSkills = new Map<string, CodexSkill>();
 	private selectedModel?: CodexModelSelection;
 	private effectiveModel?: CodexModelSelection;
 	private error?: string;
@@ -318,8 +375,20 @@ class CodexSession {
 		readonly branch: string,
 		readonly executable: string,
 		readonly number: number,
+		private permissionMode: CodexPermission,
+		private readonly chat: ChatIdentity,
 		public threadId?: string,
 	) {
+		this.completion = new WorktreeCompletion(cwd);
+		this.queue = new ChatQueue(gui.drafts.queue('codex', chat), items => gui.drafts.saveQueue('codex', chat, items));
+		this.draftImages = gui.drafts.getImages('codex', chat);
+		this.draftImageKey = chat.nativeId;
+		const draft = gui.drafts.get('codex', chat);
+		this.draftText = draft?.text ?? '';
+		this.chatName = gui.drafts.name('codex', chat);
+		for (const relative of draft?.files ?? []) {
+			this.attachments.set(relative, { relative });
+		}
 		panel.onDidDispose(() => this.dispose());
 		panel.onDidChangeViewState(() => {
 			if (panel.active) {
@@ -348,6 +417,7 @@ class CodexSession {
 				this.attachmentsChanged = true;
 			}
 		}
+		this.saveDraft();
 		this.schedule();
 	}
 
@@ -394,8 +464,8 @@ class CodexSession {
 		}
 		const resumed = this.threadId !== undefined;
 		const result = record(await server.rpc.request(resumed ? 'thread/resume' : 'thread/start', resumed
-			? { threadId: this.threadId, cwd: this.cwd, excludeTurns: true }
-			: { cwd: this.cwd, model: this.selectedModel?.model }));
+			? { threadId: this.threadId, cwd: this.cwd, excludeTurns: true, ...codexLaunchPermission(this.permissionMode) }
+			: { cwd: this.cwd, model: this.selectedModel?.model, ...codexLaunchPermission(this.permissionMode) }));
 		const thread = record(result?.thread);
 		const id = string(thread?.id);
 		const cwd = string(result?.cwd);
@@ -409,11 +479,14 @@ class CodexSession {
 			}
 			return server;
 		}
+		this.chatName = string(thread?.name) || this.chatName;
 		const model = string(result?.model);
 		if (model) {
 			this.effectiveModel = { model, effort: string(result?.reasoningEffort) };
 		}
 		this.threadId = id;
+		this.chat.nativeId = id;
+		this.saveDraft();
 		this.server = server;
 		server.threads.set(id, this);
 		return server;
@@ -449,6 +522,84 @@ class CodexSession {
 		this.olderRows = [...this.transcript.prepend(result.data), ...this.olderRows];
 	}
 
+	private skillCatalog(): Promise<CodexSkillCompletion[]> {
+		if (this.completionSkills && Date.now() - this.completionSkills.time < 15000) {
+			return this.completionSkills.promise;
+		}
+		const promise = this.connection().then(async server => {
+			const result = await server.rpc.request('skills/list', { cwds: [this.cwd], forceReload: true });
+			return codexSkillCompletions(result, this.cwd);
+		});
+		this.completionSkills = { time: Date.now(), promise };
+		void promise.catch(() => {
+			if (this.completionSkills?.promise === promise) {
+				this.completionSkills = undefined;
+			}
+		});
+		return promise;
+	}
+
+	private parseImages(value: unknown): DraftImage[] | undefined {
+		try {
+			return readDraftImages(value);
+		} catch (error) {
+			this.error = this.gui.report(error);
+			this.schedule();
+		}
+	}
+
+	private async complete(input: Record<string, unknown>): Promise<void> {
+		const request = string(input.request);
+		if (!request || this.closed) {
+			return;
+		}
+		const search = input.type === 'completionSearch';
+		try {
+			await this.verifyDirectory();
+			if (search) {
+				const query = (string(input.query) ?? '').slice(0, 240);
+				const items = input.kind === 'reference' ? await this.completion.search(query) : filterChatCompletions((await this.skillCatalog()).map(skill => skill.item), query);
+				void this.panel.webview.postMessage({ type: 'completionResults', request, items });
+				return;
+			}
+			const id = string(input.id);
+			let inserted: string | undefined;
+			if (id && (input.kind === 'file' || input.kind === 'directory' || input.kind === 'symbol')) {
+				const symbol = input.kind === 'symbol' ? await this.completion.resolveSymbol(id) : undefined;
+				const file = input.kind === 'symbol' ? symbol?.file : await this.completion.resolve(input.kind, id);
+				if (file && !this.closed) {
+					this.addFiles([file]);
+					this.completion.remember(id);
+					inserted = symbol?.label ?? '';
+				}
+			} else if (id) {
+				const skill = (await this.skillCatalog()).find(candidate => candidate.item.id === id)?.skill;
+				if (skill && !this.closed) {
+					this.pickedSkills.set(skill.name, skill);
+					inserted = '$' + skill.name + ' ';
+				}
+			}
+			void this.panel.webview.postMessage({ type: 'completionSelected', request, inserted });
+		} catch (error) {
+			const text = this.gui.report(error);
+			void this.panel.webview.postMessage(search
+				? { type: 'completionResults', request, error: text }
+				: { type: 'completionSelected', request });
+			if (!search) {
+				this.error = text;
+				this.schedule();
+			}
+		}
+	}
+
+	private saveDraft(): void {
+		if (this.chat.nativeId !== this.draftImageKey && this.draftImages.length) {
+			this.gui.drafts.saveImages('codex', this.chat, this.draftImages);
+		}
+		this.draftImageKey = this.chat.nativeId;
+		this.gui.drafts.save('codex', this.chat, this.draftText, [...this.attachments.keys()], this.draftImages.length > 0);
+	}
+
 	private receive(value: unknown): void {
 		const input = record(value);
 		switch (input?.type) {
@@ -461,10 +612,51 @@ class CodexSession {
 			case 'removeFile':
 				if (typeof input.relative === 'string' && this.attachments.delete(input.relative)) {
 					this.attachmentsChanged = true;
+					this.saveDraft();
 					this.schedule();
 				}
 				break;
+			case 'newChat':
+				this.gui.newChat(this);
+				break;
+			case 'copyResponse':
+				copyResponse(input.text);
+				break;
+			case 'openLink':
+				void openTranscriptLink(input.href, this.cwd);
+				break;
+			case 'completionSearch':
+			case 'completionSelect':
+				void this.complete(input);
+				break;
+			case 'readChatImage': {
+				const request = string(input.request);
+				if (request) {
+					void readWorktreeChatImage(this.cwd, input.source).then(src => {
+						void this.panel.webview.postMessage({ type: 'chatImage', request, src });
+					});
+				}
+				break;
+			}
+			case 'draftImages': {
+				try {
+					this.draftImages = readDraftImages(input.images);
+					this.gui.drafts.saveImages('codex', this.chat, this.draftImages);
+					this.saveDraft();
+				} catch (error) {
+					this.error = this.gui.report(error);
+					this.schedule();
+				}
+				break;
+			}
+			case 'draft':
+				if (typeof input.text === 'string' && input.text.length <= 200000) {
+					this.draftText = input.text;
+					this.saveDraft();
+				}
+				break;
 			case 'ready':
+				this.queue.cancelEdits();
 				this.ready = true;
 				this.publish(true);
 				if (this.threadId && !this.server && !this.error) {
@@ -475,53 +667,74 @@ class CodexSession {
 						}
 					});
 				}
+				this.drainQueue();
+				break;
+			case 'rowFork':
+			case 'rowRewind': {
+				const id = string(input.id);
+				if (id) {
+					this.run(() => this.forkOrRewind(input.type === 'rowFork' ? 'fork' : 'rewind', id));
+				}
+				break;
+			}
+			case 'chatActions':
+				this.run(() => this.chatActions());
+				break;
+			case 'openDiff': {
+				const id = string(input.id);
+				if (id) {
+					void this.openDiff(id).catch(error => {
+						this.error = this.gui.report(error);
+						this.schedule();
+					});
+				}
+				break;
+			}
+			case 'queue':
+				if (this.queue.change(input)) {
+					if (input.action === 'retry') {
+						this.error = undefined;
+					}
+					this.schedule();
+					this.drainQueue();
+				}
 				break;
 			case 'send': {
 				const text = string(input.text);
-				const submission = string(input.submission);
-				if (!this.turn && text?.trim() && submission) {
+				const id = string(input.submission);
+				const images = this.parseImages(input.images);
+				if (!images || text === undefined || (!text.trim() && !images.length) || !id || this.closed) {
+					break;
+				}
+				if (this.turn && input.steer !== true) {
+					const item = this.capturePrompt(text, id, images);
+					if (this.queue.add(item)) {
+						this.acceptPrompt(item);
+					} else {
+						this.error = 'The message could not be queued. Remove a queued message or image and try again.';
+					}
+					this.schedule();
+				} else if (this.turn && input.steer === true) {
+					const expectedTurnId = this.turn;
 					this.run(async () => {
 						await this.fileDrops;
-						const files = [...this.attachments.values()];
-						const prompt = files.length
-							? `${text}\n\nWorktree file references:\n${files.map(file => '- ' + JSON.stringify(file.relative)).join('\n')}`
-							: text;
-						if (this.closed) {
-							return;
-						}
-						if (this.server) {
-							await this.verifyDirectory();
-						}
-						const server = await this.attach();
-						if (this.closed) {
-							return;
-						}
-						const result = record(await server.rpc.request('turn/start', {
-							threadId: this.threadId, cwd: this.cwd, clientUserMessageId: submission,
-							...this.selectedModel,
-							input: [{ type: 'text', text: prompt, text_elements: [] }],
-						}));
-						const turn = record(result?.turn);
-						const id = string(turn?.id);
-						if (!id) {
-							throw new Error('Codex returned an invalid turn.');
-						}
-						if (id !== this.completedTurn && turn?.status === 'inProgress') {
-							this.turn = id;
-						}
-						this.sent = submission;
-						for (const file of files) {
-							if (this.attachments.get(file.relative) === file) {
-								this.attachments.delete(file.relative);
-								this.attachmentsChanged = true;
-							}
-						}
+						const item = this.capturePrompt(text, id, images);
+						await this.sendPrompt(item, expectedTurnId);
+						this.acceptPrompt(item);
+					});
+				} else {
+					this.run(async () => {
+						await this.fileDrops;
+						const item = this.capturePrompt(text, id, images);
+						await this.sendPrompt(item);
+						this.acceptPrompt(item);
 					});
 				}
 				break;
 			}
 			case 'stop':
 				if (this.server && this.turn && !this.interrupting) {
+					this.queue.pause();
 					this.interrupting = true;
 					const server = this.server;
 					void this.interrupt(server, this.turn).catch(error => {
@@ -532,6 +745,16 @@ class CodexSession {
 					});
 					this.schedule();
 				}
+				break;
+			case 'permissions':
+				this.run(async () => {
+					const selected = await chooseCodexPermission(this.permissionMode, this.cancellation.token);
+					if (selected) {
+						this.permissionMode = selected;
+						this.gui.drafts.savePanelPermission('codex', this.chat, selected);
+						await this.gui.rememberPermission(selected);
+					}
+				});
 				break;
 			case 'model':
 				this.run(async () => {
@@ -566,6 +789,172 @@ class CodexSession {
 		}
 	}
 
+	private async openDiff(id: string): Promise<void> {
+		const changes = this.transcript.diff(id);
+		if (changes.length) {
+			await this.gui.diffs.openSnapshots(this.cwd, changes);
+		}
+	}
+
+	private async chatActions(): Promise<void> {
+		if (this.turn) {
+			return;
+		}
+		const choices = ['Rename chat', 'Compact context', 'Fork chat', 'View worktree diff'];
+		const choice = await vscode.window.showQuickPick(choices, { title: 'Codex Chat' }, this.cancellation.token);
+		if (!choice || this.closed) {
+			return;
+		}
+		if (choice === 'View worktree diff') {
+			await this.verifyDirectory();
+			await this.gui.diffs.openWorktree(this.cwd);
+			return;
+		}
+		if (choice === 'Rename chat') {
+			const name = await pickChatName(this.chatName ?? '', this.cancellation.token);
+			if (name && !this.closed) {
+				const server = await this.attach();
+				if (this.threadId && !this.closed) {
+					await renameCodexChat(server.rpc, this.threadId, name);
+					this.chatName = name;
+					await this.gui.drafts.rename('codex', this.chat, name);
+				}
+			}
+			return;
+		}
+		if (choice === 'Fork chat') {
+			await this.forkOrRewind('fork');
+			return;
+		}
+		if (this.threadId) {
+			const server = await this.attach();
+			await compactCodexChat(server.rpc, this.threadId);
+		}
+	}
+
+	private async forkOrRewind(action: 'fork' | 'rewind', rowId?: string): Promise<void> {
+		if (!this.threadId || this.turn || this.pending.size) {
+			return;
+		}
+		const row = rowId ? this.transcript.all().find(candidate => candidate.id === rowId && candidate.turnId) : undefined;
+		if (rowId && !row?.turnId) {
+			return;
+		}
+		if (action === 'rewind') {
+			const confirmed = await vscode.window.showWarningMessage(
+				'Rewind this conversation and remove the selected turn and all later messages? Worktree changes will remain.',
+				{ modal: true }, 'Rewind');
+			if (confirmed !== 'Rewind' || !row?.turnId) {
+				return;
+			}
+		}
+		if (this.closed) {
+			return;
+		}
+		await this.verifyDirectory();
+		const server = await this.attach();
+		if (action === 'fork') {
+			const id = await forkCodexChat(server.rpc, {
+				threadId: this.threadId, cwd: this.cwd,
+				beforeTurnId: row?.label === 'You' ? row.turnId : undefined,
+				lastTurnId: row && row.label !== 'You' ? row.turnId : undefined,
+			}, codexLaunchPermission(this.permissionMode));
+			await server.rpc.request('thread/unsubscribe', { threadId: id });
+			if (!this.closed) {
+				this.gui.openFork(this, id);
+			}
+		} else if (row?.turnId) {
+			await revertCodexChat(server.rpc, this.threadId, row.turnId);
+			this.transcript.clear();
+			this.olderRows = [];
+			this.historyCursor = undefined;
+			this.usage = undefined;
+			try {
+				await this.loadHistory(server);
+			} finally {
+				if (this.ready && !this.closed) {
+					this.publish(true);
+				}
+			}
+		}
+	}
+
+	private capturePrompt(text: string, id: string, images: DraftImage[]): CodexPrompt {
+		const words = new Set(text.split(/\s+/));
+		return { id, text, imageBytes: images.reduce((bytes, image) => bytes + image.data.length, 0), input: {
+			files: [...this.attachments.values()], images,
+			skills: [...this.pickedSkills.values()].filter(skill => words.has('$' + skill.name)),
+		} };
+	}
+
+	private acceptPrompt(item: CodexPrompt): void {
+		this.sent = item.id;
+		if (this.draftText === item.text) {
+			this.draftText = '';
+		}
+		if (item.input.images.length && this.draftImages.length) {
+			const sent = new Set(item.input.images.map(image => image.id));
+			this.draftImages = this.draftImages.filter(image => !sent.has(image.id));
+			this.gui.drafts.saveImages('codex', this.chat, this.draftImages);
+		}
+		for (const file of item.input.files) {
+			if (this.attachments.get(file.relative) === file) {
+				this.attachments.delete(file.relative);
+				this.attachmentsChanged = true;
+			}
+		}
+		this.saveDraft();
+	}
+
+	private async sendPrompt(item: CodexPrompt, expectedTurnId?: string): Promise<void> {
+		if (this.closed) {
+			return;
+		}
+		if (this.server) {
+			await this.verifyDirectory();
+		}
+		const server = await this.attach();
+		if (this.closed) {
+			return;
+		}
+		const prompt = withFileReferences(item.text, item.input.files.map(file => file.relative));
+		const words = new Set(item.text.split(/\s+/));
+		const input = [...(prompt ? [{ type: 'text', text: prompt, text_elements: [] }] : []), ...item.input.skills.filter(skill => words.has('$' + skill.name)), ...item.input.images.map(codexImageInput)];
+		if (expectedTurnId) {
+			await server.rpc.request('turn/steer', { threadId: this.threadId, expectedTurnId, clientUserMessageId: item.id, input });
+			return;
+		}
+		const result = record(await server.rpc.request('turn/start', {
+			threadId: this.threadId, cwd: this.cwd, clientUserMessageId: item.id,
+			...this.selectedModel, ...codexTurnPermission(this.permissionMode, this.cwd), input,
+		}));
+		const turn = record(result?.turn);
+		const id = string(turn?.id);
+		if (!id) {
+			throw new Error('Codex returned an invalid turn.');
+		}
+		if (id !== this.completedTurn && turn?.status === 'inProgress') {
+			this.turn = id;
+		}
+	}
+
+	private drainQueue(): void {
+		if (this.closed || this.turn || this.operation || this.pending.size || this.interrupting) {
+			return;
+		}
+		const item = this.queue.next();
+		if (item) {
+			this.run(async () => {
+				try {
+					await this.sendPrompt(item);
+				} catch (error) {
+					this.queue.fail(item);
+					throw error;
+				}
+			});
+		}
+	}
+
 	private run(action: () => Promise<void>): void {
 		if (this.operation || this.closed) {
 			return;
@@ -576,6 +965,7 @@ class CodexSession {
 		}).finally(() => {
 			this.operation = undefined;
 			this.schedule();
+			this.drainQueue();
 		});
 		this.schedule();
 	}
@@ -587,6 +977,9 @@ class CodexSession {
 			return;
 		}
 		switch (method) {
+			case 'thread/tokenUsage/updated':
+				this.usage = codexContextUsage(params);
+				break;
 			case 'turn/started':
 				this.turn = string(record(params.turn)?.id);
 				this.error = undefined;
@@ -601,6 +994,7 @@ class CodexSession {
 				const error = string(record(turn?.error)?.message);
 				if (error) {
 					this.error = error;
+					this.queue.pause();
 				}
 				break;
 			}
@@ -614,6 +1008,7 @@ class CodexSession {
 				}
 		}
 		this.schedule();
+		this.drainQueue();
 	}
 
 	private request(event: ServerEvent, id: RpcId): void {
@@ -713,6 +1108,7 @@ class CodexSession {
 
 	disconnected(error: Error): void {
 		this.server = undefined;
+		this.queue.pause();
 		this.turn = undefined;
 		this.pending.clear();
 		this.approvalsChanged = true;
@@ -741,7 +1137,7 @@ class CodexSession {
 		const attachments = reset || this.attachmentsChanged ? [...this.attachments.keys()] : undefined;
 		this.attachmentsChanged = false;
 		void this.panel.webview.postMessage({
-			type: 'update', reset, approvals, attachments, sent: this.sent,
+			type: 'update', reset, chat: this.chat, draft: reset ? this.draftText : undefined, draftImages: reset ? this.draftImages : undefined, approvals, attachments, sent: this.sent, queue: this.queue.view(),
 			rows: reset ? this.transcript.all() : changes.rows,
 			deltas: reset ? undefined : changes.deltas,
 			older: reset ? undefined : older,
@@ -749,7 +1145,12 @@ class CodexSession {
 				status: this.interrupting ? 'Stopping…' : this.turn ? 'Codex is working…' : this.operation ? 'Loading…' : 'Ready',
 				busy: Boolean(this.operation || this.turn),
 				canStop: Boolean(this.turn && !this.interrupting),
+				chatName: this.chatName, usage: this.usage,
+				canQueue: Boolean(this.turn && !this.interrupting),
+				canSteer: Boolean(this.turn && !this.operation && !this.interrupting && !this.pending.size),
 				model: this.selectedModel ?? this.effectiveModel,
+				permission: codexPermissionLabel(this.permissionMode),
+				canImages: true, canFork: Boolean(this.threadId),
 				hasOlder: typeof this.historyCursor === 'string',
 				error: this.error,
 			},

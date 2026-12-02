@@ -1,0 +1,143 @@
+import { setTimeout as delay } from 'node:timers/promises';
+import * as vscode from 'vscode';
+import { string } from './codexTranscript';
+import { record } from './stdioRpc';
+
+export type AgyChoice = vscode.QuickPickItem & { value: string };
+export type AgySettingChoice = { action: 'option'; value: string } | { action: 'full' };
+type Select = { id: string; current: string; choices: AgyChoice[] };
+
+function choices(value: unknown, key: 'id' | 'value'): AgyChoice[] {
+	const items: AgyChoice[] = [];
+	for (const raw of Array.isArray(value) ? value : []) {
+		const item = record(raw);
+		const name = string(item?.name);
+		const id = string(item?.[key]);
+		if (id && name) {
+			items.push({ value: id, label: name, detail: string(item?.description) });
+		} else if (key === 'value' && Array.isArray(item?.options)) {
+			items.push(...choices(item.options, key));
+		}
+	}
+	return items;
+}
+
+export class AgyOptions {
+	private options = new Map<string, Select>();
+	private legacyMode?: Select;
+	private commands?: AgyChoice[];
+	private reportCommands?: () => void;
+	private readonly commandsReady = new Promise<void>(resolve => { this.reportCommands = resolve; });
+
+	async availableCommands(): Promise<readonly AgyChoice[]> {
+		if (!this.commands) {
+			const timer = new AbortController();
+			try {
+				await Promise.race([this.commandsReady, delay(1200, undefined, { signal: timer.signal })]);
+			} finally {
+				timer.abort();
+			}
+		}
+		return this.commands ?? [];
+	}
+
+	adopt(response: unknown): void {
+		const result = record(response);
+		const modes = record(result?.modes);
+		const current = string(modes?.currentModeId);
+		if (current) {
+			this.legacyMode = { id: 'mode', current, choices: choices(modes?.availableModes, 'id') };
+		}
+		if (Array.isArray(result?.configOptions)) {
+			const options = new Map<string, Select>();
+			for (const raw of result.configOptions) {
+				const option = record(raw);
+				const id = string(option?.id);
+				const category = string(option?.category);
+				const current = string(option?.currentValue);
+				if (id && category && current && option?.type === 'select') {
+					options.set(category, { id, current, choices: choices(option.options, 'value') });
+				}
+			}
+			this.options = options;
+		}
+	}
+
+	update(event: Record<string, unknown>): void {
+		switch (event.sessionUpdate) {
+			case 'available_commands_update':
+				if (Array.isArray(event.availableCommands)) {
+					this.commands = event.availableCommands.flatMap(raw => {
+						const command = record(raw);
+						const name = string(command?.name);
+						return name ? [{ label: '/' + name, value: name, detail: string(command?.description),
+							description: string(record(command?.input)?.hint) }] : [];
+					});
+					this.reportCommands?.();
+				}
+				break;
+			case 'current_mode_update': {
+				const current = string(event.currentModeId);
+				const mode = this.options.get('mode') ?? this.legacyMode;
+				if (current && mode) {
+					mode.current = current;
+				}
+				break;
+			}
+			case 'config_option_update':
+				this.adopt(event);
+				break;
+		}
+	}
+
+	label(category: string): string | undefined {
+		const option = this.options.get(category) ?? (category === 'mode' ? this.legacyMode : undefined);
+		return option?.choices.find(choice => choice.value === option.current)?.label ?? option?.current;
+	}
+
+	async pick(category: string, token: vscode.CancellationToken, fullAccess?: boolean): Promise<AgySettingChoice | undefined> {
+		const option = this.options.get(category) ?? (category === 'mode' ? this.legacyMode : undefined);
+		const offered: (vscode.QuickPickItem & AgySettingChoice)[] = (option?.choices ?? []).map(item => ({
+			...item, action: 'option', description: !fullAccess && item.value === option?.current ? 'Current' : undefined,
+		}));
+		if (category === 'mode' && fullAccess !== undefined) {
+			offered.push({ action: 'full', label: 'Full access', description: fullAccess ? 'Current' : undefined,
+				detail: 'Restart ACP with Antigravity’s full-access flag. Interactive requests may still appear.' });
+		}
+		if (!offered.length) {
+			void vscode.window.showInformationMessage('Antigravity did not advertise choices for this setting.');
+			return;
+		}
+		const title = category === 'mode' ? 'Antigravity Permissions' : category === 'model' ? 'Antigravity Model' : 'Antigravity Thinking Level';
+		return await vscode.window.showQuickPick(offered, { title }, token);
+	}
+
+	offersMode(value: string): boolean {
+		const mode = this.options.get('mode') ?? this.legacyMode;
+		return mode?.choices.some(choice => choice.value === value) === true;
+	}
+
+	async apply(category: string, value: string, sessionId: string, rpc: { request(method: string, params: object): Promise<unknown> }): Promise<void> {
+		const config = this.options.get(category);
+		const option = config ?? (category === 'mode' ? this.legacyMode : undefined);
+		if (!option?.choices.some(choice => choice.value === value)) {
+			throw new Error('Antigravity no longer offers the selected setting.');
+		}
+		if (value === option.current) {
+			return;
+		}
+		if (config) {
+			const response = record(await rpc.request('session/set_config_option', { sessionId, configId: config.id, value }));
+			if (!Array.isArray(response?.configOptions)) {
+				throw new Error('Antigravity returned an invalid configuration response.');
+			}
+			this.adopt(response);
+			if (this.options.get(category)?.current !== value) {
+				throw new Error('Antigravity did not confirm the selected setting.');
+			}
+		} else {
+			await rpc.request('session/set_mode', { sessionId, modeId: value });
+			option.current = value;
+		}
+	}
+}

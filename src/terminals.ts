@@ -47,7 +47,7 @@ export async function directExecutable(name: string): Promise<string> {
 
 type ManagedTerminal = { repo: string; location: string; cwd: string; agent?: { id: string; number: number; counterKey: string } };
 export type SessionFocus = { label: string; focus(): void };
-type SessionChoice = vscode.QuickPickItem & { action?: { type: 'focus'; focus(): void } | { type: 'new'; preset: Preset } };
+export type SessionChoice = vscode.QuickPickItem & { run?(): void | Thenable<unknown> };
 
 export class Terminals implements vscode.Disposable {
 	private readonly managed = new Map<vscode.Terminal, ManagedTerminal>();
@@ -128,47 +128,34 @@ export class Terminals implements vscode.Disposable {
 			.sort(([a], [b]) => (this.focused.get(b) ?? 0) - (this.focused.get(a) ?? 0));
 	}
 
-	async sessionMenu(node: WorktreeNode, editors: SessionFocus[]): Promise<Preset | undefined> {
+	sessionChoices(node: WorktreeNode, editors: SessionFocus[], start: (preset: Preset) => Promise<void>): SessionChoice[] {
 		const sessions = this.sessions(node).filter(([, info]) => !!info.agent);
 		const choices: SessionChoice[] = [];
 		if (editors.length) {
 			choices.push({ label: 'Open Agent Editors', kind: vscode.QuickPickItemKind.Separator });
 			for (const editor of editors) {
-				choices.push({ label: editor.label, action: { type: 'focus', focus: editor.focus } });
+				choices.push({ label: editor.label, run: editor.focus });
 			}
 		}
 		if (sessions.length) {
 			choices.push({ label: 'Open Agent Terminals', kind: vscode.QuickPickItemKind.Separator });
 			for (const [terminal] of sessions) {
-				choices.push({ label: terminal.name, action: { type: 'focus', focus: () => {
+				choices.push({ label: terminal.name, run: () => {
 					if (terminal.exitStatus || !this.managed.has(terminal)) {
 						throw new Error('This Agent terminal has closed. Open the session menu again.');
 					}
 					this.focus(terminal);
-				} } });
+				} });
 			}
 		}
 		const presets = this.presets();
 		if (presets.length) {
 			choices.push({ label: 'New Session', kind: vscode.QuickPickItemKind.Separator });
 			for (const preset of presets) {
-				choices.push({ label: `New ${preset.name} Session`, action: { type: 'new', preset } });
+				choices.push({ label: `New ${preset.name} Session`, run: () => start(preset) });
 			}
 		}
-		if (!choices.length) {
-			await this.pick();
-			return;
-		}
-		const choice = (await vscode.window.showQuickPick(choices, {
-			title: `Agent Sessions · ${worktreeName(node.entry)}`,
-			placeHolder: 'Focus an existing session or start a new one',
-		}))?.action;
-		if (choice?.type === 'new') {
-			return choice.preset;
-		}
-		if (choice?.type === 'focus') {
-			choice.focus();
-		}
+		return choices;
 	}
 
 	private focus(terminal: vscode.Terminal): void {

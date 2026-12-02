@@ -1,6 +1,11 @@
+import { codexFileSnapshots, FileSnapshot } from './chatActions';
+import { readChatImageDataUrl } from './chatImages';
 import { record } from './stdioRpc';
 
-export type Row = { id: string; label: string; text: string; detail?: string; folded?: boolean; status?: string };
+export type Row = {
+	id: string; label: string; text: string; detail?: string; folded?: boolean; status?: string;
+	turnId?: string; hasDiff?: boolean; images?: string[];
+};
 type Delta = { id: string; text?: string; detail?: string };
 
 export const string = (value: unknown): string | undefined => typeof value === 'string' ? value : undefined;
@@ -27,11 +32,16 @@ export function toRow(turnId: string, value: unknown): Row | undefined {
 				const part = record(input);
 				return part?.type === 'text' ? string(part.text) ?? '' : part?.type === 'image' || part?.type === 'localImage' ? '[Image]' : '';
 			}).filter(Boolean).join('\n');
-			return { id, label: 'You', text };
+			const images = inputs.flatMap(input => {
+				const part = record(input);
+				const source = part?.type === 'image' ? readChatImageDataUrl(part.url) : undefined;
+				return source ? [source] : [];
+			});
+			return { id, label: 'You', text, turnId, images };
 		}
 		case 'agentMessage':
 		case 'plan':
-			return { id, label: item.type === 'plan' ? 'Plan' : 'Codex', text: string(item.text) ?? '' };
+			return { id, label: item.type === 'plan' ? 'Plan' : 'Codex', text: string(item.text) ?? '', turnId };
 		case 'reasoning':
 			return { id, label: 'Reasoning', text: '', detail: preview(strings(item.summary).join('\n\n')), folded: true };
 		case 'commandExecution':
@@ -40,6 +50,11 @@ export function toRow(turnId: string, value: unknown): Row | undefined {
 			const changes = Array.isArray(item.changes) ? item.changes.map(record) : [];
 			return { id, label: 'File changes', text: changes.map(change => string(change?.path)).filter(Boolean).join('\n'),
 				detail: preview(changes.map(change => string(change?.diff)).filter(Boolean).join('\n')), folded: true, status };
+		}
+		case 'collabAgentToolCall': {
+			const agents = record(item.agentsStates);
+			const states = Object.entries(agents ?? {}).map(([id, entry]) => `${id} · ${string(record(entry)?.status) ?? 'unknown'}`);
+			return { id, label: 'Agents', text: string(item.tool) ?? '', detail: preview(states.join('\n')), folded: true, status };
 		}
 		case 'mcpToolCall':
 		case 'dynamicToolCall':
@@ -62,6 +77,30 @@ export class CodexTranscript {
 	private readonly items = new Map<string, Row>();
 	private readonly changed = new Map<string, Row>();
 	private readonly deltas = new Map<string, Delta>();
+	private readonly snapshots = new Map<string, FileSnapshot[]>();
+
+	clear(): void {
+		this.live.clear();
+		this.history.length = 0;
+		this.items.clear();
+		this.changed.clear();
+		this.deltas.clear();
+		this.snapshots.clear();
+	}
+
+	diff(id: string): FileSnapshot[] {
+		return this.snapshots.get(id) ?? [];
+	}
+
+	private saveSnapshots(row: Row, item: unknown): void {
+		if (row.label === 'File changes') {
+			const snapshots = codexFileSnapshots(item);
+			if (snapshots.length) {
+				this.snapshots.set(row.id, snapshots);
+				row.hasDiff = true;
+			}
+		}
+	}
 
 	all(): Row[] {
 		return [...this.history.flat(), ...this.live.values()];
@@ -85,6 +124,7 @@ export class CodexTranscript {
 			for (const item of turn.items) {
 				const row = toRow(id, item);
 				if (row && !this.items.has(row.id)) {
+					this.saveSnapshots(row, item);
 					this.items.set(row.id, row);
 					rows.push(row);
 				}
@@ -99,6 +139,32 @@ export class CodexTranscript {
 		if (!turnId) {
 			return false;
 		}
+		if (method === 'item/autoApprovalReview/started' || method === 'item/autoApprovalReview/completed') {
+			const reviewId = string(params.reviewId);
+			const review = record(params.review);
+			const status = string(review?.status);
+			if (!reviewId || !status) {
+				return false;
+			}
+			this.upsert({
+				id: JSON.stringify([turnId, 'review', reviewId]),
+				label: 'Approval review',
+				text: string(review?.rationale) ?? '',
+				folded: true,
+				status,
+			});
+			return true;
+		}
+		if (method === 'turn/plan/updated') {
+			const plan = Array.isArray(params.plan) ? params.plan : [];
+			const text = plan.flatMap(value => {
+				const step = record(value);
+				return typeof step?.step === 'string' ? [`${string(step.status) ?? 'pending'} · ${step.step}`] : [];
+			}).join('\n');
+			this.upsert({ id: JSON.stringify([turnId, 'task-plan']), label: 'Plan progress', text,
+				detail: string(params.explanation), folded: true });
+			return true;
+		}
 		if (method === 'item/started' || method === 'item/completed') {
 			const row = toRow(turnId, params.item);
 			if (!row) {
@@ -107,6 +173,7 @@ export class CodexTranscript {
 			if (row.folded && row.detail === undefined) {
 				row.detail = this.items.get(row.id)?.detail;
 			}
+			this.saveSnapshots(row, params.item);
 			this.upsert(row);
 			return true;
 		}
@@ -121,7 +188,7 @@ export class CodexTranscript {
 		const row = this.items.get(id);
 		if (!row) {
 			this.upsert({ id, label: stream.label, text: stream.field === 'text' ? text : '', folded: stream.field === 'detail',
-				detail: stream.field === 'detail' ? preview(text) : undefined });
+				detail: stream.field === 'detail' ? preview(text) : undefined, turnId: stream.field === 'text' ? turnId : undefined });
 			return true;
 		}
 		const current = row[stream.field] ?? '';

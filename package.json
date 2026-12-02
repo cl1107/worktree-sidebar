@@ -13,6 +13,7 @@
 		"SCM Providers"
 	],
 	"main": "./out/extension.js",
+	"activationEvents": ["onWebviewPanel:worktreeSidebar.codexGui", "onWebviewPanel:worktreeSidebar.agyGui"],
 	"extensionKind": [
 		"workspace"
 	],
@@ -26,7 +27,7 @@
 	},
 	"scripts": {
 		"build": "tsc -p .",
-		"test": "npm run build && node --test test/git.test.cjs",
+		"test": "npm run build && node --test test/*.test.cjs",
 		"vscode:prepublish": "npm run build",
 		"package": "vsce package --allow-missing-repository"
 	},
@@ -190,7 +191,7 @@
 			},
 			{
 				"command": "worktreeSidebar.moreAgents",
-				"title": "Agent Sessions",
+				"title": "Worktree Actions",
 				"category": "Worktrees",
 				"icon": "$(ellipsis)"
 			},
@@ -535,5 +536,8 @@
 				}
 			}
 		}
+	},
+	"dependencies": {
+		"markdown-it": "14.3.3"
 	}
 }

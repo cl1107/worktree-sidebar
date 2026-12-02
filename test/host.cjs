@@ -142,6 +142,12 @@ exports.run = async () => {
 				return item;
 			};
 		};
+		const contextActions = [
+			'Terminals and Tasks', 'New Terminal', 'Start New Agent Session', 'Run Task in Worktree',
+			'Location', 'Open in New Window', 'Add to Current Workspace', 'Reveal in Finder', 'Copy Path',
+			'Git', 'View Changes in Source Control', 'Pull Worktree', 'Push Worktree', 'Move Changes to Worktree…',
+			'Worktree Management', 'Lock Worktree', 'Remove Worktree',
+		];
 		await config().update('codexInterface', 'tui', vscode.ConfigurationTarget.Global);
 		await run('codex', aNode);
 		const codex1 = vscode.window.terminals.find(terminal => terminal.name === 'Codex · feat/a #1');
@@ -156,6 +162,7 @@ exports.run = async () => {
 			const choices = await items;
 			assert.deepEqual(choices.map(choice => choice.label), [
 				'Open Agent Terminals', codex2.name, codex1.name, 'New Session', 'New Codex Session', 'New Probe Session',
+				...contextActions,
 			]);
 			return choices.find(choice => choice.label === codex1.name);
 		};
@@ -164,7 +171,9 @@ exports.run = async () => {
 
 		vscode.window.showQuickPick = async items => {
 			const choices = await items;
-			assert.deepEqual(choices.map(choice => choice.label), ['New Session', 'New Codex Session', 'New Probe Session']);
+			assert.deepEqual(choices.map(choice => choice.label), ['New Session', 'New Codex Session', 'New Probe Session', ...contextActions]);
+			assert.deepEqual(choices.filter(choice => choice.kind === vscode.QuickPickItemKind.Separator).map(choice => choice.label),
+				['New Session', 'Terminals and Tasks', 'Location', 'Git', 'Worktree Management']);
 			return choices.find(choice => choice.label === 'New Probe Session');
 		};
 		await run('moreAgents', bNode);
@@ -316,11 +325,17 @@ exports.run = async () => {
 
 		vscode.window.showWarningMessage = async () => 'Remove Worktree';
 		vscode.window.showInputBox = async () => 'hold';
-		await run('lock', node('Created 中文'));
+		choose('Lock Worktree');
+		await run('moreAgents', node('Created 中文'));
 		assert.equal(node('Created 中文').entry.locked, 'hold');
 		await run('remove', node('Created 中文'));
 		assert.match(errors.pop(), /Unlock/);
-		await run('unlock', node('Created 中文'));
+		vscode.window.showQuickPick = async items => {
+			const choices = await items;
+			assert(!choices.some(choice => choice.label === 'Lock Worktree'));
+			return choices.find(choice => choice.label === 'Unlock Worktree');
+		};
+		await run('moreAgents', node('Created 中文'));
 		await run('remove', node('A 中文'));
 		assert.match(errors.pop(), /workspace/);
 		const document = await vscode.workspace.openTextDocument(vscode.Uri.file(path.join(destination, 'same.md')));
@@ -356,6 +371,12 @@ exports.run = async () => {
 		await repo.run('worktree', 'add', '--detach', '--', detached, 'HEAD');
 		await run('refresh');
 		assert(node('Detached').entry.detached);
+		vscode.window.showQuickPick = async items => {
+			const labels = (await items).map(choice => choice.label);
+			assert(labels.includes('View Changes in Source Control'));
+			assert(!labels.includes('Pull Worktree') && !labels.includes('Push Worktree'));
+		};
+		await run('moreAgents', node('Detached'));
 		assert((await tree.getChildren(node('Detached'))).some(file => file.uri.fsPath.endsWith('/same.md')));
 		vscode.window.showInputBox = async () => 'keep/host-test';
 		await run('terminal', node('Detached'));

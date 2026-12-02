@@ -1,6 +1,8 @@
 import * as path from 'node:path';
 import { realpath, stat } from 'node:fs/promises';
 import * as vscode from 'vscode';
+import { ChatDiffs } from './chatActions';
+import { ChatDrafts, readChatIdentity } from './chatDrafts';
 import { AgyGui } from './agyGui';
 import { CodexGui, useCodexGui } from './codexGui';
 import { available, canonical, contains, MoveEndpoint, OccupiedBranch, remotes, Repository, RepositoryQueue, syncBranch, syncTarget, Worktree } from './git';
@@ -27,9 +29,11 @@ export async function activate(context: vscode.ExtensionContext) {
 	const log = vscode.window.createOutputChannel('Worktrees', { log: true });
 	const terminals = new Terminals(() => tree.changed.fire(undefined));
 	const version = String(context.extension.packageJSON.version);
+	const drafts = new ChatDrafts(context.workspaceState, log);
+	const chatDiffs = new ChatDiffs();
 	const codex: CodexGui = new CodexGui(context.extensionUri, version, log, () => tree.changed.fire(undefined),
-		location => tree.activeWorktree(location)?.location);
-	const agy: AgyGui = new AgyGui(context.extensionUri, version, log, () => tree.changed.fire(undefined));
+		location => tree.activeWorktree(location)?.location, context.globalState, drafts, chatDiffs);
+	const agy: AgyGui = new AgyGui(context.extensionUri, version, log, () => tree.changed.fire(undefined), context.globalState, drafts, chatDiffs);
 	let gitApi: GitApi | undefined;
 	const tree = new WorktreeTree(log, node => terminals.count(node), () => gitApi?.repositories.map(repo => repo.rootUri) ?? [],
 		node => codex.count(node), node => agy.count(node));
@@ -43,6 +47,35 @@ export async function activate(context: vscode.ExtensionContext) {
 			},
 		},
 	});
+	for (const [agent, gui] of [['codex', codex], ['agy', agy]] as const) {
+		const viewType = agent === 'codex' ? 'worktreeSidebar.codexGui' : 'worktreeSidebar.agyGui';
+		context.subscriptions.push(vscode.window.registerWebviewPanelSerializer(viewType, {
+			async deserializeWebviewPanel(panel, state: unknown) {
+				try {
+					const chat = readChatIdentity(state);
+					if (!chat) {
+						panel.dispose();
+						return;
+					}
+					await tree.refresh();
+					const node = tree.activeWorktree(chat.cwd);
+					if (!node || node.location !== chat.cwd) {
+						throw new Error('This chat’s worktree is unavailable.');
+					}
+					const entry = await node.parent.repo.get(node.entry.path);
+					const cwd = await node.parent.repo.verifyCheckout(entry);
+					if (cwd !== chat.cwd) {
+						throw new Error('This chat’s worktree has changed.');
+					}
+					gui.restore(panel, chat, worktreeName(entry), terminals.get(agent).executable);
+				} catch (error) {
+					panel.dispose();
+					log.error(String(error));
+					void vscode.window.showWarningMessage('Could not reopen a Worktrees chat. See the Worktrees log for details.');
+				}
+			},
+		}));
+	}
 	const queue = new RepositoryQueue();
 	const tasks = new WorktreeTasks();
 	const statusPoll = setInterval(() => {
@@ -50,7 +83,7 @@ export async function activate(context: vscode.ExtensionContext) {
 			tree.scheduleStatus();
 		}
 	}, 15000);
-	context.subscriptions.push(log, terminals, codex, agy, tree, view, tasks, new vscode.Disposable(() => clearInterval(statusPoll)),
+	context.subscriptions.push(log, terminals, codex, agy, drafts, chatDiffs, tree, view, tasks, new vscode.Disposable(() => clearInterval(statusPoll)),
 		view.onDidChangeVisibility(event => { if (event.visible) { tree.scheduleStatus(); } }),
 		vscode.workspace.onDidSaveTextDocument(() => tree.scheduleStatus()),
 		vscode.tasks.onDidEndTask(() => tree.scheduleStatus()),
@@ -302,10 +335,47 @@ export async function activate(context: vscode.ExtensionContext) {
 	}
 	register('moreAgents', async node => {
 		const worktree = await pickWorktree(node);
-		const preset = worktree && await terminals.sessionMenu(worktree, [...codex.choices(worktree), ...agy.choices(worktree)]);
-		if (worktree && preset) {
-			await openSession(worktree, true, preset);
+		if (!worktree) {
+			return;
 		}
+		const choices = terminals.sessionChoices(worktree, [...codex.choices(worktree), ...agy.choices(worktree)],
+			preset => openSession(worktree, true, preset));
+		function addActions(group: string, actions: [id: string, label: string][]): void {
+			choices.push({ label: group, kind: vscode.QuickPickItemKind.Separator });
+			for (const [id, label] of actions) {
+				choices.push({ label, run: () => vscode.commands.executeCommand('worktreeSidebar.' + id, worktree) });
+			}
+		}
+
+		if (worktree.available) {
+			addActions('Terminals and Tasks', [
+				['newTerminal', 'New Terminal'], ['newAgent', 'Start New Agent Session'], ['runTask', 'Run Task in Worktree'],
+			]);
+		}
+		addActions('Location', worktree.available ? [
+			['newWindow', 'Open in New Window'], ['addFolder', 'Add to Current Workspace'], ['reveal', 'Reveal in Finder'], ['copy', 'Copy Path'],
+		] : [['copy', 'Copy Path']]);
+		if (worktree.available) {
+			const gitActions: [string, string][] = [['changes', 'View Changes in Source Control']];
+			if (worktree.entry.branch) {
+				gitActions.push(['pull', 'Pull Worktree'], ['push', 'Push Worktree']);
+			}
+			gitActions.push(['moveChanges', 'Move Changes to Worktree…']);
+			addActions('Git', gitActions);
+		}
+		if (!worktree.entry.main) {
+			const management: [string, string][] = [worktree.entry.locked === undefined
+				? ['lock', 'Lock Worktree'] : ['unlock', 'Unlock Worktree']];
+			if (worktree.available) {
+				management.push(['remove', 'Remove Worktree']);
+			}
+			addActions('Worktree Management', management);
+		}
+		const choice = await vscode.window.showQuickPick(choices, {
+			title: 'Worktree Actions · ' + worktreeName(worktree.entry),
+			placeHolder: 'Choose a session or worktree action',
+		});
+		await choice?.run?.();
 	});
 	async function showSourceControl(location: string): Promise<void> {
 		if (!gitApi) {

@@ -3,7 +3,7 @@
 Worktrees 是 macOS 本地 VS Code 扩展。在同一窗口的活动栏打开 **Worktrees**，即可浏览当前 Git 仓库的主 checkout 和其他 worktree。需要 VS Code 1.95+ 和支持 `git worktree list --porcelain -z` 的系统 Git。
 
 - 展开 worktree 和文件夹可按需浏览文件。点击文件直接打开对应路径。可悬停编辑器标签查看同名文件的完整路径。
-- worktree 行上的终端、Codex、Grok、Antigravity 和 Copilot CLI 按钮会打开或唤回对应会话，默认显示在编辑器区域。「…」打开当前 worktree 的 Agent 会话菜单，可切到已打开的编号会话或另开会话。右键可以另开会话、在新窗口打开、显式加入当前工作区、在 Finder 显示或复制路径。跨分支搜索可使用多根工作区，并通过 `./<工作区文件夹名>/` 限定范围。
+- worktree 行上的终端、Codex、Grok、Antigravity 和 Copilot CLI 按钮会打开或唤回对应会话，默认显示在编辑器区域。「…」保留已打开的 Agent 会话和新建会话入口，并按终端与任务、位置、Git、工作树管理分组显示右键操作。跨分支搜索可使用多根工作区，并通过 `./<工作区文件夹名>/` 限定范围。
 - 点击 worktree 行上的放大镜（**Find File in Worktree**），按文件名或相对路径搜索并按回车打开。搜索包含已跟踪文件和 Git 未忽略的未跟踪文件，并沿用扩展的隐藏名称设置。
 - Worktree 行显示改动文件数和相对本机上游引用的领先/落后提交数。右键 **View Changes in Source Control** 将所选 worktree 打开到 VS Code 原生源代码管理，无需加入工作区。在仓库列表里可选择对应 worktree，像平常一样查看 Diff、暂存和提交。
 - 右键 **Run Task in Worktree** 可运行项目的 npm scripts 或输入 shell 命令，执行目录指向所选 worktree。已加入工作区的 worktree 也可运行其 VS Code 文件夹任务，沿用任务自身配置。
@@ -26,6 +26,18 @@ GUI 直接从 Codex 预设的 `executable` 启动本机 CLI 的 `app-server`，�
 点击目标 worktree 行上的 Antigravity 图标，在 VS Code 编辑器中使用本机 `agy acp`。会话绑定所选 worktree，支持流式回复、工具状态、权限确认和停止回复。**History** 可搜索并恢复同一 worktree 的历史会话。「…」可以切换或新开 Antigravity 编辑器。
 
 GUI 使用 Antigravity 预设的 `executable`，沿用本机 agy 的登录和会话存储。请使用支持 ACP 会话加载和列表的 agy，可从 VS Code 的 PATH 读取，也可填写绝对路径。需要登录时，在终端运行 `agy acp --login`。将 `worktreeSidebar.agyInterface` 设为 `tui` 可改用原来的终端预设和 shell 参数。
+
+## 聊天输入和权限
+
+在输入区输入 `@` 或点击 **@**，可在输入框内搜索并选择当前 worktree 的文件和目录。工作区语言服务提供代码符号时，也可以按组件名跳到源码位置。输入 `/` 或点击 **Skill** 可打开行内技能菜单。Codex 也支持用 `$` 打开已启用的 Skill 列表。Antigravity 的菜单来自当前 ACP 会话提供的技能和命令。
+
+Codex 聊天默认使用 **Manual approval**，权限请求由你处理。**Approve for me** 允许在工作树中写入，并将提权请求交给 Codex 自动审查。**Full access** 允许直接访问文件系统和网络。切换权限后应用于后续消息，并成为该工具之后所有新会话的默认值，包括其他 worktree 和重启 VS Code 后新开的会话。Codex 与 Antigravity 分别记住各自的选择。Antigravity 使用其 ACP 会话公布的权限模式、模型和思考强度。切换 Antigravity 的 **Full access** 会重新连接当前会话，交互式问题仍可在聊天里回答。
+
+点击 **New chat** 可以在同一 worktree 另开独立会话。用 **+**、粘贴截图或拖入图片可添加图片，发送前可以预览和移除。聊天支持当前 worktree 内的 Markdown 图片预览。点击回复下的 **Copy** 可以复制 Markdown 原文，代码块也可单独复制。
+
+回复过程中可以编辑并排队下一条消息，也可以重排、取消或继续待发消息。Codex 可用 **Steer** 把追问发到正在运行的轮次。停止当前轮次会暂停队列。重启 VS Code 时会恢复原有聊天标签页、草稿和未发附件，待发队列会保留并等待手动继续。
+
+顶部 **⋯** 提供改名、压缩上下文和 worktree Diff。Codex 还可从某条消息分叉或回退会话。回退只修改会话历史，工作树文件保持原状。Activity 内的文件改动可打开 VS Code 原生 Diff，任务进度和上下文用量会在引擎报告时显示。
 
 ## 其他设置
 

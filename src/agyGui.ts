@@ -1,11 +1,22 @@
 import * as path from 'node:path';
 import * as vscode from 'vscode';
-import { agentEditorHtml } from './agentEditor';
+import { agyCompactCommand, agyContextUsage, agyFileSnapshots, ChatDiffs, ContextUsage, FileSnapshot, pickChatName } from './chatActions';
+import { ChatDrafts, ChatIdentity, DraftImage, newChatIdentity, readDraftImages } from './chatDrafts';
+import { WorktreeCompletion, filterChatCompletions } from './chatCompletion';
+import { acpImageInput, chatImageDataUrl, parseChatImages, readWorktreeChatImage } from './chatImages';
+import { ChatQueue, QueuedPrompt } from './chatQueue';
+import { AgyOptions, AgySettingChoice } from './agyOptions';
+import { copyResponse, withFileReferences } from './chatComposer';
+import { agentEditorHtml, markdownAssets, openTranscriptLink } from './agentEditor';
 import { Row, string } from './codexTranscript';
 import { available, canonical, contains } from './git';
 import { message, record, RpcError, RpcId, ServerEvent, StdioRpc } from './stdioRpc';
 import { directExecutable, Preset, SessionFocus } from './terminals';
 import { WorktreeNode, worktreeName } from './tree';
+
+const permissionPreference = 'agyGui.defaultPermission';
+
+type AgyPrompt = QueuedPrompt<{ files: string[]; images: DraftImage[] }>;
 
 type HistoryItem = vscode.QuickPickItem & { sessionId: string };
 type Decision = { id: string; label: string };
@@ -15,14 +26,19 @@ type PendingApproval = { id: RpcId; view: Approval };
 export class AgyGui implements vscode.Disposable {
 	private readonly sessions = new Set<AgySession>();
 	private readonly media: vscode.Uri;
+	private readonly markdown: vscode.Uri;
 
 	constructor(
 		extension: vscode.Uri,
 		private readonly version: string,
 		private readonly log: vscode.LogOutputChannel,
 		private readonly onChange: () => void,
+		private readonly globalState: vscode.Memento,
+		readonly drafts: ChatDrafts,
+		readonly diffs: ChatDiffs,
 	) {
 		this.media = vscode.Uri.joinPath(extension, 'media');
+		this.markdown = markdownAssets(extension);
 	}
 
 	private matching(cwd: string): AgySession[] {
@@ -50,16 +66,45 @@ export class AgyGui implements vscode.Disposable {
 		}
 	}
 
-	private create(cwd: string, branch: string, executable: string, sessionId?: string): void {
+	restore(panel: vscode.WebviewPanel, chat: ChatIdentity, branch: string, executable: string): void {
+		const existing = chat.nativeId ? this.matching(chat.cwd).find(session => session.sessionId === chat.nativeId) : undefined;
+		if (existing) {
+			panel.dispose();
+			existing.focus();
+			return;
+		}
+		this.create(chat.cwd, branch, executable, chat.nativeId, chat, panel);
+	}
+
+	private create(cwd: string, branch: string, executable: string, sessionId?: string,
+		chat = newChatIdentity(cwd, sessionId), restored?: vscode.WebviewPanel): void {
 		const number = 1 + Math.max(0, ...this.matching(cwd).map(session => session.number));
-		const panel = vscode.window.createWebviewPanel('worktreeSidebar.agyGui', `Antigravity · ${branch} #${number}`, vscode.ViewColumn.Active, {
+		const panel = restored ?? vscode.window.createWebviewPanel('worktreeSidebar.agyGui', `Antigravity · ${branch} #${number}`, vscode.ViewColumn.Active, {
 			enableScripts: true,
-			localResourceRoots: [this.media],
+			localResourceRoots: [this.media, this.markdown],
 		});
-		const session = new AgySession(this, panel, cwd, branch, executable, number, this.version, sessionId);
+		panel.webview.options = { enableScripts: true, localResourceRoots: [this.media, this.markdown] };
+		const preference = restored
+			? this.drafts.panelPermission('agy', chat)
+			: sessionId ? undefined : this.globalState.get(permissionPreference);
+		const saved = record(preference);
+		const full = saved?.action === 'full';
+		const mode = saved?.action === 'option' ? string(saved.value) : undefined;
+		const session = new AgySession(this, panel, cwd, branch, executable, number, this.version, full, mode, chat, sessionId);
 		this.sessions.add(session);
-		panel.webview.html = agentEditorHtml(panel.webview, this.media, branch, cwd, { agent: 'Antigravity' });
+		if (full || mode) {
+			this.drafts.savePanelPermission('agy', chat, full ? { action: 'full' } : { action: 'option', value: mode });
+		}
+		panel.webview.html = agentEditorHtml(panel.webview, this.media, this.markdown, branch, cwd, { agent: 'Antigravity', model: true });
 		this.onChange();
+	}
+
+	newChat(session: AgySession): void {
+		this.create(session.cwd, session.branch, session.executable);
+	}
+
+	rememberPermission(choice: AgySettingChoice): Thenable<void> {
+		return this.globalState.update(permissionPreference, choice.action === 'full' ? { action: 'full' } : { action: 'option', value: choice.value });
 	}
 
 	resume(source: AgySession, sessionId: string): void {
@@ -92,10 +137,17 @@ export class AgyGui implements vscode.Disposable {
 class AgySession {
 	private readonly cancellation = new vscode.CancellationTokenSource();
 	private readonly rows = new Map<string, Row>();
+	private readonly snapshots = new Map<string, FileSnapshot[]>();
 	private readonly changed = new Set<Row>();
 	private readonly approvals = new Map<string, PendingApproval>();
 	private rpc?: StdioRpc;
+	private options = new AgyOptions();
+	private readonly references = new Set<string>();
+	private openingUpdates?: { sessionId: string; update: Record<string, unknown> }[];
 	private canLoad = false;
+	private canImages?: boolean;
+	private connectionRequest?: Promise<StdioRpc>;
+	private attachmentRequest?: Promise<StdioRpc>;
 	private canList = false;
 	private attached = false;
 	private loadingSession = false;
@@ -106,9 +158,17 @@ class AgySession {
 	private stopping = false;
 	private reset = true;
 	private sequence = 0;
+	private turnSequence = 0;
 	private chunk?: { kind: string; row: Row };
 	private sent?: string;
-	private submission?: string;
+	private draftText = '';
+	private chatName?: string;
+	private usage?: ContextUsage;
+	private draftImages: DraftImage[];
+	private draftImageKey?: string;
+	private readonly completion: WorktreeCompletion;
+	private readonly queue: ChatQueue<AgyPrompt['input']>;
+	private draftPrompt?: AgyPrompt;
 	private error?: string;
 	private timer?: NodeJS.Timeout;
 	focused = performance.now();
@@ -121,8 +181,21 @@ class AgySession {
 		readonly executable: string,
 		readonly number: number,
 		private readonly version: string,
+		private fullAccess: boolean,
+		private initialMode: string | undefined,
+		private readonly chat: ChatIdentity,
 		public sessionId?: string,
 	) {
+		this.completion = new WorktreeCompletion(cwd);
+		this.queue = new ChatQueue(gui.drafts.queue('agy', chat), items => gui.drafts.saveQueue('agy', chat, items));
+		this.draftImages = gui.drafts.getImages('agy', chat);
+		this.draftImageKey = chat.nativeId;
+		const draft = gui.drafts.get('agy', chat);
+		this.draftText = draft?.text ?? '';
+		this.chatName = gui.drafts.name('agy', chat);
+		for (const file of draft?.files ?? []) {
+			this.references.add(file);
+		}
 		panel.onDidDispose(() => {
 			this.closed = true;
 			this.cancellation.cancel();
@@ -153,7 +226,12 @@ class AgySession {
 		}
 	}
 
-	private async connect(): Promise<StdioRpc> {
+	private connect(): Promise<StdioRpc> {
+		this.connectionRequest ??= this.openConnection().finally(() => { this.connectionRequest = undefined; });
+		return this.connectionRequest;
+	}
+
+	private async openConnection(): Promise<StdioRpc> {
 		if (this.rpc) {
 			return this.rpc;
 		}
@@ -164,11 +242,15 @@ class AgySession {
 			throw new Error('The Antigravity editor has closed.');
 		}
 		const rpc = new StdioRpc({
-			executable, args: ['acp'], cwd: this.cwd, label: 'Antigravity ACP', jsonrpc: '2.0',
+			executable, args: this.fullAccess ? ['acp', '--dangerously-skip-permissions'] : ['acp'], cwd: this.cwd, label: 'Antigravity ACP', jsonrpc: '2.0',
 			env: { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: 'true' },
 		}, event => this.event(rpc, event), error => {
+			if (this.rpc !== rpc) {
+				return;
+			}
 			this.rpc = undefined;
 			this.attached = false;
+			this.options = new AgyOptions();
 			this.approvals.clear();
 			if (!this.closed) {
 				this.error = this.gui.report(error);
@@ -188,6 +270,7 @@ class AgySession {
 			}
 			const capabilities = record(result.agentCapabilities);
 			this.canLoad = capabilities?.loadSession === true;
+			this.canImages = record(capabilities?.promptCapabilities)?.image === true;
 			this.canList = record(record(capabilities?.sessionCapabilities)?.list) !== undefined;
 			return rpc;
 		} catch (error) {
@@ -196,7 +279,12 @@ class AgySession {
 		}
 	}
 
-	private async attach(): Promise<StdioRpc> {
+	private attach(): Promise<StdioRpc> {
+		this.attachmentRequest ??= this.attachSession().finally(() => { this.attachmentRequest = undefined; });
+		return this.attachmentRequest;
+	}
+
+	private async attachSession(): Promise<StdioRpc> {
 		const rpc = await this.connect();
 		if (this.attached) {
 			return rpc;
@@ -209,23 +297,43 @@ class AgySession {
 					throw new Error('This version of Antigravity ACP does not support loading sessions.');
 				}
 				this.rows.clear();
+				this.snapshots.clear();
 				this.changed.clear();
 				this.chunk = undefined;
 				this.reset = true;
 				this.loadingSession = true;
-				await rpc.request('session/load', { ...params, sessionId }, 60000);
+				this.options.adopt(await rpc.request('session/load', { ...params, sessionId }, 60000));
 			} else {
+				this.openingUpdates = [];
 				const result = record(await rpc.request('session/new', params, 60000));
 				this.sessionId = string(result?.sessionId);
 				if (!this.sessionId) {
 					throw new Error('Antigravity did not return a session ID.');
 				}
+				this.chat.nativeId = this.sessionId;
+				this.saveDraft();
+				this.options.adopt(result);
+				for (const event of this.openingUpdates) {
+					if (event.sessionId === this.sessionId) {
+						this.options.update(event.update);
+					}
+				}
+			}
+			const mode = this.initialMode;
+			if (mode && this.sessionId) {
+				if (this.options.offersMode(mode)) {
+					await this.options.apply('mode', mode, this.sessionId, rpc);
+				} else {
+					void vscode.window.showWarningMessage('Antigravity does not offer your saved permission mode. This session uses the available default.');
+				}
+				this.initialMode = undefined;
 			}
 		} catch (error) {
 			rpc.close(new Error(message(error)));
 			throw error;
 		} finally {
 			this.loadingSession = false;
+			this.openingUpdates = undefined;
 		}
 		this.chunk = undefined;
 		this.attached = true;
@@ -255,7 +363,8 @@ class AgySession {
 				if (cwd === this.cwd && !items.has(sessionId)) {
 					items.set(sessionId, {
 						sessionId,
-						label: string(session?.title)?.trim() || 'Untitled session',
+						label: this.gui.drafts.name('agy', { ...this.chat, nativeId: sessionId })
+							|| string(session?.title)?.trim() || 'Untitled session',
 						description: string(session?.updatedAt),
 						detail: sessionId,
 					});
@@ -286,24 +395,186 @@ class AgySession {
 		}
 	}
 
+	private async commandCompletions() {
+		await this.attach();
+		const commands = await this.options.availableCommands();
+		return commands.map(command => ({ kind: 'command' as const, id: command.value, label: command.label, detail: command.detail }));
+	}
+
+	private parseImages(value: unknown): DraftImage[] | undefined {
+		try {
+			return readDraftImages(value);
+		} catch (error) {
+			this.error = this.gui.report(error);
+			this.schedule();
+		}
+	}
+
+	private async complete(input: Record<string, unknown>): Promise<void> {
+		const request = string(input.request);
+		if (!request || this.closed) {
+			return;
+		}
+		const search = input.type === 'completionSearch';
+		try {
+			await this.verifyDirectory();
+			if (search) {
+				const query = (string(input.query) ?? '').slice(0, 240);
+				const items = input.kind === 'reference' ? await this.completion.search(query) : filterChatCompletions(await this.commandCompletions(), query);
+				void this.panel.webview.postMessage({ type: 'completionResults', request, items });
+				return;
+			}
+			const id = string(input.id);
+			let inserted: string | undefined;
+			if (id && (input.kind === 'file' || input.kind === 'directory' || input.kind === 'symbol')) {
+				const symbol = input.kind === 'symbol' ? await this.completion.resolveSymbol(id) : undefined;
+				const file = input.kind === 'symbol' ? symbol?.file : await this.completion.resolve(input.kind, id);
+				if (file && !this.closed) {
+					this.references.add(path.relative(this.cwd, file));
+					this.saveDraft();
+					this.schedule();
+					this.completion.remember(id);
+					inserted = symbol?.label ?? '';
+				}
+			} else if (id) {
+				const command = (await this.commandCompletions()).find(candidate => candidate.id === id);
+				if (command && !this.closed) {
+					inserted = '/' + command.id + ' ';
+				}
+			}
+			void this.panel.webview.postMessage({ type: 'completionSelected', request, inserted });
+		} catch (error) {
+			const text = this.gui.report(error);
+			void this.panel.webview.postMessage(search
+				? { type: 'completionResults', request, error: text }
+				: { type: 'completionSelected', request });
+			if (!search) {
+				this.error = text;
+				this.schedule();
+			}
+		}
+	}
+
+	private saveDraft(): void {
+		if (this.chat.nativeId !== this.draftImageKey && this.draftImages.length) {
+			this.gui.drafts.saveImages('agy', this.chat, this.draftImages);
+		}
+		this.draftImageKey = this.chat.nativeId;
+		this.gui.drafts.save('agy', this.chat, this.draftText, [...this.references], this.draftImages.length > 0);
+	}
+
 	private receive(value: unknown): void {
 		const input = record(value);
 		switch (input?.type) {
+			case 'newChat':
+				this.gui.newChat(this);
+				break;
+			case 'copyResponse':
+				copyResponse(input.text);
+				break;
+			case 'removeFile':
+				if (typeof input.relative === 'string' && this.references.delete(input.relative)) {
+					this.saveDraft();
+					this.schedule();
+				}
+				break;
+			case 'openLink':
+				void openTranscriptLink(input.href, this.cwd);
+				break;
+			case 'completionSearch':
+			case 'completionSelect':
+				void this.complete(input);
+				break;
+			case 'readChatImage': {
+				const request = string(input.request);
+				if (request) {
+					void readWorktreeChatImage(this.cwd, input.source).then(src => {
+						void this.panel.webview.postMessage({ type: 'chatImage', request, src });
+					});
+				}
+				break;
+			}
+			case 'draftImages': {
+				try {
+					this.draftImages = readDraftImages(input.images);
+					this.gui.drafts.saveImages('agy', this.chat, this.draftImages);
+					this.saveDraft();
+				} catch (error) {
+					this.error = this.gui.report(error);
+					this.schedule();
+				}
+				break;
+			}
+			case 'draft':
+				if (typeof input.text === 'string' && input.text.length <= 200000) {
+					this.draftText = input.text;
+					this.saveDraft();
+				}
+				break;
 			case 'ready':
+				this.queue.cancelEdits();
 				this.ready = true;
 				this.publish(true);
 				if (this.sessionId && !this.attached && !this.error) {
 					this.run(async () => { await this.attach(); });
 				}
+				this.drainQueue();
+				break;
+			case 'permissions':
+				if (!this.approvals.size) {
+					this.run(() => this.choosePermissions());
+				}
+				break;
+			case 'model':
+				this.run(async () => {
+					if (await this.chooseModelOption('model') && this.options.label('thought_level')) {
+						await this.chooseModelOption('thought_level');
+					}
+				});
 				break;
 			case 'history':
 				this.run(() => this.history());
 				break;
+			case 'chatActions':
+				this.run(() => this.chatActions());
+				break;
+			case 'openDiff': {
+				const id = string(input.id);
+				if (id) {
+					void this.openDiff(id).catch(error => {
+						this.error = this.gui.report(error);
+						this.schedule();
+					});
+				}
+				break;
+			}
+			case 'queue':
+				if (this.queue.change(input)) {
+					if (input.action === 'retry') {
+						this.error = undefined;
+					}
+					this.schedule();
+					this.drainQueue();
+				}
+				break;
 			case 'send': {
 				const text = string(input.text);
-				const submission = string(input.submission);
-				if (text?.trim() && submission && !this.approvals.size) {
-					this.run(() => this.prompt(text, submission));
+				const id = string(input.submission);
+				const images = this.parseImages(input.images);
+				if (!images || text === undefined || (!text.trim() && !images.length) || !id || this.closed) {
+					break;
+				}
+				const item = { id, text, imageBytes: images.reduce((bytes, image) => bytes + image.data.length, 0),
+					input: { files: [...this.references], images } };
+				if (this.prompting && !this.stopping) {
+					if (this.queue.add(item)) {
+						this.acceptPrompt(item);
+					} else {
+						this.error = 'The message could not be queued. Remove a queued message or image and try again.';
+					}
+					this.schedule();
+				} else if (!this.approvals.size) {
+					this.run(() => this.prompt(item, true));
 				}
 				break;
 			}
@@ -340,6 +611,79 @@ class AgySession {
 		}
 	}
 
+	private async openDiff(id: string): Promise<void> {
+		const changes = this.snapshots.get(id);
+		if (changes?.length) {
+			await this.gui.diffs.openSnapshots(this.cwd, changes);
+		}
+	}
+
+	private async chatActions(): Promise<void> {
+		if (this.approvals.size) {
+			return;
+		}
+		const choice = await vscode.window.showQuickPick(['Rename chat', 'Compact context', 'View worktree diff'],
+			{ title: 'Antigravity Chat' }, this.cancellation.token);
+		if (this.closed) {
+			return;
+		}
+		if (choice === 'View worktree diff') {
+			await this.verifyDirectory();
+			await this.gui.diffs.openWorktree(this.cwd);
+		} else if (choice === 'Rename chat') {
+			const name = await pickChatName(this.chatName ?? '', this.cancellation.token);
+			if (name && !this.closed) {
+				await this.attach();
+				this.chatName = name;
+				await this.gui.drafts.rename('agy', this.chat, name);
+			}
+		} else if (choice === 'Compact context' && this.sessionId) {
+			await this.prompt({ id: '', text: agyCompactCommand, input: { files: [], images: [] } }, false);
+		}
+	}
+
+	private async choosePermissions(): Promise<void> {
+		let rpc = await this.attach();
+		const token = this.cancellation.token;
+		const choice = await this.options.pick('mode', token, this.fullAccess);
+		if (!choice || this.closed || this.approvals.size || !this.sessionId) {
+			return;
+		}
+		const full = choice.action === 'full';
+		if (full !== this.fullAccess) {
+			const previous = this.fullAccess;
+			this.rpc = undefined;
+			this.attached = false;
+			this.options = new AgyOptions();
+			rpc.close();
+			this.fullAccess = full;
+			try {
+				rpc = await this.attach();
+			} catch (error) {
+				this.fullAccess = previous;
+				throw error;
+			}
+		}
+		if (choice.action === 'option' && !this.closed) {
+			await this.options.apply('mode', choice.value, this.sessionId, rpc);
+		}
+		if (!this.closed) {
+			this.gui.drafts.savePanelPermission('agy', this.chat,
+				choice.action === 'full' ? { action: 'full' } : { action: 'option', value: choice.value });
+			await this.gui.rememberPermission(choice);
+		}
+	}
+
+	private async chooseModelOption(category: 'model' | 'thought_level'): Promise<boolean> {
+		const rpc = await this.attach();
+		const choice = await this.options.pick(category, this.cancellation.token);
+		if (choice?.action !== 'option' || !this.sessionId || this.closed) {
+			return false;
+		}
+		await this.options.apply(category, choice.value, this.sessionId, rpc);
+		return true;
+	}
+
 	private run(action: () => Promise<void>): void {
 		if (this.busy || this.closed) {
 			return;
@@ -349,6 +693,7 @@ class AgySession {
 		this.schedule();
 		void action().catch(error => {
 			if (!this.closed) {
+				this.queue.pause();
 				this.error = this.gui.report(error instanceof RpcError && error.code === -32000
 					? new Error('Antigravity authentication required. Sign in with agy acp --login in a terminal.')
 					: error);
@@ -356,30 +701,71 @@ class AgySession {
 		}).finally(() => {
 			this.busy = false;
 			this.schedule();
+			this.drainQueue();
 		});
 	}
 
-	private async prompt(text: string, submission: string): Promise<void> {
+	private acceptPrompt(item: AgyPrompt): void {
+		this.sent = item.id;
+		if (this.draftText === item.text) {
+			this.draftText = '';
+		}
+		if (item.input.images.length && this.draftImages.length) {
+			const sent = new Set(item.input.images.map(image => image.id));
+			this.draftImages = this.draftImages.filter(image => !sent.has(image.id));
+			this.gui.drafts.saveImages('agy', this.chat, this.draftImages);
+		}
+		for (const file of item.input.files) {
+			this.references.delete(file);
+		}
+		this.saveDraft();
+	}
+
+	private drainQueue(): void {
+		if (this.closed || this.busy || this.approvals.size) {
+			return;
+		}
+		const item = this.queue.next();
+		if (item) {
+			this.run(async () => {
+				try {
+					await this.prompt(item, false);
+				} catch (error) {
+					this.queue.fail(item);
+					throw error;
+				}
+			});
+		}
+	}
+
+	private async prompt(item: AgyPrompt, draft: boolean): Promise<void> {
 		await this.verifyDirectory();
 		const rpc = await this.attach();
 		if (this.closed) {
 			return;
 		}
+		if (item.input.images.length && !this.canImages) {
+			throw new Error('This Antigravity session does not accept images.');
+		}
 		this.prompting = true;
-		this.submission = submission;
+		this.turnSequence++;
+		this.draftPrompt = draft ? item : undefined;
 		this.chunk = undefined;
 		this.schedule();
 		try {
+			const text = withFileReferences(item.text, item.input.files);
 			const response = record(await rpc.request('session/prompt', {
-				sessionId: this.sessionId, prompt: [{ type: 'text', text }],
+				sessionId: this.sessionId, prompt: [...(text ? [{ type: 'text', text }] : []), ...item.input.images.map(acpImageInput)],
 			}, null));
 			if (!string(response?.stopReason)) {
 				throw new Error('Antigravity returned an invalid prompt response.');
 			}
-			this.sent = submission;
+			if (this.draftPrompt) {
+				this.acceptPrompt(this.draftPrompt);
+			}
 		} finally {
 			this.prompting = false;
-			this.submission = undefined;
+			this.draftPrompt = undefined;
 			this.stopping = false;
 			this.chunk = undefined;
 			if (this.rpc === rpc) {
@@ -409,7 +795,7 @@ class AgySession {
 			this.permission(rpc, id, params);
 			return;
 		}
-		if (method !== 'session/update' || !matches) {
+		if (method !== 'session/update') {
 			return;
 		}
 		const update = record(params.update);
@@ -417,16 +803,52 @@ class AgySession {
 		if (!update || !kind) {
 			return;
 		}
+		if (!matches) {
+			const sessionId = string(params.sessionId);
+			if (this.openingUpdates && sessionId && ['available_commands_update', 'current_mode_update', 'config_option_update'].includes(kind)) {
+				this.openingUpdates.push({ sessionId, update });
+			}
+			return;
+		}
+		this.options.update(update);
 		switch (kind) {
+			case 'usage_update':
+				this.usage = agyContextUsage(update);
+				this.schedule();
+				break;
+			case 'plan': {
+				const entries = Array.isArray(update.entries) ? update.entries : [];
+				const text = entries.flatMap(value => {
+					const task = record(value);
+					return typeof task?.content === 'string' ? [`${string(task.status) ?? 'pending'} · ${task.content}`] : [];
+				}).join('\n');
+				this.upsert({ id: 'task-plan:' + this.turnSequence, label: 'Plan progress', text, folded: true });
+				break;
+			}
+			case 'available_commands_update':
+			case 'current_mode_update':
+			case 'config_option_update':
+				this.schedule();
+				break;
 			case 'user_message_chunk':
 			case 'agent_message_chunk':
 			case 'agent_thought_chunk': {
 				const content = record(update.content);
 				const text = content?.type === 'text' ? string(content.text) : content?.type === 'image' ? '[Image]' : undefined;
-				if (text) {
-					if (kind === 'user_message_chunk' && this.submission) {
-						this.sent = this.submission;
+				if ((text || content?.type === 'image') && kind === 'user_message_chunk' && this.draftPrompt) {
+					this.acceptPrompt(this.draftPrompt);
+					this.draftPrompt = undefined;
+				}
+				if (content?.type === 'image' && kind !== 'agent_thought_chunk') {
+					try {
+						const [image] = parseChatImages([content]);
+						this.chunk = undefined;
+						this.upsert({ id: 'message:' + ++this.sequence,
+							label: kind === 'user_message_chunk' ? 'You' : 'Antigravity', text: '', images: [chatImageDataUrl(image)] });
+					} catch {
+						this.appendChunk(kind, '[Image unavailable]');
 					}
+				} else if (text) {
 					this.appendChunk(kind, text);
 				}
 				break;
@@ -438,6 +860,10 @@ class AgySession {
 				if (tool) {
 					const rowId = 'tool:' + tool;
 					const previous = this.rows.get(rowId);
+					const snapshots = agyFileSnapshots(update);
+					if (snapshots.length) {
+						this.snapshots.set(rowId, snapshots);
+					}
 					const detail = Array.isArray(update.content) ? update.content.map(value => {
 						const block = record(value);
 						const content = record(block?.content);
@@ -450,7 +876,7 @@ class AgySession {
 						id: rowId, label: 'Tool', folded: true,
 						text: string(update.title) ?? previous?.text ?? 'Tool call',
 						status: string(update.status) ?? previous?.status,
-						detail: detail ?? previous?.detail,
+						detail: detail ?? previous?.detail, hasDiff: this.snapshots.has(rowId),
 					});
 				}
 				break;
@@ -526,11 +952,15 @@ class AgySession {
 		const rows = [...(reset ? this.rows.values() : this.changed)];
 		this.reset = false;
 		this.changed.clear();
+		const model = this.options.label('model');
 		void this.panel.webview.postMessage({
-			type: 'update', reset, rows, sent: this.sent, approvals: [...this.approvals.values()].map(approval => approval.view),
+			type: 'update', reset, chat: this.chat, draft: reset ? this.draftText : undefined, draftImages: reset ? this.draftImages : undefined, rows, sent: this.sent, queue: this.queue.view(), attachments: [...this.references], approvals: [...this.approvals.values()].map(approval => approval.view),
 			state: {
+				model: model ? { model, effort: this.options.label('thought_level') } : undefined,
+				permission: this.fullAccess ? 'Full access' : this.options.label('mode'),
 				status: this.stopping ? 'Stopping…' : this.prompting ? 'Antigravity is working…' : this.busy ? 'Loading…' : 'Ready',
-				busy: this.busy || this.approvals.size > 0, canStop: this.prompting && !this.stopping, error: this.error,
+				busy: this.busy || this.approvals.size > 0, canStop: this.prompting && !this.stopping, chatName: this.chatName, usage: this.usage,
+				canQueue: this.prompting && !this.stopping, canImages: this.canImages !== false, error: this.error,
 			},
 		});
 	}
