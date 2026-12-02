@@ -70,6 +70,12 @@ Codex 聊天默认使用 **Manual approval**，权限请求由你处理。**Appr
 
 安装依赖后，运行 `npm test` 编译 TypeScript 并执行测试，运行 `npm run package` 构建 VSIX。
 
+## 发布到 VS Code Marketplace
+
+扩展标识为 `cl1107.worktree-sidebar`。首次发布前，在 Marketplace 的 `cl1107` 发布者下创建 **Trusted Publishing** 策略。填写 Repository owner 为 `cl1107`、Repository 为 `worktree-sidebar`、Workflow 为 `publish.yml`，Environment 留空。[发布者管理](https://marketplace.visualstudio.com/manage/publishers/cl1107)
+
+发布时，提交 `package.json` 与 `package-lock.json` 中的版本更新，再推送与版本一致的 `v<版本>` 标签。GitHub Actions 会核对版本、运行测试、构建 VSIX，再通过 OIDC 将该 VSIX 发布到 Marketplace。推送 `master` 和提交 PR 时会运行测试与打包检查。
+
 ## 许可证
 
 项目采用 MIT 许可证。[LICENSE](https://github.com/cl1107/worktree-sidebar/blob/master/LICENSE)

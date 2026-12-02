@@ -3,6 +3,7 @@ test/**
 tsconfig.json
 package-lock.json
 .gitignore
+.github/**
 *.vsix
 
 VERIFICATION.md

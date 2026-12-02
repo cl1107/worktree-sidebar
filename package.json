@@ -3,9 +3,13 @@
 	"displayName": "Worktrees",
 	"description": "Browse and manage local Git worktrees in one VS Code window.",
 	"version": "0.3.8",
-	"publisher": "local-worktrees",
+	"publisher": "cl1107",
 	"icon": "assets/icons/extension-icon.png",
 	"license": "MIT",
+	"repository": {
+		"type": "git",
+		"url": "https://github.com/cl1107/worktree-sidebar.git"
+	},
 	"engines": {
 		"vscode": "^1.95.0"
 	},
@@ -29,12 +33,12 @@
 		"build": "tsc -p .",
 		"test": "npm run build && node --test test/*.test.cjs",
 		"vscode:prepublish": "npm run build",
-		"package": "vsce package --allow-missing-repository"
+		"package": "vsce package --githubBranch master"
 	},
 	"devDependencies": {
 		"@types/node": "^22.0.0",
 		"@types/vscode": "~1.95.0",
-		"@vscode/vsce": "^3.0.0",
+		"@vscode/vsce": "^4.1.1",
 		"typescript": "~5.9.0"
 	},
 	"contributes": {

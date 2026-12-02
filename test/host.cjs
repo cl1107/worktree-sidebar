@@ -2,6 +2,7 @@ const vscode = require('vscode');
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
+const { publisher, name: extensionName } = require('../package.json');
 const { git } = require('../out/git');
 
 const run = (name, node) => vscode.commands.executeCommand('worktreeSidebar.' + name, node);
@@ -17,7 +18,7 @@ async function until(predicate, message) {
 
 exports.run = async () => {
 	const root = process.env.WORKTREE_TEST_ROOT;
-	const extension = vscode.extensions.getExtension('local-worktrees.worktree-sidebar');
+	const extension = vscode.extensions.getExtension(publisher + '.' + extensionName);
 	const { tree, view } = await extension.activate();
 	const errors = [];
 	const original = {};
