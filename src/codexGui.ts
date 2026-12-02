@@ -165,7 +165,7 @@ export class CodexGui implements vscode.Disposable {
 					const requestRevision = revision;
 					try {
 						const result = page(await server.rpc.request('thread/list', {
-							cwd: session.cwd, limit: 24, cursor, searchTerm: picker.value.trim() || null,
+							cwd: session.cwd, limit: 24, cursor, modelProviders: [], searchTerm: picker.value.trim() || null,
 						}));
 						if (closed || requestRevision !== revision) {
 							return;

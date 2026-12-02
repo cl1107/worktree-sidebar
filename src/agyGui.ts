@@ -98,6 +98,7 @@ class AgySession {
 	private canLoad = false;
 	private canList = false;
 	private attached = false;
+	private loadingSession = false;
 	private ready = false;
 	private closed = false;
 	private busy = false;
@@ -211,6 +212,7 @@ class AgySession {
 				this.changed.clear();
 				this.chunk = undefined;
 				this.reset = true;
+				this.loadingSession = true;
 				await rpc.request('session/load', { ...params, sessionId }, 60000);
 			} else {
 				const result = record(await rpc.request('session/new', params, 60000));
@@ -222,6 +224,8 @@ class AgySession {
 		} catch (error) {
 			rpc.close(new Error(message(error)));
 			throw error;
+		} finally {
+			this.loadingSession = false;
 		}
 		this.chunk = undefined;
 		this.attached = true;
@@ -298,7 +302,7 @@ class AgySession {
 			case 'send': {
 				const text = string(input.text);
 				const submission = string(input.submission);
-				if (text?.trim() && submission) {
+				if (text?.trim() && submission && !this.approvals.size) {
 					this.run(() => this.prompt(text, submission));
 				}
 				break;
@@ -394,7 +398,7 @@ class AgySession {
 	private event(rpc: StdioRpc, { id, method, params }: ServerEvent): void {
 		const matches = !!this.sessionId && params.sessionId === this.sessionId;
 		if (id !== undefined) {
-			if (method !== 'session/request_permission' || !matches || !this.prompting) {
+			if (method !== 'session/request_permission' || !matches || !(this.loadingSession || this.attached)) {
 				if (method === 'session/request_permission') {
 					rpc.reply(id, { outcome: { outcome: 'cancelled' } });
 				} else {
@@ -526,7 +530,7 @@ class AgySession {
 			type: 'update', reset, rows, sent: this.sent, approvals: [...this.approvals.values()].map(approval => approval.view),
 			state: {
 				status: this.stopping ? 'Stopping…' : this.prompting ? 'Antigravity is working…' : this.busy ? 'Loading…' : 'Ready',
-				busy: this.busy, canStop: this.prompting && !this.stopping, error: this.error,
+				busy: this.busy || this.approvals.size > 0, canStop: this.prompting && !this.stopping, error: this.error,
 			},
 		});
 	}
