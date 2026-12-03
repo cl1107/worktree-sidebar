@@ -329,6 +329,15 @@ button.primary:hover:not(:disabled) {
 	contain: layout style;
 }
 
+.chat-turn[data-settled="true"] {
+	content-visibility: auto;
+	contain-intrinsic-size: auto 120px;
+}
+
+#transcript.measuring .chat-turn[data-settled="true"] {
+	content-visibility: visible;
+}
+
 .entry {
 	min-width: 0;
 	contain: layout style;
@@ -1429,20 +1438,40 @@ button.attachment-remove {
 	font-size: 0.88em;
 }
 
-/* Message Images */
+/* Message Images. Pin every thumbnail to one width so sent pictures share an edge. */
 .message-media {
 	display: flex;
-	flex-wrap: wrap;
+	flex-direction: column;
+	align-items: stretch;
 	gap: 8px;
+	width: 280px;
+	max-width: 100%;
 	margin: 0 0 8px;
 }
 
-.message-media img {
-	max-width: min(280px, 100%);
-	max-height: 250px;
-	width: auto;
+.message-media > button.chat-image-thumbnail {
+	display: block;
+	flex: none;
+	width: 100%;
+	max-width: 100%;
+	min-width: 0;
 	height: auto;
-	border-radius: var(--radius-sm);
+	padding: 0;
+	overflow: hidden;
+	line-height: 0;
+	border: 1px solid var(--border-subtle);
+	background: var(--bg);
+}
+
+.message-media img {
+	display: block;
+	width: 100%;
+	max-width: 100%;
+	height: auto;
+	max-height: 250px;
+	object-fit: contain;
+	object-position: center center;
+	border-radius: inherit;
 }
 
 /* Narrow Editor Panes */

@@ -63,14 +63,18 @@ export function Transcript(): JSX.Element {
 
 	onSettled(() => {
 		chat.hooks.setScrollHooks({
-			beforeOlder: () => ({
-				height: scrollEl?.scrollHeight ?? 0,
-				offset: scrollEl?.scrollTop ?? 0,
-			}),
+			beforeOlder: () => {
+				transcriptEl?.classList.add('measuring');
+				return {
+					height: scrollEl?.scrollHeight ?? 0,
+					offset: scrollEl?.scrollTop ?? 0,
+				};
+			},
 			afterOlder: ({ height, offset }) => {
 				if (scrollEl) {
 					scrollEl.scrollTop = offset + scrollEl.scrollHeight - height;
 				}
+				transcriptEl?.classList.remove('measuring');
 			},
 			scrollToBottom: (force = false) => scheduleScrollToBottom(force),
 			resetScroll: () => {

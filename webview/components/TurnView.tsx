@@ -1,4 +1,4 @@
-import { createMemo, For, Show } from 'solid-js';
+import { createMemo, createSignal, For, Show } from 'solid-js';
 import type { JSX } from '@solidjs/web';
 import { ChevronRightIcon } from '../icons';
 import { useChat } from '../store/chatStore';
@@ -45,6 +45,7 @@ export function ActivityGroupView(props: {
 	inlineElapsed?: string;
 }): JSX.Element {
 	const chat = useChat();
+	const [opened, setOpened] = createSignal(false);
 
 	const meta = createMemo(() => {
 		const steps = props.stepIds
@@ -80,6 +81,11 @@ export function ActivityGroupView(props: {
 			open={props.forceOpen ? true : undefined}
 			data-live={String(props.live)}
 			data-running={String(meta().running)}
+			onToggle={(event) => {
+				if (event.currentTarget.open && !opened()) {
+					setOpened(true);
+				}
+			}}
 		>
 			<summary class="activity-summary">
 				<ChevronRightIcon />
@@ -89,11 +95,13 @@ export function ActivityGroupView(props: {
 					{elapsed => <time class="turn-elapsed">{elapsed()}</time>}
 				</Show>
 			</summary>
-			<div class="activity-steps">
-				<For each={props.stepIds}>
-					{stepId => <EntryView id={stepId} />}
-				</For>
-			</div>
+			<Show when={props.forceOpen || opened()}>
+				<div class="activity-steps">
+					<For each={props.stepIds}>
+						{stepId => <EntryView id={stepId} />}
+					</For>
+				</div>
+			</Show>
 		</details>
 	);
 }
@@ -124,6 +132,7 @@ function TimelineGroupItem(props: {
 
 export function TurnView(props: { id: string }): JSX.Element {
 	const chat = useChat();
+	const [processExpanded, setProcessExpanded] = createSignal(false);
 	const turn = createMemo(() => chat.store.turns[props.id]);
 	const live = createMemo(() => chat.effectiveActiveTurn() === props.id);
 	const activity = createMemo(() => turn()?.activity);
@@ -257,23 +266,32 @@ export function TurnView(props: { id: string }): JSX.Element {
 					</For>
 
 					<Show when={layout().process.length > 0}>
-						<details class="turn-process">
+						<details
+							class="turn-process"
+							onToggle={(event) => {
+								if (event.currentTarget.open && !processExpanded()) {
+									setProcessExpanded(true);
+								}
+							}}
+						>
 							<summary class="activity-summary">
 								<ChevronRightIcon />
 								<span class="activity-summary-label">{layout().summaryText}</span>
 							</summary>
-							<div class="turn-process-body">
-								<For each={layout().process} keyed={item => item.id}>
-									{item => (
-										<TimelineGroupItem
-											item={item()}
-											inProcess={true}
-											live={live()}
-											lastId={layout().lastId}
-										/>
-									)}
-								</For>
-							</div>
+							<Show when={processExpanded()}>
+								<div class="turn-process-body">
+									<For each={layout().process} keyed={item => item.id}>
+										{item => (
+											<TimelineGroupItem
+												item={item()}
+												inProcess={true}
+												live={live()}
+												lastId={layout().lastId}
+											/>
+										)}
+									</For>
+								</div>
+							</Show>
 						</details>
 					</Show>
 

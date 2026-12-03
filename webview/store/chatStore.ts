@@ -756,15 +756,16 @@ export function createChatStore(boot: BootConfig) {
 			}
 		});
 
-		// Flush so DOM reflects updates before scroll restoration!
-		flush();
-		syncElapsedTimer(Boolean(effectiveActiveTurn()));
-
+		// Only flush synchronously when we must measure DOM height immediately for older-message scroll anchoring;
+		// normal streaming deltas let Solid 2 coalesce updates cleanly in its microtask batcher.
 		if (scrollSnapshot) {
+			flush();
 			onAfterOlderPrepend?.(scrollSnapshot);
 		} else if ((update.rows?.length || update.deltas?.length || update.reset) && !hasOlderRows) {
 			onScrollToBottom?.(Boolean(update.reset));
 		}
+
+		syncElapsedTimer(Boolean(update.activeTurn || (pending?.mode === 'send' && pending.optimisticTurnId)));
 	}
 
 	function submit(steering: boolean): void {

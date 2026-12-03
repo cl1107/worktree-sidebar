@@ -1,4 +1,4 @@
-import { createMemo, For, Show } from 'solid-js';
+import { createMemo, createSignal, For, Show } from 'solid-js';
 import type { JSX } from '@solidjs/web';
 import { ChevronRightIcon, CopyIcon } from '../icons';
 import { flashCopiedButton } from '../markdown';
@@ -13,6 +13,11 @@ export function EntryView(props: { id: string }): JSX.Element {
 	const isUser = createMemo(() => entry()?.label === 'You');
 	const isFolded = createMemo(() => Boolean(entry()?.folded));
 	const isMarkdown = createMemo(() => !isFolded() && !isUser());
+	const isSettled = createMemo(() => {
+		const turnId = entry()?.turnId;
+		return !turnId || chat.effectiveActiveTurn() !== turnId;
+	});
+	const [stepExpanded, setStepExpanded] = createSignal(false);
 	const tone = createMemo(() => statusCategory(entry()?.status));
 	const description = createMemo(() => {
 		const current = entry();
@@ -27,20 +32,22 @@ export function EntryView(props: { id: string }): JSX.Element {
 	let copyLabel: HTMLSpanElement | undefined;
 
 	const renderMedia = () => (
-		<div class="message-media" hidden={!entry()?.images.length}>
-			<For each={entry()?.images ?? []}>
-				{src => (
-					<button
-						type="button"
-						class="chat-image-thumbnail"
-						aria-label="Enlarge attached image"
-						onClick={() => chat.setPreviewImage({ src, name: 'attached image' })}
-					>
-						<img class="chat-transcript-image" src={src} alt="" loading="lazy" />
-					</button>
-				)}
-			</For>
-		</div>
+		<Show when={entry()?.images.length}>
+			<div class="message-media">
+				<For each={entry()?.images ?? []}>
+					{src => (
+						<button
+							type="button"
+							class="chat-image-thumbnail"
+							aria-label="Enlarge attached image"
+							onClick={() => chat.setPreviewImage({ src, name: 'attached image' })}
+						>
+							<img class="chat-transcript-image" src={src} alt="" loading="lazy" />
+						</button>
+					)}
+				</For>
+			</div>
+		</Show>
 	);
 
 	const renderBodyAndDetail = () => (
@@ -53,11 +60,11 @@ export function EntryView(props: { id: string }): JSX.Element {
 					</div>
 				}
 			>
-				<MarkdownView text={entry()?.text ?? ''} />
+				<MarkdownView text={entry()?.text ?? ''} settled={isSettled()} />
 			</Show>
-			<pre class="entry-detail" hidden={!entry()?.detail}>
-				{entry()?.detail ?? ''}
-			</pre>
+			<Show when={entry()?.detail}>
+				{detail => <pre class="entry-detail">{detail()}</pre>}
+			</Show>
 		</>
 	);
 
@@ -140,6 +147,11 @@ export function EntryView(props: { id: string }): JSX.Element {
 					data-answer="false"
 					data-description={description()}
 					data-tone={tone()}
+					onToggle={(event) => {
+						if (event.currentTarget.open && !stepExpanded()) {
+							setStepExpanded(true);
+						}
+					}}
 				>
 					<summary class="entry-heading" title={description()}>
 						<ChevronRightIcon />
@@ -147,9 +159,11 @@ export function EntryView(props: { id: string }): JSX.Element {
 						<span class="step-preview">{description()}</span>
 						<span class="entry-status" data-tone={tone()}>{entry()?.status ?? ''}</span>
 					</summary>
-					{renderMedia()}
-					{renderBodyAndDetail()}
-					{renderActions()}
+					<Show when={stepExpanded()}>
+						{renderMedia()}
+						{renderBodyAndDetail()}
+						{renderActions()}
+					</Show>
 				</details>
 			</Show>
 		</Show>

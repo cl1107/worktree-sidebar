@@ -46,6 +46,7 @@ function createMarkdownInstance(): MarkdownIt {
 		return `<button type="button" class="secondary chat-image-preview" data-image-source="${escapeHtml(src)}" data-image-alt="${alt}">${alt ? 'Preview ' + alt : 'Preview image'}</button>`;
 	};
 
+	// Fallback renderer for nested code blocks inside lists/blockquotes (top-level fences use native CodeBlockView).
 	const renderCodeFrame = (codeContent: string, lang: string): string => {
 		const safeLang = escapeHtml(lang || 'code');
 		const langClass = lang ? ` class="language-${escapeHtml(lang)}"` : '';
@@ -69,96 +70,303 @@ function createMarkdownInstance(): MarkdownIt {
 
 const markdown = createMarkdownInstance();
 
-// Bounded LRU cache for rendered markdown blocks so settled blocks and history never re-parse.
+// Bounded LRU cache (by both entry count and total HTML character budget) for STABLE blocks only.
+// Streaming tail prefixes are never cached so they cannot evict settled history blocks.
 const MAX_CACHE_ENTRIES = 600;
+const MAX_CACHE_CHARS = 2 * 1024 * 1024;
 const htmlCache = new Map<string, string>();
+let cachedChars = 0;
 
-export function renderMarkdownHtml(source: string): string {
+export function renderMarkdownHtml(source: string, cacheable = true): string {
 	if (!source) {
 		return '';
 	}
 	const cached = htmlCache.get(source);
 	if (cached !== undefined) {
-		// Refresh LRU recency
 		htmlCache.delete(source);
 		htmlCache.set(source, cached);
 		return cached;
 	}
 	const rendered = markdown.render(source);
-	if (htmlCache.size >= MAX_CACHE_ENTRIES) {
-		const oldest = htmlCache.keys().next().value;
-		if (oldest !== undefined) {
-			htmlCache.delete(oldest);
+	if (cacheable && rendered.length <= MAX_CACHE_CHARS / 2) {
+		while (htmlCache.size >= MAX_CACHE_ENTRIES || cachedChars + rendered.length > MAX_CACHE_CHARS) {
+			const oldest = htmlCache.entries().next().value as [string, string] | undefined;
+			if (!oldest) {
+				break;
+			}
+			htmlCache.delete(oldest[0]);
+			cachedChars -= oldest[1].length;
 		}
+		htmlCache.set(source, rendered);
+		cachedChars += rendered.length;
 	}
-	htmlCache.set(source, rendered);
 	return rendered;
 }
 
-const REFERENCE_DEF_RE = /^\s{0,3}\[[^\]]+\]:\s+/m;
-const LIST_OR_INDENT_RE = /^(?:\s{2,}|\t|[-*+]\s|\d+[.)]\s|>\s|\|)/;
+export function getMarkdownCacheStats(): { entries: number; chars: number } {
+	return { entries: htmlCache.size, chars: cachedChars };
+}
+
+export type MarkdownBlock =
+	| { kind: 'markdown'; text: string; stable: boolean }
+	| { kind: 'code'; lang: string; code: string; closed: boolean; stable: boolean };
+
+const REFERENCE_DEF_LINE_RE = /^ {0,3}\[[^\]]+\]:\s+/;
+const CONTINUATION_LINE_RE = /^(?: {2,}|\t| {0,3}(?:[-*+]\s|\d{1,9}[.)]\s|>|\||(?:=+|-+)[ \t]*$))/;
+const OPEN_FENCE_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+const BLOCK_CONTINUATION_START_RE = /^ {0,3}(?:[-*+]\s|\d{1,9}[.)]\s|>)/;
+
+function matchOpenFence(line: string): { char: string; len: number; lang: string } | null {
+	const match = OPEN_FENCE_RE.exec(line);
+	if (!match) {
+		return null;
+	}
+	const marker = match[1];
+	const rest = match[2];
+	// CommonMark: backtick fence info strings cannot contain backticks.
+	if (marker[0] === '`' && rest.includes('`')) {
+		return null;
+	}
+	const info = markdown.utils.unescapeAll(rest).trim();
+	const lang = info ? info.split(/\s+/g)[0] ?? '' : '';
+	return { char: marker[0], len: marker.length, lang };
+}
+
+function isClosingFence(line: string, fenceChar: string, fenceLen: number): boolean {
+	let i = 0;
+	while (i < line.length && i < 3 && line[i] === ' ') {
+		i++;
+	}
+	let count = 0;
+	while (i < line.length && line[i] === fenceChar) {
+		count++;
+		i++;
+	}
+	if (count < fenceLen) {
+		return false;
+	}
+	while (i < line.length) {
+		const ch = line[i];
+		if (ch !== ' ' && ch !== '\t' && ch !== '\r') {
+			return false;
+		}
+		i++;
+	}
+	return true;
+}
+
+function isBlankLine(line: string): boolean {
+	for (let i = 0; i < line.length; i++) {
+		const ch = line[i];
+		if (ch !== ' ' && ch !== '\t' && ch !== '\r') {
+			return false;
+		}
+	}
+	return true;
+}
 
 /**
- * Splits markdown into independent top-level blocks outside fenced code blocks.
- * During streaming, only the final block changes; all preceding blocks stay cached and untouched in the DOM,
- * turning O(N^2) streaming markdown re-parses into O(1) per chunk and preserving user text selection.
+ * Cursor-based incremental Markdown block scanner.
+ * Scans ONLY newly appended characters in O(delta) time without re-splitting prior lines,
+ * freezes completed top-level markdown and fenced code blocks with stable object identity,
+ * and exposes top-level fenced code blocks directly for native O(1) streaming CodeBlockView.
  */
-export function splitMarkdownBlocks(source: string): string[] {
-	if (!source) {
-		return [];
+export class IncrementalMarkdownScanner {
+	private committed: MarkdownBlock[] = [];
+	private lastSource = '';
+	private scanPos = 0;
+	private activeStart = 0;
+	private pendingBlankPos = -1;
+	private inListOrQuote = false;
+	private fence: { char: string; len: number; lang: string; codeStart: number } | null = null;
+	private hasRefDef = false;
+
+	reset(): void {
+		this.committed = [];
+		this.lastSource = '';
+		this.scanPos = 0;
+		this.activeStart = 0;
+		this.pendingBlankPos = -1;
+		this.inListOrQuote = false;
+		this.fence = null;
+		this.hasRefDef = false;
 	}
-	// Reference-style links require full-document context.
-	if (source.length < 400 || REFERENCE_DEF_RE.test(source)) {
-		return [source];
-	}
 
-	const lines = source.split('\n');
-	const blocks: string[] = [];
-	let start = 0;
-	let fenceChar = '';
-	let fenceLen = 0;
-
-	for (let i = 0; i < lines.length; i++) {
-		const line = lines[i];
-		const trimmed = line.trimStart();
-
-		if (!fenceChar) {
-			const open = /^(`{3,}|~{3,})/.exec(trimmed);
-			if (open) {
-				fenceChar = open[1][0];
-				fenceLen = open[1].length;
-				continue;
+	update(source: string, settled = false): MarkdownBlock[] {
+		if (!source) {
+			if (this.lastSource) {
+				this.reset();
 			}
-		} else {
-			if (trimmed.startsWith(fenceChar.repeat(fenceLen)) && trimmed.slice(fenceLen).trim() === '') {
-				fenceChar = '';
-				fenceLen = 0;
-			}
-			continue;
+			return [];
 		}
 
-		if (line.trim() === '' && i > start) {
-			// Peek at next non-empty line: don't split inside loose lists, blockquotes, or tables.
-			let next = i + 1;
-			while (next < lines.length && lines[next].trim() === '') {
-				next++;
+		// Reset if text was replaced/truncated instead of purely appended.
+		if (
+			this.lastSource.length > source.length
+			|| (this.lastSource.length > 0 && !source.startsWith(this.lastSource))
+		) {
+			this.reset();
+		}
+
+		if (this.hasRefDef) {
+			this.lastSource = source;
+			return [{ kind: 'markdown', text: source, stable: settled }];
+		}
+
+		// Scan only complete lines (ending with '\n') starting from scanPos.
+		let pos = this.scanPos;
+		while (pos < source.length) {
+			const nl = source.indexOf('\n', pos);
+			if (nl === -1) {
+				break;
 			}
-			if (next < lines.length && !LIST_OR_INDENT_RE.test(lines[next])) {
-				const chunk = lines.slice(start, i).join('\n');
-				if (chunk.trim()) {
-					blocks.push(chunk);
+			const rawLine = source.slice(pos, nl);
+			const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+			const nextPos = nl + 1;
+
+			this.processCompleteLine(source, line, pos, nextPos);
+			pos = nextPos;
+
+			if (this.hasRefDef) {
+				this.scanPos = pos;
+				this.lastSource = source;
+				return [{ kind: 'markdown', text: source, stable: settled }];
+			}
+		}
+
+		this.scanPos = pos;
+		this.lastSource = source;
+
+		// If the incomplete trailing line is itself a reference-link definition, render full document cleanly.
+		if (!this.fence && this.scanPos < source.length && REFERENCE_DEF_LINE_RE.test(source.slice(this.scanPos))) {
+			return [{ kind: 'markdown', text: source, stable: settled }];
+		}
+
+		// Build active tail block from activeStart..source.length (or active open fence).
+		const tail = this.buildTailBlock(source, settled);
+		if (!tail) {
+			return this.committed.slice();
+		}
+		return [...this.committed, tail];
+	}
+
+	private processCompleteLine(source: string, line: string, lineStart: number, nextPos: number): void {
+		if (this.fence) {
+			if (isClosingFence(line, this.fence.char, this.fence.len)) {
+				const code = source.slice(this.fence.codeStart, lineStart);
+				this.committed.push({
+					kind: 'code',
+					lang: this.fence.lang,
+					code,
+					closed: true,
+					stable: true,
+				});
+				this.fence = null;
+				this.activeStart = nextPos;
+				this.pendingBlankPos = -1;
+				this.inListOrQuote = false;
+			}
+			return;
+		}
+
+		if (REFERENCE_DEF_LINE_RE.test(line)) {
+			this.hasRefDef = true;
+			return;
+		}
+
+		if (isBlankLine(line)) {
+			if (this.activeStart === lineStart) {
+				// Skip leading blank lines before a block begins.
+				this.activeStart = nextPos;
+			} else if (this.pendingBlankPos === -1) {
+				this.pendingBlankPos = lineStart;
+			}
+			return;
+		}
+
+		// Non-blank line outside a fence: check for top-level fenced code block opening.
+		// Inside a list/blockquote, indented fences belong to the list/blockquote so markdown-it renders them in-place.
+		const isIndented = line.startsWith(' ') || line.startsWith('\t');
+		const canOpenTopFence = !this.inListOrQuote || (this.pendingBlankPos !== -1 && !isIndented);
+		if (canOpenTopFence) {
+			const opened = matchOpenFence(line);
+			if (opened) {
+				const endBeforeFence = this.pendingBlankPos !== -1 ? this.pendingBlankPos : lineStart;
+				if (endBeforeFence > this.activeStart) {
+					const chunk = source.slice(this.activeStart, endBeforeFence).replace(/\n+$/, '');
+					if (chunk.trim()) {
+						this.committed.push({ kind: 'markdown', text: chunk, stable: true });
+					}
 				}
-				start = next;
-				i = next - 1;
+				this.fence = {
+					char: opened.char,
+					len: opened.len,
+					lang: opened.lang,
+					codeStart: nextPos,
+				};
+				this.activeStart = lineStart;
+				this.pendingBlankPos = -1;
+				this.inListOrQuote = false;
+				return;
 			}
+		}
+
+		// If we saw a blank line earlier and this new non-blank line does NOT continue a list/indent/table/Setext,
+		// commit the previous markdown block and start a fresh one!
+		if (this.pendingBlankPos !== -1) {
+			if (!CONTINUATION_LINE_RE.test(line)) {
+				const chunk = source.slice(this.activeStart, this.pendingBlankPos).replace(/\n+$/, '');
+				if (chunk.trim()) {
+					this.committed.push({ kind: 'markdown', text: chunk, stable: true });
+				}
+				this.activeStart = lineStart;
+				this.inListOrQuote = BLOCK_CONTINUATION_START_RE.test(line);
+			}
+			this.pendingBlankPos = -1;
+		} else if (this.activeStart === lineStart) {
+			this.inListOrQuote = BLOCK_CONTINUATION_START_RE.test(line);
 		}
 	}
 
-	const tail = lines.slice(start).join('\n');
-	if (tail.trim() || blocks.length === 0) {
-		blocks.push(tail);
+	private buildTailBlock(source: string, settled: boolean): MarkdownBlock | null {
+		if (this.fence) {
+			const trailingLine = source.slice(this.scanPos);
+			const cleanTrailing = trailingLine.endsWith('\r') ? trailingLine.slice(0, -1) : trailingLine;
+			if (settled && cleanTrailing && isClosingFence(cleanTrailing, this.fence.char, this.fence.len)) {
+				return {
+					kind: 'code',
+					lang: this.fence.lang,
+					code: source.slice(this.fence.codeStart, this.scanPos),
+					closed: true,
+					stable: true,
+				};
+			}
+			// While streaming, if the partial last line looks like a closing fence in progress (e.g. "``" or "```"),
+			// hide that tentative marker line until '\n' confirms it or turns out to be normal code.
+			const maybeClosing = !settled && cleanTrailing.length > 0 && /^ {0,3}[`~]+$/.test(cleanTrailing) && cleanTrailing.trimStart()[0] === this.fence.char;
+			const codeEnd = maybeClosing ? this.scanPos : source.length;
+			return {
+				kind: 'code',
+				lang: this.fence.lang,
+				code: source.slice(this.fence.codeStart, codeEnd),
+				closed: settled,
+				stable: settled,
+			};
+		}
+
+		if (this.activeStart >= source.length) {
+			return null;
+		}
+		const tail = source.slice(this.activeStart);
+		if (!tail.trim()) {
+			return null;
+		}
+		return {
+			kind: 'markdown',
+			text: tail,
+			stable: settled,
+		};
 	}
-	return blocks;
 }
 
 const copyTimers = new WeakMap<HTMLElement, ReturnType<typeof setTimeout>>();
