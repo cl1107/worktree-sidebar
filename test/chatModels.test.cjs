@@ -106,10 +106,45 @@ for (const firstEvent of ['tool', 'permission']) {
 		update({ sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'Review the code' } });
 		assert.deepEqual([...session.rows.values()].filter(row => row.label === 'You').map(row => row.text), ['Review the code']);
 		assert.equal([...session.rows.values()][0].label, 'You');
+		const [active] = session.activity.drain(false);
+		assert.equal(active.status, 'inProgress');
+		assert.equal(typeof active.startedAt, 'number');
+		assert.ok([...session.rows.values()].every(row => row.turnId === active.id));
 		finish({ stopReason: 'end_turn' });
 		await pending;
+		const [completed] = session.activity.drain(false);
+		assert.equal(completed.id, active.id);
+		assert.equal(completed.status, 'completed');
+		assert.ok(completed.durationMs >= 0);
 	});
 }
+
+test('Codex keeps the native turn duration, message phases, and tool order in live updates and history', () => {
+	const log = { error: assert.fail };
+	const gui = new CodexGui({}, 'test', log, () => {}, () => undefined, store(), new ChatDrafts(store(), log), {});
+	const session = gui.create('/tree', 'main', 'codex');
+	const turn = { id: 'turn-a', status: 'inProgress', startedAt: 1760000000 };
+	session.event({ method: 'turn/started', params: { turn } });
+	const items = [
+		{ id: 'commentary', type: 'agentMessage', phase: 'commentary', text: 'Checking the callback' },
+		{ id: 'search', type: 'commandExecution', command: 'rg callback', commandActions: [{ type: 'search' }], status: 'completed' },
+		{ id: 'final', type: 'agentMessage', phase: 'final_answer', text: 'Updated the callback' },
+	];
+	for (const item of items) {
+		session.event({ method: 'item/completed', params: { turnId: turn.id, item } });
+	}
+	const completed = { ...turn, status: 'completed', durationMs: 76125, items };
+	session.event({ method: 'turn/completed', params: { turn: completed } });
+	const liveRows = session.transcript.all();
+	assert.deepEqual(liveRows.map(row => [row.turnId, row.phase ?? row.activityKind]), [
+		[turn.id, 'commentary'], [turn.id, 'search'], [turn.id, 'final_answer'],
+	]);
+	const [timing] = session.transcript.activity.drain(false);
+	assert.deepEqual(timing, { id: turn.id, status: 'completed', startedAt: 1760000000000, durationMs: 76125 });
+	session.transcript.clear();
+	assert.deepEqual(session.transcript.prepend([completed]), liveRows);
+	assert.deepEqual(session.transcript.activity.drain(true), [timing]);
+});
 
 test('opening an Antigravity editor starts one background session that the first send can reuse', async () => {
 	const log = { error: assert.fail };
@@ -256,5 +291,184 @@ test('Antigravity handles inline selectModel and selectEffort messages and refre
 		assert.deepEqual(picker.efforts.map(item => item.value), ['minimal', 'low']);
 	} finally {
 		vscode.window.createWebviewPanel = originalCreate;
+	}
+});
+
+test('Codex allows changing model, effort, and permissions during an active turn for the next turn', async () => {
+	const state = store();
+	const log = { error: assert.fail };
+	const drafts = new ChatDrafts(store(), log);
+	const posted = [];
+	const originalCreate = vscode.window.createWebviewPanel;
+	const originalQuickPick = vscode.window.showQuickPick;
+	vscode.window.createWebviewPanel = () => ({
+		onDidDispose() {}, onDidChangeViewState() {},
+		webview: {
+			asWebviewUri: uri => uri,
+			onDidReceiveMessage() {},
+			async postMessage(message) { posted.push(message); },
+		},
+	});
+	vscode.window.showQuickPick = async items => items.find(item => item.mode === 'full');
+	try {
+		const gui = new CodexGui({}, 'test', log, () => {}, () => undefined, state, drafts, {});
+		const session = gui.create('/tree-a', 'feat/mid-turn', 'codex');
+		const rpcCalls = [];
+		session.server = {
+			rpc: {
+				request: async (method, params) => {
+					rpcCalls.push({ method, params });
+					if (method === 'turn/start') {
+						return { turn: { id: 'turn-2', status: 'inProgress' } };
+					}
+					return {};
+				},
+			},
+			threads: new Map(),
+		};
+		session.threadId = 'thread-1';
+		session.turn = 'turn-1';
+		session.verifyDirectory = async () => {};
+		session.modelCatalog = [
+			{
+				value: 'gpt-5.4', label: 'GPT-5.4', defaultEffort: 'medium', isDefault: true,
+				efforts: [{ value: 'low', label: 'Low' }, { value: 'medium', label: 'Medium', default: true }, { value: 'high', label: 'High' }],
+			},
+			{
+				value: 'gpt-5.4-mini', label: 'GPT-5.4 Mini', defaultEffort: 'low',
+				efforts: [{ value: 'low', label: 'Low', default: true }, { value: 'high', label: 'High' }],
+			},
+		];
+		session.ready = true;
+
+		// Queue next message and change model, effort, and permission while turn-1 is running.
+		session.receive({ type: 'send', text: 'Next message', submission: 'sub-2', images: [] });
+		session.receive({ type: 'selectModel', model: 'gpt-5.4-mini' });
+		session.receive({ type: 'selectEffort', effort: 'high' });
+		session.receive({ type: 'permissions' });
+		await new Promise(resolve => setTimeout(resolve, 60));
+
+		assert.deepEqual(session.selectedModel, { model: 'gpt-5.4-mini', effort: 'high' });
+		assert.equal(session.permissionMode, 'full');
+		assert.ok(posted.some(message => message.type === 'permissionsDone'));
+		assert.equal(rpcCalls.length, 0);
+
+		// Completing turn-1 drains the queued message with the updated model, effort, and permission.
+		session.event({ method: 'turn/completed', params: { turn: { id: 'turn-1', status: 'completed' } } });
+		await new Promise(resolve => setTimeout(resolve, 60));
+
+		assert.equal(rpcCalls.length, 1);
+		assert.equal(rpcCalls[0].method, 'turn/start');
+		assert.equal(rpcCalls[0].params.model, 'gpt-5.4-mini');
+		assert.equal(rpcCalls[0].params.effort, 'high');
+		assert.equal(rpcCalls[0].params.approvalPolicy, 'never');
+		assert.deepEqual(rpcCalls[0].params.sandboxPolicy, { type: 'dangerFullAccess' });
+	} finally {
+		vscode.window.createWebviewPanel = originalCreate;
+		vscode.window.showQuickPick = originalQuickPick;
+	}
+});
+
+test('Antigravity stages model, effort, and permission changes during a turn and applies them before the next prompt', async () => {
+	const state = store();
+	const log = { error: assert.fail };
+	const drafts = new ChatDrafts(store(), log);
+	const posted = [];
+	const originalCreate = vscode.window.createWebviewPanel;
+	const originalQuickPick = vscode.window.showQuickPick;
+	vscode.window.createWebviewPanel = () => ({
+		onDidDispose() {}, onDidChangeViewState() {},
+		webview: {
+			asWebviewUri: uri => uri,
+			onDidReceiveMessage() {},
+			async postMessage(message) { posted.push(message); },
+		},
+	});
+	vscode.window.showQuickPick = async items => items.find(item => item.action === 'option' && item.value === 'auto');
+	try {
+		const gui = new AgyGui({}, 'test', log, () => {}, state, drafts, {});
+		gui.create('/tree-b', 'feat/mid-turn', 'agy');
+		const [session] = gui.sessions;
+		session.verifyDirectory = async () => {};
+		const values = { mode: 'ask', model: 'gemini-pro', thought_level: 'medium' };
+		const config = () => [
+			{
+				category: 'mode', id: 'mode', currentValue: values.mode, type: 'select',
+				options: [{ value: 'ask', name: 'Ask' }, { value: 'auto', name: 'Auto' }],
+			},
+			{
+				category: 'model', id: 'model', currentValue: values.model, type: 'select',
+				options: [{ value: 'gemini-pro', name: 'Gemini Pro' }, { value: 'gemini-flash', name: 'Gemini Flash' }],
+			},
+			{
+				category: 'thought_level', id: 'thought_level', currentValue: values.thought_level, type: 'select',
+				options: [{ value: 'low', name: 'Low' }, { value: 'medium', name: 'Medium' }, { value: 'high', name: 'High' }],
+			},
+		];
+		const calls = [];
+		let finishFirstPrompt;
+		session.rpc = {
+			request: async (method, params) => {
+				calls.push({ method, params });
+				if (method === 'session/new') {
+					return { sessionId: 'sess-1', configOptions: config() };
+				}
+				if (method === 'session/set_config_option') {
+					values[params.configId] = params.value;
+					return { configOptions: config() };
+				}
+				if (method === 'session/prompt') {
+					if (!finishFirstPrompt) {
+						return await new Promise(resolve => { finishFirstPrompt = resolve; });
+					}
+					return { stopReason: 'end_turn' };
+				}
+				return {};
+			},
+		};
+		await session.attach();
+		session.ready = true;
+		calls.length = 0;
+
+		// Start first prompt.
+		session.receive({ type: 'send', text: 'First turn', submission: 'sub-1', images: [] });
+		await new Promise(resolve => setTimeout(resolve, 40));
+		assert.equal(calls.length, 1);
+		assert.equal(calls[0].method, 'session/prompt');
+
+		// Queue second prompt and change model, effort, and permission while first prompt is in flight.
+		session.receive({ type: 'send', text: 'Second turn', submission: 'sub-2', images: [] });
+		session.receive({ type: 'selectModel', model: 'gemini-flash' });
+		session.receive({ type: 'selectEffort', effort: 'high' });
+		session.receive({ type: 'permissions' });
+		await new Promise(resolve => setTimeout(resolve, 60));
+
+		// No config RPC sent mid-turn, but UI state reflects pending selections and permissionsDone fired.
+		assert.equal(calls.length, 1);
+		assert.ok(posted.some(message => message.type === 'permissionsDone'));
+		const midTurnState = posted.filter(message => message.type === 'update').at(-1).state;
+		assert.equal(midTurnState.modelPicker.model.value, 'gemini-flash');
+		assert.equal(midTurnState.modelPicker.effort.value, 'high');
+		assert.equal(midTurnState.permission, 'Auto');
+
+		// Finish first prompt; pending settings must apply before the second prompt starts.
+		finishFirstPrompt({ stopReason: 'end_turn' });
+		await new Promise(resolve => setTimeout(resolve, 80));
+
+		assert.deepEqual(values, { mode: 'auto', model: 'gemini-flash', thought_level: 'high' });
+		assert.deepEqual(calls.map(call => call.method), [
+			'session/prompt',
+			'session/set_config_option',
+			'session/set_config_option',
+			'session/set_config_option',
+			'session/prompt',
+		]);
+		assert.equal(calls[1].params.configId, 'mode');
+		assert.equal(calls[2].params.configId, 'model');
+		assert.equal(calls[3].params.configId, 'thought_level');
+		assert.equal(calls[4].params.prompt[0].text, 'Second turn');
+	} finally {
+		vscode.window.createWebviewPanel = originalCreate;
+		vscode.window.showQuickPick = originalQuickPick;
 	}
 });

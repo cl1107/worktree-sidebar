@@ -116,10 +116,11 @@ export class AgyOptions {
 		}));
 	}
 
-	async pick(category: string, token: vscode.CancellationToken, fullAccess?: boolean): Promise<AgySettingChoice | undefined> {
+	async pick(category: string, token: vscode.CancellationToken, fullAccess?: boolean, currentOverride?: string): Promise<AgySettingChoice | undefined> {
 		const option = this.options.get(category) ?? (category === 'mode' ? this.legacyMode : undefined);
+		const current = currentOverride ?? option?.current;
 		const offered: (vscode.QuickPickItem & AgySettingChoice)[] = (option?.choices ?? []).map(item => ({
-			...item, action: 'option', description: !fullAccess && item.value === option?.current ? 'Current' : undefined,
+			...item, action: 'option', description: !fullAccess && item.value === current ? 'Current' : undefined,
 		}));
 		if (category === 'mode' && fullAccess !== undefined) {
 			offered.push({ action: 'full', label: 'Full access', description: fullAccess ? 'Current' : undefined,

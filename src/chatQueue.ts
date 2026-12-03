@@ -30,6 +30,11 @@ export class ChatQueue<Input> {
 		return true;
 	}
 
+	hasReady(): boolean {
+		const first = this.items[0];
+		return Boolean(first && !first.failed && !this.editing.has(first.id));
+	}
+
 	next(): QueuedPrompt<Input> | undefined {
 		const first = this.items[0];
 		if (first && !first.failed && !this.editing.has(first.id)) {

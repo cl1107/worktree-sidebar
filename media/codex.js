@@ -10,6 +10,9 @@
 		if (/^https?:\/\//i.test(url)) {
 			return true;
 		}
+		if (/^file:\/\/\/[^/\\?#]/i.test(url)) {
+			return true;
+		}
 		if (/^(?:command|javascript|vbscript|data|file|vscode(?:-insiders)?):/i.test(url)) {
 			return false;
 		}
@@ -64,6 +67,10 @@
 	const svgNS = 'http://www.w3.org/2000/svg';
 	const ringCircumference = 2 * Math.PI * 6;
 	const entries = new Map();
+	const turns = new Map();
+	const dirtyTurns = new Set();
+	let activeTurn;
+	let elapsedTimer;
 	const dirtyMarkdown = new Set();
 	const approvalCards = new Map();
 	let state;
@@ -96,7 +103,7 @@
 	const completion = window.createChatCompletion({
 		prompt, container: document.getElementById('composer-box'), postMessage,
 		dollarSkills: document.body.dataset.files === 'enabled',
-		enabled: kind => Boolean(state && !pendingDraft && (!state.busy || (kind === 'reference' && state.canQueue))),
+		enabled: () => Boolean(state && !pendingDraft && (!state.busy || state.canQueue)),
 	});
 	transcript.setAttribute('aria-label', 'Conversation');
 
@@ -478,6 +485,7 @@
 
 	function refreshControls() {
 		const waiting = !state || state.busy || pendingDraft !== undefined;
+		const composeBlocked = !state || pendingDraft !== undefined || (state.busy && !state.canQueue);
 		const actionInProgress = loadingHistory || loadingOlder || choosingPermission || completion.isPending();
 		const canSubmit = state && (!state.busy || state.canQueue) && pendingDraft === undefined
 			&& !actionInProgress && !images.reading && (Boolean(prompt.value.trim()) || images.items.length > 0);
@@ -498,13 +506,13 @@
 		chatActions.disabled = waiting || actionInProgress;
 		transcript.classList.toggle('chat-busy', Boolean(state?.busy));
 		transcript.classList.toggle('can-fork', Boolean(state?.canFork));
-		reference.disabled = (!state?.canQueue && waiting) || actionInProgress;
-		skill.disabled = waiting || actionInProgress;
-		permissions.disabled = waiting || actionInProgress;
+		reference.disabled = composeBlocked || actionInProgress;
+		skill.disabled = composeBlocked || actionInProgress;
+		permissions.disabled = composeBlocked || actionInProgress;
 		if (permissionsLabel) {
 			permissionsLabel.textContent = state?.permission ?? 'Permissions';
 		}
-		refreshPickers(waiting || actionInProgress);
+		refreshPickers(composeBlocked || actionInProgress);
 		older.disabled = waiting || actionInProgress;
 		older.hidden = !state?.hasOlder;
 		stop.disabled = stopping;
@@ -534,12 +542,21 @@
 		}, 1400);
 	}
 
-	function updateActivityLabel(group) {
-		const count = group.lastElementChild.childElementCount;
-		const summaryLabel = group.querySelector('.activity-summary-label');
-		if (summaryLabel) {
-			summaryLabel.textContent = `Activity · ${count} ${count === 1 ? 'step' : 'steps'}`;
-		}
+	function updateActivityLabel(group, live = false, tail = false) {
+		const steps = group.lastElementChild.children;
+		const summary = group.firstElementChild;
+		const current = live && tail && Array.from(steps).findLast(step => step.dataset.tone === 'running');
+		const step = current || (steps.length === 1 ? steps[0] : undefined);
+		const label = step?.dataset.description ?? `${steps.length} steps`;
+		const latest = group.lastElementChild.lastElementChild?.dataset.description ?? label;
+		group.dataset.live = String(live);
+		group.dataset.running = String(Boolean(current));
+		const summaryLabel = summary.querySelector('.activity-summary-label');
+		const latestLabel = summary.querySelector('.activity-summary-latest');
+		summaryLabel.textContent = label;
+		summaryLabel.title = label;
+		latestLabel.textContent = latest;
+		latestLabel.title = latest;
 	}
 
 	function appendEntry(destination, element, folded) {
@@ -551,12 +568,150 @@
 		if (!group?.classList.contains('activity')) {
 			group = node('details', 'activity');
 			const summary = node('summary', 'activity-summary');
-			summary.append(chevronRightIcon(), node('span', 'activity-summary-label'));
+			summary.append(chevronRightIcon(), node('span', 'activity-summary-label'), node('span', 'activity-summary-latest'));
 			group.append(summary, node('div', 'activity-steps'));
 			destination.append(group);
 		}
 		group.lastElementChild.append(element);
-		updateActivityLabel(group);
+	}
+
+	function turnView(id, destination) {
+		let turn = turns.get(id);
+		if (!turn) {
+			const element = node('section', 'chat-turn');
+			const timeline = node('div', 'turn-timeline');
+			const indicator = node('div', 'turn-indicator');
+			const indicatorLabel = node('span', 'turn-indicator-label');
+			const elapsed = node('time', 'turn-elapsed');
+			indicator.hidden = true;
+			indicatorLabel.setAttribute('role', 'status');
+			indicator.append(indicatorLabel, elapsed);
+			element.append(timeline, indicator);
+			destination.append(element);
+			turn = { element, timeline, indicator, indicatorLabel, elapsed };
+			turns.set(id, turn);
+		}
+		return turn;
+	}
+
+	function elapsedLabel(ms) {
+		const seconds = Math.floor(Math.max(0, ms) / 1000);
+		const minutes = Math.floor(seconds / 60);
+		const hours = Math.floor(minutes / 60);
+		if (hours) {
+			return `${hours}h ${minutes % 60}m ${seconds % 60}s`;
+		}
+		return minutes ? `${minutes}m ${seconds % 60}s` : `${seconds}s`;
+	}
+
+	function updateElapsed() {
+		const turn = turns.get(activeTurn);
+		const startedAt = turn?.activity?.startedAt;
+		if (startedAt !== undefined) {
+			const elapsed = elapsedLabel(Date.now() - startedAt);
+			if (turn.elapsed.textContent !== elapsed) {
+				turn.elapsed.textContent = elapsed;
+			}
+		}
+	}
+
+	function renderTurn(id, displayState) {
+		const turn = turns.get(id);
+		if (!turn) {
+			return;
+		}
+		const { timeline, indicator, indicatorLabel, elapsed, activity } = turn;
+		const live = id === activeTurn;
+		const settled = activity && !live && activity.status !== 'inProgress';
+		turn.element.dataset.settled = String(Boolean(settled));
+		unfoldTurn(turn);
+		const children = Array.from(timeline.children);
+		const lastUser = children.findLastIndex(element => element.classList.contains('user'));
+		const work = children.slice(lastUser + 1);
+		const last = work.at(-1);
+		for (const element of children) {
+			if (element.classList.contains('activity')) {
+				updateActivityLabel(element, live, element === last);
+			}
+		}
+		indicator.hidden = !live;
+		if (!live) {
+			indicator.append(elapsed);
+		}
+		if (live) {
+			const runningTool = last?.dataset.running === 'true';
+			let label = runningTool ? '' : 'Working…';
+			if (displayState?.waitingApproval) {
+				label = 'Waiting for approval…';
+			} else if (displayState?.canStop === false) {
+				label = displayState.status;
+			}
+			if (indicatorLabel.textContent !== label) {
+				indicatorLabel.textContent = label;
+			}
+			elapsed.hidden = activity?.startedAt === undefined;
+			if (runningTool && !label) {
+				last.firstElementChild.append(elapsed);
+			} else {
+				indicator.append(elapsed);
+			}
+			indicator.hidden = runningTool && !label;
+			updateElapsed();
+		}
+		if (!settled) {
+			return;
+		}
+		const successful = activity.status === 'completed';
+		const outcome = turnOutcome.get(activity.status) ?? 'Failed';
+		let summaryText = successful ? 'Execution details' : outcome;
+		if (activity.durationMs !== undefined) {
+			const duration = elapsedLabel(activity.durationMs);
+			summaryText = successful ? `Worked for ${duration}` : `${outcome} after ${duration}`;
+		}
+		const answer = work.find(element => element.dataset.answer === 'true'
+			&& (element.dataset.phase === 'final_answer' || element.dataset.phase === 'partial_answer'))
+			?? (last?.dataset.answer === 'true' && !last.dataset.phase ? last : undefined);
+		let process = answer ? work.slice(0, work.indexOf(answer)) : work;
+		if (!answer && work.some(element => !element.classList.contains('activity'))) {
+			process = [];
+		}
+		if (!process.length && activity.durationMs === undefined && successful) {
+			return;
+		}
+		if (!process.length) {
+			turn.result ??= node('div', 'turn-result');
+			turn.result.textContent = summaryText;
+			timeline.insertBefore(turn.result, work[0] ?? null);
+			return;
+		}
+		const disclosure = turn.process ?? node('details', 'turn-process');
+		if (!turn.process) {
+			const summary = node('summary', 'activity-summary');
+			summary.append(chevronRightIcon(), node('span', 'activity-summary-label'));
+			disclosure.append(summary, node('div', 'turn-process-body'));
+			turn.process = disclosure;
+		}
+		disclosure.querySelector('.activity-summary-label').textContent = summaryText;
+		process[0].before(disclosure);
+		disclosure.lastElementChild.append(...process);
+		for (const element of process) {
+			if (element.classList.contains('activity')) {
+				element.open = true;
+			}
+		}
+	}
+
+	const turnOutcome = new Map([
+		['interrupted', 'Stopped'],
+		['cancelled', 'Stopped'],
+		['disconnected', 'Disconnected'],
+	]);
+
+	function unfoldTurn(turn) {
+		if (turn.process) {
+			turn.process.replaceWith(...turn.process.lastElementChild.children);
+		}
+		turn.result?.remove();
 	}
 
 	function statusCategory(text) {
@@ -564,7 +719,7 @@
 			return '';
 		}
 		const lower = String(text).toLowerCase();
-		if (lower.includes('fail') || lower.includes('error') || lower.includes('declin') || lower.includes('cancel')) {
+		if (lower.includes('fail') || lower.includes('error') || lower.includes('declin') || lower.includes('cancel') || lower.includes('interrupt')) {
 			return 'error';
 		}
 		if (lower.includes('progress') || lower.includes('running') || lower.includes('pending')) {
@@ -576,7 +731,25 @@
 		return 'neutral';
 	}
 
-	function upsert(row, destination) {
+	function activityDescription(row, tone) {
+		const kind = row.activityKind;
+		let action = row.label;
+		if (kind === 'search' || row.label === 'Web search') {
+			action = tone === 'running' ? 'Searching' : 'Search';
+		} else if (kind === 'read') {
+			action = tone === 'running' ? 'Reading' : 'Read';
+		} else if (kind === 'listFiles') {
+			action = tone === 'running' ? 'Listing files' : 'List files';
+		} else if (row.label === 'Command' || kind === 'execute') {
+			action = tone === 'running' ? 'Running' : 'Command';
+		} else if (row.label === 'Reasoning' && tone === 'running') {
+			action = 'Thinking…';
+		}
+		const text = row.label === 'Reasoning' || row.label === 'Plan progress' ? '' : row.text.trim().split('\n', 1)[0];
+		return text ? `${action} · ${text}` : action;
+	}
+
+	function upsert(row, destination, insertions) {
 		let entry = entries.get(row.id);
 		if (!entry) {
 			const user = row.label === 'You';
@@ -587,12 +760,13 @@
 				heading.append(chevronRightIcon());
 			}
 			const label = node('span', 'entry-label', row.label);
+			const preview = node('span', 'step-preview');
 			const badge = node('span', 'entry-status');
 			const body = node('div', renderMarkdown ? 'entry-body markdown' : 'entry-body');
 			const detail = node('pre', 'entry-detail');
 			const detailText = document.createTextNode('');
 			detail.append(detailText);
-			heading.append(label, badge);
+			heading.append(label, preview, badge);
 			const media = node('div', 'message-media');
 			media.hidden = true;
 			element.append(heading, media, body, detail);
@@ -625,9 +799,27 @@
 			const diff = action('ghost-action diff-action', 'Open diff', () => postMessage({ type: 'openDiff', id: row.id }));
 			diff.hidden = true;
 			element.append(actions);
-			entry = { label, badge, body, detail, detailText, media, actions, diff, text: '', renderMarkdown };
+			entry = { element, heading, label, preview, badge, body, detail, detailText, media, actions, diff, text: '', renderMarkdown };
 			entries.set(row.id, entry);
-			appendEntry(destination, element, row.folded);
+			const existingTurn = turns.get(row.turnId);
+			let timeline = destination;
+			if (insertions && existingTurn?.element.isConnected) {
+				if (!insertions.has(existingTurn)) {
+					insertions.set(existingTurn, document.createDocumentFragment());
+				}
+				timeline = insertions.get(existingTurn);
+			} else if (row.turnId) {
+				const turn = turnView(row.turnId, destination);
+				unfoldTurn(turn);
+				timeline = turn.timeline;
+			}
+			appendEntry(timeline, element, row.folded);
+		}
+		entry.element.dataset.phase = row.phase ?? '';
+		entry.element.dataset.answer = String(entry.renderMarkdown && row.label !== 'Plan' && Boolean(row.text || row.images?.length));
+		entry.turnId = row.turnId;
+		if (row.turnId) {
+			dirtyTurns.add(row.turnId);
 		}
 		entry.label.textContent = row.label;
 		entry.actions.classList.toggle('has-turn', Boolean(row.turnId));
@@ -639,7 +831,18 @@
 			entry.media.hidden = !thumbnails.length;
 		}
 		entry.badge.textContent = row.status ?? '';
-		entry.badge.dataset.tone = statusCategory(row.status);
+		const tone = statusCategory(row.status);
+		entry.badge.dataset.tone = tone;
+		if (row.folded) {
+			const description = activityDescription(row, tone);
+			entry.preview.textContent = description;
+			entry.heading.title = description;
+			entry.element.dataset.description = description;
+			entry.element.dataset.tone = tone;
+			if (!row.turnId) {
+				updateActivityLabel(entry.element.parentElement.parentElement);
+			}
+		}
 		setText(entry, row.text);
 		entry.detailText.data = row.detail ?? '';
 		entry.detail.hidden = !row.detail;
@@ -664,11 +867,28 @@
 		}
 		if (delta.text) {
 			setText(entry, entry.text + delta.text);
+			if (entry.renderMarkdown && entry.label.textContent !== 'Plan') {
+				entry.element.dataset.answer = 'true';
+			}
+			if (entry.turnId) {
+				dirtyTurns.add(entry.turnId);
+			}
 		}
 		if (delta.detail) {
 			entry.detailText.appendData(delta.detail);
 			entry.detail.hidden = false;
 		}
+	}
+
+	function prependEntries(destination, fragment) {
+		const lastOlder = fragment.lastElementChild;
+		const firstCurrent = destination.firstElementChild;
+		if (lastOlder?.classList.contains('activity') && firstCurrent?.classList.contains('activity')) {
+			firstCurrent.lastElementChild.prepend(...lastOlder.lastElementChild.children);
+			updateActivityLabel(firstCurrent);
+			lastOlder.remove();
+		}
+		destination.prepend(fragment);
 	}
 
 	function renderMarkdown() {
@@ -860,6 +1080,11 @@
 			receiveImage(update);
 			return;
 		}
+		if (update?.type === 'permissionsDone') {
+			choosingPermission = false;
+			refreshControls();
+			return;
+		}
 		if (update?.type !== 'update') {
 			return;
 		}
@@ -882,22 +1107,22 @@
 		if (update.reset) {
 			transcript.replaceChildren();
 			entries.clear();
+			turns.clear();
+			dirtyTurns.clear();
 			dirtyMarkdown.clear();
 			following = true;
 		}
 		if (hasOlderRows) {
 			const fragment = document.createDocumentFragment();
+			const insertions = new Map();
 			for (const row of update.older) {
-				upsert(row, fragment);
+				upsert(row, fragment, insertions);
 			}
-			const lastOlder = fragment.lastElementChild;
-			const firstCurrent = transcript.firstElementChild;
-			if (lastOlder?.classList.contains('activity') && firstCurrent?.classList.contains('activity')) {
-				firstCurrent.lastElementChild.prepend(...lastOlder.lastElementChild.children);
-				updateActivityLabel(firstCurrent);
-				lastOlder.remove();
+			for (const [turn, rows] of insertions) {
+				unfoldTurn(turn);
+				prependEntries(turn.timeline, rows);
 			}
-			transcript.prepend(fragment);
+			prependEntries(transcript, fragment);
 		}
 		for (const row of update.rows ?? []) {
 			upsert(row, transcript);
@@ -905,6 +1130,29 @@
 		for (const delta of update.deltas ?? []) {
 			appendDelta(delta);
 		}
+		for (const activity of update.turns ?? []) {
+			const turn = turns.get(activity.id);
+			if (turn) {
+				turn.activity = activity;
+				dirtyTurns.add(activity.id);
+			} else if (activity.id === update.activeTurn) {
+				turnView(activity.id, transcript).activity = activity;
+			}
+		}
+		if (activeTurn !== update.activeTurn) {
+			dirtyTurns.add(activeTurn);
+			activeTurn = update.activeTurn;
+			clearInterval(elapsedTimer);
+			elapsedTimer = activeTurn ? setInterval(updateElapsed, 250) : undefined;
+		}
+		if (activeTurn) {
+			turnView(activeTurn, transcript);
+			dirtyTurns.add(activeTurn);
+		}
+		for (const id of dirtyTurns) {
+			renderTurn(id, update.state ?? state);
+		}
+		dirtyTurns.clear();
 
 		renderMarkdown();
 		if (hasOlderRows && !update.reset) {
@@ -953,7 +1201,7 @@
 					}
 				}
 			}
-			const statusText = state.busy || state.preparing ? state.status : '';
+			const statusText = !activeTurn && (state.busy || state.preparing) ? state.status : '';
 			if (status.textContent !== statusText) {
 				status.textContent = statusText;
 			}

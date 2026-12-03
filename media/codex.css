@@ -343,9 +343,66 @@ button.primary:hover:not(:disabled) {
 	display: none;
 }
 
-/* Collapsible Activity & Steps */
+/* Turn progress and execution details */
 .activity {
 	margin: 4px 0 12px;
+}
+
+.turn-process {
+	margin: 4px 0 14px;
+}
+
+.turn-process-body {
+	margin: 6px 0 10px 10px;
+	padding-left: 12px;
+	border-left: 1px solid var(--border-subtle);
+}
+
+.turn-result, .turn-indicator {
+	margin: 4px 0 14px;
+	padding: 4px;
+	color: var(--muted);
+	font-size: 0.9em;
+	font-variant-numeric: tabular-nums;
+}
+
+.turn-indicator {
+	display: flex;
+	align-items: baseline;
+	gap: 8px;
+}
+
+.turn-indicator-label:empty {
+	display: none;
+}
+
+.turn-elapsed {
+	flex: none;
+	color: var(--muted);
+	font-variant-numeric: tabular-nums;
+}
+
+.activity[data-running="true"] > .activity-summary {
+	color: var(--fg-secondary);
+}
+
+.activity-summary-latest {
+	display: none;
+}
+
+.activity[data-live="true"]:not([open]) > .activity-summary > .activity-summary-label {
+	display: none;
+}
+
+.activity[data-live="true"]:not([open]) > .activity-summary > .activity-summary-latest {
+	display: block;
+}
+
+.activity-summary-label, .activity-summary-latest, .step-preview {
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
 }
 
 .activity-summary, .step > summary {
@@ -382,11 +439,13 @@ button.primary:hover:not(:disabled) {
 .disclosure-chevron {
 	width: 12px;
 	height: 12px;
+	flex: none;
 	opacity: 0.7;
 	transition: transform 140ms var(--ease);
 }
 
 .activity[open] > .activity-summary .disclosure-chevron,
+.turn-process[open] > .activity-summary .disclosure-chevron,
 .step[open] > summary .disclosure-chevron {
 	transform: rotate(90deg);
 }
@@ -397,6 +456,16 @@ button.primary:hover:not(:disabled) {
 	border-left: 1px solid var(--border-default);
 }
 
+.turn-process-body .activity > .activity-summary {
+	display: none;
+}
+
+.turn-process-body .activity-steps {
+	margin-inline-start: 0;
+	padding-inline-start: 0;
+	border-left: 0;
+}
+
 .step {
 	padding: 2px 0;
 }
@@ -404,6 +473,14 @@ button.primary:hover:not(:disabled) {
 .step > summary {
 	padding: 3px 6px 3px 4px;
 	font-size: 0.9em;
+}
+
+.step > summary > .entry-label {
+	display: none;
+}
+
+.chat-turn[data-settled="true"] .step > summary > .entry-status[data-tone="running"] {
+	display: none;
 }
 
 .entry-label {

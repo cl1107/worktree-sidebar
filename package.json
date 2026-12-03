@@ -475,6 +475,30 @@
 					"scope": "application",
 					"description": "Interface used when opening new Antigravity sessions from Worktrees."
 				},
+				"worktreeSidebar.notificationSound.enabled": {
+					"type": "boolean",
+					"default": true,
+					"scope": "application",
+					"description": "Play a notification sound when an agent needs approval, asks a question, or finishes a task."
+				},
+				"worktreeSidebar.notificationSound.onApproval": {
+					"type": "boolean",
+					"default": true,
+					"scope": "application",
+					"description": "Play a notification sound when an agent requests approval."
+				},
+				"worktreeSidebar.notificationSound.onQuestion": {
+					"type": "boolean",
+					"default": true,
+					"scope": "application",
+					"description": "Play a notification sound when an agent asks for user input."
+				},
+				"worktreeSidebar.notificationSound.onComplete": {
+					"type": "boolean",
+					"default": true,
+					"scope": "application",
+					"description": "Play a notification sound when an agent finishes a task."
+				},
 				"worktreeSidebar.agentPresets": {
 					"type": "array",
 					"scope": "application",

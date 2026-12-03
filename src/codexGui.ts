@@ -17,6 +17,7 @@ import { codexImageInput, readWorktreeChatImage } from './chatImages';
 import { ChatQueue, QueuedPrompt } from './chatQueue';
 import { CodexModelOption, codexModelPickerState, listCodexModels, pickCodexModel, resolveCodexSelection } from './codexModel';
 import { available, canonical, contains } from './git';
+import { NotificationSoundEvent, NotificationSoundNotifier, playNotificationSound } from './notificationSound';
 import { StdioRpc, message, record, RpcError, RpcId, ServerEvent } from './stdioRpc';
 import { CodexTranscript, Row, string } from './codexTranscript';
 import { directExecutable, Preset, SessionFocus } from './terminals';
@@ -69,10 +70,15 @@ export class CodexGui implements vscode.Disposable {
 		private readonly globalState: vscode.Memento,
 		readonly drafts: ChatDrafts,
 		readonly diffs: ChatDiffs,
+		private readonly notifySound: NotificationSoundNotifier = playNotificationSound,
 	) {
 		this.icon = agentIcon(extension, 'codex');
 		this.media = vscode.Uri.joinPath(extension, 'media');
 		this.markdown = markdownAssets(extension);
+	}
+
+	notify(event: NotificationSoundEvent): void {
+		this.notifySound(event);
 	}
 
 	private matching(node: WorktreeNode): CodexSession[] {
@@ -803,12 +809,24 @@ class CodexSession {
 				}
 				break;
 			case 'permissions':
+				if (this.operation || this.closed) {
+					if (!this.closed) {
+						void this.panel.webview.postMessage({ type: 'permissionsDone' });
+					}
+					break;
+				}
 				this.run(async () => {
-					const selected = await chooseCodexPermission(this.permissionMode, this.cancellation.token);
-					if (selected) {
-						this.permissionMode = selected;
-						this.gui.drafts.savePanelPermission('codex', this.chat, selected);
-						await this.gui.rememberPermission(selected);
+					try {
+						const selected = await chooseCodexPermission(this.permissionMode, this.cancellation.token);
+						if (selected) {
+							this.permissionMode = selected;
+							this.gui.drafts.savePanelPermission('codex', this.chat, selected);
+							await this.gui.rememberPermission(selected);
+						}
+					} finally {
+						if (!this.closed) {
+							void this.panel.webview.postMessage({ type: 'permissionsDone' });
+						}
 					}
 				});
 				break;
@@ -817,7 +835,7 @@ class CodexSession {
 				break;
 			case 'selectModel': {
 				const model = string(input.model);
-				if (model && !this.operation && !this.turn && !this.closed) {
+				if (model && !this.interrupting && !this.closed) {
 					const preferredEffort = string(input.effort) ?? (this.selectedModel ?? this.effectiveModel)?.effort;
 					const selection = resolveCodexSelection(this.modelCatalog, model, preferredEffort);
 					this.selectedModel = selection;
@@ -832,7 +850,7 @@ class CodexSession {
 				const model = (this.selectedModel ?? this.effectiveModel)?.model
 					?? this.modelCatalog?.find(item => item.isDefault)?.value
 					?? this.modelCatalog?.[0]?.value;
-				if (effort && model && !this.operation && !this.turn && !this.closed) {
+				if (effort && model && !this.interrupting && !this.closed) {
 					const selection = resolveCodexSelection(this.modelCatalog, model, effort);
 					this.selectedModel = selection;
 					this.gui.drafts.saveModel('codex', this.chat, selection);
@@ -1083,6 +1101,7 @@ class CodexSession {
 		}
 		if (id !== this.completedTurn && turn?.status === 'inProgress') {
 			this.turn = id;
+			this.transcript.activity.start(id, turn);
 		}
 	}
 
@@ -1128,13 +1147,24 @@ class CodexSession {
 			case 'thread/tokenUsage/updated':
 				this.usage = codexContextUsage(params);
 				break;
-			case 'turn/started':
-				this.turn = string(record(params.turn)?.id);
+			case 'turn/started': {
+				const turn = record(params.turn);
+				const id = string(turn?.id);
+				if (id && id !== this.completedTurn) {
+					this.turn = id;
+					this.transcript.activity.start(id, turn);
+				}
 				this.error = undefined;
 				break;
+			}
 			case 'turn/completed': {
 				const turn = record(params.turn);
 				const id = string(turn?.id);
+				const status = string(turn?.status);
+				const interrupted = this.interrupting || status === 'interrupted' || status === 'cancelled';
+				if (id) {
+					this.transcript.activity.finish(id, status ?? (interrupted ? 'interrupted' : 'completed'), turn);
+				}
 				if (id === this.turn) {
 					this.turn = undefined;
 				}
@@ -1143,6 +1173,9 @@ class CodexSession {
 				if (error) {
 					this.error = error;
 					this.queue.pause();
+				}
+				if (!this.closed && !interrupted && !this.queue.hasReady()) {
+					this.gui.notify('completed');
 				}
 				break;
 			}
@@ -1164,6 +1197,7 @@ class CodexSession {
 		const key = JSON.stringify(id);
 		const reason = string(params.reason);
 		let view: Approval;
+		let sound: NotificationSoundEvent;
 		switch (method) {
 			case 'item/commandExecution/requestApproval':
 			case 'item/fileChange/requestApproval': {
@@ -1183,11 +1217,13 @@ class CodexSession {
 					return;
 				}
 				view = { key, title: command ? 'Command approval' : 'File change approval', detail, decisions };
+				sound = 'approval';
 				break;
 			}
 			case 'item/tool/requestUserInput':
 				view = { key, title: 'Codex needs input', detail: '',
 					decisions: [{ id: 'answer', label: 'Answer' }, { id: 'decline', label: 'Dismiss' }] };
+				sound = 'question';
 				break;
 			default:
 				this.server?.rpc.reject(id, `Unsupported Codex request: ${method}`);
@@ -1197,6 +1233,9 @@ class CodexSession {
 		}
 		this.pending.set(key, { id, view, event });
 		this.approvalsChanged = true;
+		if (!this.closed) {
+			this.gui.notify(sound);
+		}
 		this.schedule();
 	}
 
@@ -1257,6 +1296,9 @@ class CodexSession {
 	disconnected(error: Error): void {
 		this.server = undefined;
 		this.queue.pause();
+		if (this.turn) {
+			this.transcript.activity.finish(this.turn, 'disconnected');
+		}
 		this.turn = undefined;
 		this.pending.clear();
 		this.approvalsChanged = true;
@@ -1287,10 +1329,13 @@ class CodexSession {
 		void this.panel.webview.postMessage({
 			type: 'update', reset, chat: this.chat, draft: reset ? this.draftText : undefined, draftImages: reset ? this.draftImages : undefined, approvals, attachments, sent: this.sent, queue: this.queue.view(),
 			rows: reset ? this.transcript.all() : changes.rows,
+			turns: this.transcript.activity.drain(reset),
+			activeTurn: this.turn,
 			deltas: reset ? undefined : changes.deltas,
 			older: reset ? undefined : older,
 			state: {
 				status: this.interrupting ? 'Stopping…' : this.turn ? 'Codex is working…' : this.operation ? 'Loading…' : 'Preparing Codex…',
+				waitingApproval: this.pending.size > 0,
 				preparing: this.prewarming,
 				busy: Boolean(this.operation || this.turn),
 				canStop: Boolean(this.turn && !this.interrupting),

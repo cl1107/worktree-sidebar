@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
 import * as path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import * as vscode from 'vscode';
 import { contains } from './git';
 import { message } from './stdioRpc';
@@ -19,7 +20,11 @@ export async function openTranscriptLink(value: unknown, cwd: string): Promise<v
 			return;
 		}
 		const location = /(?::(\d+)(?::(\d+))?|#L(\d+)(?:C(\d+))?(?:-L\d+)?)$/.exec(value);
-		const target = decodeURIComponent(location ? value.slice(0, location.index) : value);
+		const destination = location ? value.slice(0, location.index) : value;
+		if (/^file:/i.test(destination) && !/^file:\/\/\/[^/\\?#][^\\?#]*$/i.test(destination)) {
+			return;
+		}
+		const target = /^file:/i.test(destination) ? fileURLToPath(destination) : decodeURIComponent(destination);
 		if (!target || target.startsWith('#') || /^[\\/]{2}/.test(target)
 			|| (/^[a-z][a-z\d+.-]*:/i.test(target) && !path.isAbsolute(target))) {
 			return;

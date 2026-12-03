@@ -4,6 +4,7 @@ const Module = require('node:module');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
+const { pathToFileURL } = require('node:url');
 
 const vscode = {
 	Uri: { file: fsPath => ({ fsPath }) },
@@ -50,8 +51,12 @@ test('chat links open files in another workspace root but reject undeclared sibl
 	assert.deepEqual(opened[0], [source, new vscode.Position(23, 2)]);
 	await openTranscriptLink('Form.vue#L3', frontend);
 	assert.deepEqual(opened[1], [relative, new vscode.Position(2, 0)]);
+	await openTranscriptLink(pathToFileURL(source).href + '#L24-L27', frontend);
+	assert.deepEqual(opened[2], [source, new vscode.Position(23, 0)]);
 	await openTranscriptLink(outside + ':2', frontend);
-	await openTranscriptLink(escape + ':2', frontend);
-	assert.equal(opened.length, 2);
-	assert.equal(warnings.length, 2);
+	await openTranscriptLink(pathToFileURL(outside).href + '#L2', frontend);
+	await openTranscriptLink(pathToFileURL(escape).href + '#L2', frontend);
+	await openTranscriptLink(pathToFileURL(source).href.replace('file://', 'file://server'), frontend);
+	assert.equal(opened.length, 3);
+	assert.equal(warnings.length, 3);
 });

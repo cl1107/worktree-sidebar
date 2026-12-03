@@ -9,9 +9,11 @@ import { AgyOptions, AgySettingChoice } from './agyOptions';
 import { formatEffortLabel, ModelPickerState } from './codexModel';
 import { copyResponse, withFileReferences } from './chatComposer';
 import { agentEditorHtml, markdownAssets, openTranscriptLink } from './agentEditor';
+import { ChatTurnActivity } from './chatTurnActivity';
 import { agentIcon } from './agentIcons';
 import { Row, string } from './codexTranscript';
 import { available, canonical, contains } from './git';
+import { NotificationSoundEvent, NotificationSoundNotifier, playNotificationSound } from './notificationSound';
 import { message, record, RpcError, RpcId, ServerEvent, StdioRpc } from './stdioRpc';
 import { directExecutable, Preset, SessionFocus } from './terminals';
 import { WorktreeNode, worktreeName } from './tree';
@@ -40,10 +42,15 @@ export class AgyGui implements vscode.Disposable {
 		private readonly globalState: vscode.Memento,
 		readonly drafts: ChatDrafts,
 		readonly diffs: ChatDiffs,
+		private readonly notifySound: NotificationSoundNotifier = playNotificationSound,
 	) {
 		this.icon = agentIcon(extension, 'agy');
 		this.media = vscode.Uri.joinPath(extension, 'media');
 		this.markdown = markdownAssets(extension);
+	}
+
+	notify(event: NotificationSoundEvent): void {
+		this.notifySound(event);
 	}
 
 	private matching(cwd: string): AgySession[] {
@@ -174,6 +181,10 @@ class AgySession {
 	private reset = true;
 	private sequence = 0;
 	private turnSequence = 0;
+	private activeTurn?: string;
+	private readonly activity = new ChatTurnActivity();
+	private replayTurn?: string;
+	private replayHasResponse = false;
 	private chunk?: { kind: string; row: Row };
 	private sent?: string;
 	private draftText = '';
@@ -187,6 +198,10 @@ class AgySession {
 	private renderedDraftPrompt = false;
 	private prewarming = false;
 	private applyingModel = false;
+	private choosingPermission = false;
+	private pendingPermission?: AgySettingChoice;
+	private pendingModel?: string;
+	private pendingEffort?: string;
 	private error?: string;
 	private timer?: NodeJS.Timeout;
 	focused = performance.now();
@@ -316,12 +331,18 @@ class AgySession {
 					throw new Error('This version of Antigravity ACP does not support loading sessions.');
 				}
 				this.rows.clear();
+				this.activity.clear();
+				this.replayTurn = undefined;
+				this.replayHasResponse = false;
 				this.snapshots.clear();
 				this.changed.clear();
 				this.chunk = undefined;
 				this.reset = true;
 				this.loadingSession = true;
 				this.options.adopt(await rpc.request('session/load', { ...params, sessionId }, 60000));
+				if (this.replayTurn) {
+					this.activity.load(this.replayTurn, 'completed');
+				}
 			} else {
 				this.openingUpdates = [];
 				const result = record(await rpc.request('session/new', params, 60000));
@@ -561,7 +582,15 @@ class AgySession {
 				this.drainQueue();
 				break;
 			case 'permissions':
-				if (!this.approvals.size) {
+				if (this.choosingPermission || this.closed || this.stopping || (!this.prompting && (this.busy || this.approvals.size))) {
+					if (!this.closed) {
+						void this.panel.webview.postMessage({ type: 'permissionsDone' });
+					}
+					break;
+				}
+				if (this.prompting) {
+					void this.choosePendingPermissions();
+				} else {
 					this.run(() => this.choosePermissions());
 				}
 				break;
@@ -581,14 +610,24 @@ class AgySession {
 				break;
 			case 'selectModel': {
 				const model = string(input.model);
-				if (model && !this.approvals.size) {
+				if (!model || this.closed) {
+					break;
+				}
+				if (this.prompting && !this.stopping) {
+					this.stageModelOption('model', model);
+				} else if (!this.busy && !this.approvals.size) {
 					this.run(() => this.applyModelOption('model', model));
 				}
 				break;
 			}
 			case 'selectEffort': {
 				const effort = string(input.effort);
-				if (effort && !this.approvals.size) {
+				if (!effort || this.closed) {
+					break;
+				}
+				if (this.prompting && !this.stopping) {
+					this.stageModelOption('thought_level', effort);
+				} else if (!this.busy && !this.approvals.size) {
 					this.run(() => this.applyModelOption('thought_level', effort));
 				}
 				break;
@@ -711,34 +750,159 @@ class AgySession {
 	}
 
 	private async choosePermissions(): Promise<void> {
-		let rpc = await this.attach();
-		const token = this.cancellation.token;
-		const choice = await this.options.pick('mode', token, this.fullAccess);
-		if (!choice || this.closed || this.approvals.size || !this.sessionId) {
-			return;
-		}
-		const full = choice.action === 'full';
-		if (full !== this.fullAccess) {
-			const previous = this.fullAccess;
-			this.rpc = undefined;
-			this.attached = false;
-			this.options = new AgyOptions();
-			rpc.close();
-			this.fullAccess = full;
-			try {
-				rpc = await this.attach();
-			} catch (error) {
-				this.fullAccess = previous;
-				throw error;
+		this.choosingPermission = true;
+		try {
+			let rpc = await this.attach();
+			const token = this.cancellation.token;
+			const choice = await this.options.pick('mode', token, this.fullAccess);
+			if (!choice || this.closed || this.approvals.size || !this.sessionId) {
+				return;
+			}
+			const full = choice.action === 'full';
+			if (full !== this.fullAccess) {
+				const previous = this.fullAccess;
+				this.rpc = undefined;
+				this.attached = false;
+				this.options = new AgyOptions();
+				rpc.close();
+				this.fullAccess = full;
+				try {
+					rpc = await this.attach();
+				} catch (error) {
+					this.fullAccess = previous;
+					throw error;
+				}
+			}
+			if (choice.action === 'option' && !this.closed) {
+				await this.options.apply('mode', choice.value, this.sessionId, rpc);
+			}
+			if (!this.closed) {
+				this.gui.drafts.savePanelPermission('agy', this.chat,
+					choice.action === 'full' ? { action: 'full' } : { action: 'option', value: choice.value });
+				await this.gui.rememberPermission(choice);
+			}
+		} finally {
+			this.choosingPermission = false;
+			if (!this.closed) {
+				void this.panel.webview.postMessage({ type: 'permissionsDone' });
 			}
 		}
-		if (choice.action === 'option' && !this.closed) {
-			await this.options.apply('mode', choice.value, this.sessionId, rpc);
-		}
-		if (!this.closed) {
+	}
+
+	private async choosePendingPermissions(): Promise<void> {
+		this.choosingPermission = true;
+		try {
+			const token = this.cancellation.token;
+			const full = this.pendingPermission ? this.pendingPermission.action === 'full' : this.fullAccess;
+			const currentMode = this.pendingPermission?.action === 'option' ? this.pendingPermission.value : undefined;
+			const choice = await this.options.pick('mode', token, full, currentMode);
+			if (!choice || this.closed) {
+				return;
+			}
+			this.pendingPermission = choice;
 			this.gui.drafts.savePanelPermission('agy', this.chat,
 				choice.action === 'full' ? { action: 'full' } : { action: 'option', value: choice.value });
 			await this.gui.rememberPermission(choice);
+		} catch (error) {
+			if (!this.closed) {
+				this.error = this.gui.report(error);
+			}
+		} finally {
+			this.choosingPermission = false;
+			if (!this.closed) {
+				void this.panel.webview.postMessage({ type: 'permissionsDone' });
+				this.schedule();
+				this.drainQueue();
+			}
+		}
+	}
+
+	private stageModelOption(category: 'model' | 'thought_level', value: string): void {
+		if (!this.options.offers(category, value)) {
+			return;
+		}
+		if (category === 'model') {
+			this.pendingModel = value;
+		} else {
+			this.pendingEffort = value;
+		}
+		const model = this.pendingModel ?? this.options.current('model') ?? this.selectedModel?.model;
+		if (model) {
+			const selection = { model, effort: this.pendingEffort ?? this.options.current('thought_level') ?? this.selectedModel?.effort };
+			this.selectedModel = selection;
+			this.gui.drafts.saveModel('agy', this.chat, selection);
+			void this.gui.rememberModel(selection).then(undefined, error => this.gui.report(error));
+		}
+		this.schedule();
+	}
+
+	private hasPendingSettings(): boolean {
+		return this.pendingPermission !== undefined || this.pendingModel !== undefined || this.pendingEffort !== undefined;
+	}
+
+	private async flushPendingSettings(): Promise<void> {
+		if (this.closed || !this.hasPendingSettings()) {
+			return;
+		}
+		const permission = this.pendingPermission;
+		const model = this.pendingModel;
+		const effort = this.pendingEffort;
+		this.pendingPermission = undefined;
+		this.pendingModel = undefined;
+		this.pendingEffort = undefined;
+
+		let rpc = await this.attach();
+		if (this.closed || !this.sessionId) {
+			return;
+		}
+
+		if (permission) {
+			const full = permission.action === 'full';
+			if (full !== this.fullAccess) {
+				const previous = this.fullAccess;
+				this.rpc = undefined;
+				this.attached = false;
+				this.options = new AgyOptions();
+				rpc.close();
+				this.fullAccess = full;
+				try {
+					rpc = await this.attach();
+				} catch (error) {
+					this.fullAccess = previous;
+					throw error;
+				}
+			}
+			if (permission.action === 'option' && this.sessionId && !this.closed) {
+				await this.options.apply('mode', permission.value, this.sessionId, rpc);
+			}
+			if (!this.closed) {
+				this.gui.drafts.savePanelPermission('agy', this.chat,
+					permission.action === 'full' ? { action: 'full' } : { action: 'option', value: permission.value });
+				await this.gui.rememberPermission(permission);
+			}
+		}
+
+		if ((model !== undefined || effort !== undefined) && this.sessionId && !this.closed) {
+			this.applyingModel = true;
+			this.schedule();
+			try {
+				if (model !== undefined && this.options.offers('model', model)) {
+					await this.options.apply('model', model, this.sessionId, rpc);
+				}
+				if (effort !== undefined && this.options.offers('thought_level', effort)) {
+					await this.options.apply('thought_level', effort, this.sessionId, rpc);
+				}
+				const currentModel = this.options.current('model');
+				if (currentModel && !this.closed) {
+					const selection = { model: currentModel, effort: this.options.current('thought_level') };
+					this.selectedModel = selection;
+					this.gui.drafts.saveModel('agy', this.chat, selection);
+					await this.gui.rememberModel(selection);
+				}
+			} finally {
+				this.applyingModel = false;
+				this.schedule();
+			}
 		}
 	}
 
@@ -819,7 +983,11 @@ class AgySession {
 	}
 
 	private drainQueue(): void {
-		if (this.closed || this.busy || this.approvals.size) {
+		if (this.closed || this.busy || this.choosingPermission || this.approvals.size) {
+			return;
+		}
+		if (!this.error && this.hasPendingSettings()) {
+			this.run(() => this.flushPendingSettings());
 			return;
 		}
 		const item = this.queue.next();
@@ -856,29 +1024,49 @@ class AgySession {
 
 	private async prompt(item: AgyPrompt, draft: boolean): Promise<void> {
 		await this.verifyDirectory();
-		const rpc = await this.attach();
+		let rpc = await this.attach();
 		if (this.closed) {
 			return;
+		}
+		if (this.hasPendingSettings()) {
+			await this.flushPendingSettings();
+			if (this.closed) {
+				return;
+			}
+			rpc = await this.attach();
+			if (this.closed) {
+				return;
+			}
 		}
 		if (item.input.images.length && !this.canImages) {
 			throw new Error('This Antigravity session does not accept images.');
 		}
 		this.prompting = true;
-		this.turnSequence++;
+		const turnId = 'prompt:' + ++this.turnSequence;
+		this.activeTurn = turnId;
+		this.activity.start(turnId);
 		this.draftPrompt = draft ? item : undefined;
 		this.renderedDraftPrompt = false;
 		this.chunk = undefined;
 		this.schedule();
+		let outcome = 'failed';
 		try {
 			const text = withFileReferences(item.text, item.input.files);
 			const response = record(await rpc.request('session/prompt', {
 				sessionId: this.sessionId, prompt: [...(text ? [{ type: 'text', text }] : []), ...item.input.images.map(acpImageInput)],
 			}, null));
-			if (!string(response?.stopReason)) {
+			const stopReason = string(response?.stopReason);
+			if (!stopReason) {
 				throw new Error('Antigravity returned an invalid prompt response.');
 			}
+			outcome = stopReason === 'cancelled' ? 'interrupted' : 'completed';
 			this.acknowledgeDraftPrompt(false);
+			if (!this.closed && !this.stopping && stopReason !== 'cancelled' && !this.queue.hasReady()) {
+				this.gui.notify('completed');
+			}
 		} finally {
+			this.activity.finish(turnId, this.stopping ? 'interrupted' : outcome);
+			this.activeTurn = undefined;
 			this.prompting = false;
 			this.draftPrompt = undefined;
 			this.renderedDraftPrompt = false;
@@ -888,6 +1076,7 @@ class AgySession {
 				this.cancelApprovals(rpc);
 			}
 		}
+		await this.flushPendingSettings();
 	}
 
 	private cancelApprovals(rpc: StdioRpc): void {
@@ -928,7 +1117,15 @@ class AgySession {
 			return;
 		}
 		this.options.update(update);
+		if (this.loadingSession && kind === 'user_message_chunk' && (!this.replayTurn || this.replayHasResponse)) {
+			if (this.replayTurn) {
+				this.activity.load(this.replayTurn, 'completed');
+			}
+			this.replayTurn = 'replay:' + ++this.turnSequence;
+			this.replayHasResponse = false;
+		}
 		if (kind === 'plan' || kind === 'tool_call' || kind === 'tool_call_update' || kind === 'agent_message_chunk' || kind === 'agent_thought_chunk') {
+			this.replayHasResponse = true;
 			this.acknowledgeDraftPrompt(false);
 		}
 		switch (kind) {
@@ -998,8 +1195,9 @@ class AgySession {
 					}).filter(Boolean).join('\n').slice(0, 24000) : undefined;
 					this.upsert({
 						id: rowId, label: 'Tool', folded: true,
+						activityKind: string(update.kind) ?? previous?.activityKind,
 						text: string(update.title) ?? previous?.text ?? 'Tool call',
-						status: string(update.status) ?? previous?.status,
+						status: string(update.status) ?? previous?.status ?? (kind === 'tool_call' ? 'pending' : undefined),
 						detail: detail ?? previous?.detail, hasDiff: this.snapshots.has(rowId),
 					});
 				}
@@ -1023,6 +1221,7 @@ class AgySession {
 
 	private upsert(row: Row): void {
 		const previous = this.rows.get(row.id);
+		row.turnId = previous?.turnId ?? this.activeTurn ?? (this.loadingSession ? this.replayTurn : undefined);
 		if (previous) {
 			this.changed.delete(previous);
 		}
@@ -1057,6 +1256,9 @@ class AgySession {
 		this.approvals.set(key, {
 			id, view: { key, title: 'Antigravity requests permission', detail, decisions },
 		});
+		if (!this.closed && !this.loadingSession) {
+			this.gui.notify(string(call?.kind) === 'question' ? 'question' : 'approval');
+		}
 		this.schedule();
 	}
 
@@ -1092,25 +1294,44 @@ class AgySession {
 		const rows = [...(reset ? this.rows.values() : this.changed)];
 		this.reset = false;
 		this.changed.clear();
-		const model = this.options.label('model');
+		const pendingModelOption = this.pendingModel
+			? this.options.pickerOptions('model').find(item => item.value === this.pendingModel)
+				?? { value: this.pendingModel, label: this.pendingModel }
+			: undefined;
+		const pendingEffortOption = this.pendingEffort
+			? this.options.pickerOptions('thought_level').find(item => item.value === this.pendingEffort)
+				?? { value: this.pendingEffort, label: formatEffortLabel(this.pendingEffort) }
+			: undefined;
+		const shownModel = pendingModelOption
+			?? this.options.selected('model')
+			?? (!this.attached && this.selectedModel?.model ? { value: this.selectedModel.model, label: this.selectedModel.model } : undefined);
+		const shownEffort = pendingEffortOption
+			?? this.options.selected('thought_level')
+			?? (!this.attached && this.selectedModel?.effort ? { value: this.selectedModel.effort, label: formatEffortLabel(this.selectedModel.effort) } : undefined);
+		const pendingPermission = this.pendingPermission;
+		const permission = pendingPermission
+			? (pendingPermission.action === 'full'
+				? 'Full access'
+				: this.options.pickerOptions('mode').find(item => item.value === pendingPermission.value)?.label ?? pendingPermission.value)
+			: (this.fullAccess ? 'Full access' : this.options.label('mode'));
 		const modelPicker: ModelPickerState = {
 			loading: this.prewarming || (!this.attached && this.busy),
 			busy: this.applyingModel,
-			model: this.options.selected('model')
-				?? (!this.attached && this.selectedModel?.model ? { value: this.selectedModel.model, label: this.selectedModel.model } : undefined),
-			effort: this.options.selected('thought_level')
-				?? (!this.attached && this.selectedModel?.effort ? { value: this.selectedModel.effort, label: formatEffortLabel(this.selectedModel.effort) } : undefined),
+			model: shownModel,
+			effort: shownEffort,
 			models: this.options.pickerOptions('model'),
 			efforts: this.options.pickerOptions('thought_level'),
 			effortLabel: 'Thinking level',
 		};
 		void this.panel.webview.postMessage({
 			type: 'update', reset, chat: this.chat, draft: reset ? this.draftText : undefined, draftImages: reset ? this.draftImages : undefined, rows, sent: this.sent, queue: this.queue.view(), attachments: [...this.references], approvals: [...this.approvals.values()].map(approval => approval.view),
+			turns: this.activity.drain(reset), activeTurn: this.activeTurn,
 			state: {
-				model: model ? { model, effort: this.options.label('thought_level') } : this.attached ? undefined : this.selectedModel,
+				model: shownModel ? { model: shownModel.label, effort: shownEffort?.label } : this.attached ? undefined : this.selectedModel,
 				modelPicker,
-				permission: this.fullAccess ? 'Full access' : this.options.label('mode'),
+				permission,
 				status: this.status(), preparing: this.prewarming,
+				waitingApproval: this.approvals.size > 0,
 				busy: this.busy || this.approvals.size > 0, canStop: this.prompting && !this.stopping, chatName: this.chatName, usage: this.usage,
 				canQueue: this.prompting && !this.stopping, canImages: this.canImages !== false, error: this.error,
 			},
