@@ -2,7 +2,7 @@
 	"name": "worktree-sidebar",
 	"displayName": "Worktrees",
 	"description": "Browse and manage local Git worktrees in one VS Code window.",
-	"version": "0.4.1",
+	"version": "1.0.0",
 	"publisher": "cl1107",
 	"icon": "assets/icons/extension-icon.png",
 	"license": "MIT",
@@ -17,7 +17,10 @@
 		"SCM Providers"
 	],
 	"main": "./out/extension.js",
-	"activationEvents": ["onWebviewPanel:worktreeSidebar.codexGui", "onWebviewPanel:worktreeSidebar.agyGui"],
+	"activationEvents": [
+		"onWebviewPanel:worktreeSidebar.codexGui",
+		"onWebviewPanel:worktreeSidebar.agyGui"
+	],
 	"extensionKind": [
 		"workspace"
 	],
@@ -30,16 +33,25 @@
 		}
 	},
 	"scripts": {
-		"build": "tsc -p .",
-		"test": "npm run build && node --test test/*.test.cjs",
+		"build": "npm run build:ext && npm run build:webview",
+		"build:ext": "tsc -p .",
+		"build:webview": "vite build",
+		"typecheck:webview": "tsc -p webview/tsconfig.json --noEmit",
+		"test": "npm run build && npm run typecheck:webview && node --test test/*.test.cjs",
 		"vscode:prepublish": "npm run build",
 		"package": "vsce package --githubBranch master"
 	},
 	"devDependencies": {
+		"@solidjs/vite-plugin": "^3.0.1",
+		"@solidjs/web": "^2.0.4",
+		"@types/markdown-it": "^14.2.0",
 		"@types/node": "^22.0.0",
 		"@types/vscode": "~1.95.0",
 		"@vscode/vsce": "^4.1.1",
-		"typescript": "7.1.0-beta"
+		"markdown-it": "14.3.3",
+		"solid-js": "^2.0.4",
+		"typescript": "7.1.0-beta",
+		"vite": "^8.4.1"
 	},
 	"contributes": {
 		"viewsContainers": {
@@ -564,8 +576,5 @@
 				}
 			}
 		}
-	},
-	"dependencies": {
-		"markdown-it": "14.3.3"
 	}
 }

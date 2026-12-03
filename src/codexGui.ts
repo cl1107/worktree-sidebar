@@ -4,7 +4,7 @@ import { realpath, stat } from 'node:fs/promises';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as vscode from 'vscode';
-import { agentEditorHtml, markdownAssets, openTranscriptLink } from './agentEditor';
+import { agentEditorHtml, openTranscriptLink } from './agentEditor';
 import { agentIcon } from './agentIcons';
 import {
 	chooseCodexPermission, codexLaunchPermission, CodexPermission, codexPermissionLabel, CodexSkill, codexTurnPermission,
@@ -59,7 +59,6 @@ export class CodexGui implements vscode.Disposable {
 	private readonly servers = new Map<string, Server>();
 	private readonly icon: ReturnType<typeof agentIcon>;
 	private readonly media: vscode.Uri;
-	private readonly markdown: vscode.Uri;
 
 	constructor(
 		extension: vscode.Uri,
@@ -74,7 +73,6 @@ export class CodexGui implements vscode.Disposable {
 	) {
 		this.icon = agentIcon(extension, 'codex');
 		this.media = vscode.Uri.joinPath(extension, 'media');
-		this.markdown = markdownAssets(extension);
 	}
 
 	notify(event: NotificationSoundEvent): void {
@@ -143,10 +141,11 @@ export class CodexGui implements vscode.Disposable {
 		const number = 1 + Math.max(0, ...[...this.sessions].filter(session => session.cwd === cwd).map(session => session.number));
 		const panel = restored ?? vscode.window.createWebviewPanel('worktreeSidebar.codexGui', `Codex · ${branch} #${number}`, vscode.ViewColumn.Active, {
 			enableScripts: true,
-			localResourceRoots: [this.media, this.markdown],
+			retainContextWhenHidden: true,
+			localResourceRoots: [this.media],
 		});
 		panel.iconPath = this.icon;
-		panel.webview.options = { enableScripts: true, localResourceRoots: [this.media, this.markdown] };
+		panel.webview.options = { enableScripts: true, localResourceRoots: [this.media] };
 		const saved = restored
 			? this.drafts.panelPermission('codex', chat)
 			: threadId ? undefined : this.globalState.get(permissionPreference);
@@ -159,7 +158,7 @@ export class CodexGui implements vscode.Disposable {
 		}
 		this.drafts.savePanelPermission('codex', chat, permission);
 		this.sessions.add(session);
-		panel.webview.html = agentEditorHtml(panel.webview, this.media, this.markdown, branch, cwd, { agent: 'Codex', files: true, model: true });
+		panel.webview.html = agentEditorHtml(panel.webview, this.media, branch, cwd, { agent: 'Codex', files: true, model: true });
 		this.onChange();
 		return session;
 	}
@@ -387,6 +386,7 @@ class CodexSession {
 	closed = false;
 	focused = performance.now();
 	private ready = false;
+	private pendingFlush = false;
 	private flushTimer?: NodeJS.Timeout;
 	private operation?: Promise<void>;
 	private turn?: string;
@@ -438,8 +438,8 @@ class CodexSession {
 			if (panel.active) {
 				this.focused = performance.now();
 			}
-			if (!panel.visible) {
-				this.ready = false;
+			if (panel.visible !== false && this.ready && this.pendingFlush && !this.closed) {
+				this.flushNow();
 			}
 		});
 		panel.webview.onDidReceiveMessage((value: unknown) => this.receive(value));
@@ -462,7 +462,7 @@ class CodexSession {
 			}
 		}
 		this.saveDraft();
-		this.schedule();
+		this.flushNow();
 	}
 
 	private async drop(values: unknown[]): Promise<void> {
@@ -665,7 +665,7 @@ class CodexSession {
 				if (typeof input.relative === 'string' && this.attachments.delete(input.relative)) {
 					this.attachmentsChanged = true;
 					this.saveDraft();
-					this.schedule();
+					this.flushNow();
 				}
 				break;
 			case 'newChat':
@@ -757,7 +757,7 @@ class CodexSession {
 					if (input.action === 'retry') {
 						this.error = undefined;
 					}
-					this.schedule();
+					this.flushNow();
 					this.drainQueue();
 				}
 				break;
@@ -775,7 +775,7 @@ class CodexSession {
 					} else {
 						this.error = 'The message could not be queued. Remove a queued message or image and try again.';
 					}
-					this.schedule();
+					this.flushNow();
 				} else if (this.turn && input.steer === true) {
 					const expectedTurnId = this.turn;
 					this.run(async () => {
@@ -803,9 +803,9 @@ class CodexSession {
 						this.error = this.gui.report(error);
 					}).finally(() => {
 						this.interrupting = false;
-						this.schedule();
+						this.flushNow();
 					});
-					this.schedule();
+					this.flushNow();
 				}
 				break;
 			case 'permissions':
@@ -841,7 +841,7 @@ class CodexSession {
 					this.selectedModel = selection;
 					this.gui.drafts.saveModel('codex', this.chat, selection);
 					void this.gui.rememberModel(selection).then(undefined, error => this.gui.report(error));
-					this.schedule();
+					this.flushNow();
 				}
 				break;
 			}
@@ -855,7 +855,7 @@ class CodexSession {
 					this.selectedModel = selection;
 					this.gui.drafts.saveModel('codex', this.chat, selection);
 					void this.gui.rememberModel(selection).then(undefined, error => this.gui.report(error));
-					this.schedule();
+					this.flushNow();
 				}
 				break;
 			}
@@ -1131,10 +1131,10 @@ class CodexSession {
 			this.error = this.gui.report(error);
 		}).finally(() => {
 			this.operation = undefined;
-			this.schedule();
+			this.flushNow();
 			this.drainQueue();
 		});
-		this.schedule();
+		this.flushNow();
 	}
 
 	event(event: ServerEvent): void {
@@ -1246,7 +1246,7 @@ class CodexSession {
 		}
 		this.pending.delete(request.view.key);
 		this.approvalsChanged = true;
-		this.schedule();
+		this.flushNow();
 		if (request.event.method === 'item/tool/requestUserInput') {
 			const answers = decision === 'answer' ? await this.ask(request.event.params.questions) : {};
 			if (!this.closed && this.server === server) {
@@ -1306,16 +1306,44 @@ class CodexSession {
 		this.schedule();
 	}
 
+	private flushNow(): void {
+		if (!this.ready || this.closed) {
+			return;
+		}
+		if (this.panel.visible === false) {
+			this.pendingFlush = true;
+			return;
+		}
+		if (this.flushTimer) {
+			clearTimeout(this.flushTimer);
+			this.flushTimer = undefined;
+		}
+		this.pendingFlush = false;
+		this.publish(false);
+	}
+
 	private schedule(): void {
-		if (!this.ready || this.closed || this.flushTimer) {
+		if (!this.ready || this.closed) {
+			return;
+		}
+		if (this.panel.visible === false) {
+			this.pendingFlush = true;
+			return;
+		}
+		if (this.flushTimer) {
 			return;
 		}
 		this.flushTimer = setTimeout(() => {
 			this.flushTimer = undefined;
 			if (this.ready && !this.closed) {
+				if (this.panel.visible === false) {
+					this.pendingFlush = true;
+					return;
+				}
+				this.pendingFlush = false;
 				this.publish(false);
 			}
-		}, 32);
+		}, 16);
 	}
 
 	private publish(reset: boolean): void {

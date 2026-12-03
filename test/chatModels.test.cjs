@@ -472,3 +472,95 @@ test('Antigravity stages model, effort, and permission changes during a turn and
 		vscode.window.showQuickPick = originalQuickPick;
 	}
 });
+
+test('Antigravity streams incremental deltas after the initial row is published', async () => {
+	const log = { error: assert.fail };
+	const posted = [];
+	const originalCreate = vscode.window.createWebviewPanel;
+	vscode.window.createWebviewPanel = () => ({
+		visible: true,
+		onDidDispose() {}, onDidChangeViewState() {},
+		webview: {
+			asWebviewUri: uri => uri,
+			onDidReceiveMessage() {},
+			async postMessage(message) { posted.push(message); },
+		},
+	});
+	try {
+		const gui = new AgyGui({}, 'test', log, () => {}, store(), new ChatDrafts(store(), log), {});
+		gui.create('/tree', 'main', 'agy', 'sess-delta');
+		const [session] = gui.sessions;
+		const rpc = { request: async () => ({}), reply() {} };
+		session.rpc = rpc;
+		session.attached = true;
+		session.ready = true;
+		session.reset = false;
+
+		session.event(rpc, {
+			method: 'session/update',
+			params: { sessionId: 'sess-delta', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Hello ' } } },
+		});
+		session.publish(false);
+		const first = posted.at(-1);
+		assert.equal(first.rows.length, 1);
+		assert.equal(first.rows[0].text, 'Hello ');
+		assert.equal(first.deltas, undefined);
+
+		session.event(rpc, {
+			method: 'session/update',
+			params: { sessionId: 'sess-delta', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'world!' } } },
+		});
+		session.publish(false);
+		const second = posted.at(-1);
+		assert.equal(second.rows.length, 0);
+		assert.deepEqual(second.deltas, [{ id: first.rows[0].id, text: 'world!' }]);
+		assert.equal(session.rows.get(first.rows[0].id).text, 'Hello world!');
+	} finally {
+		vscode.window.createWebviewPanel = originalCreate;
+	}
+});
+
+test('Codex and Antigravity retain webview context when hidden and flush deferred updates on reveal', () => {
+	const log = { error: assert.fail };
+	const createdOptions = [];
+	const posted = [];
+	let viewStateHandler;
+	const panel = {
+		visible: true,
+		active: true,
+		onDidDispose() {},
+		onDidChangeViewState(handler) { viewStateHandler = handler; },
+		webview: {
+			asWebviewUri: uri => uri,
+			onDidReceiveMessage() {},
+			async postMessage(message) { posted.push(message); },
+		},
+	};
+	const originalCreate = vscode.window.createWebviewPanel;
+	vscode.window.createWebviewPanel = (_type, _title, _column, options) => {
+		createdOptions.push(options);
+		return panel;
+	};
+	try {
+		const codex = new CodexGui({}, 'test', log, () => {}, () => undefined, store(), new ChatDrafts(store(), log), {});
+		const session = codex.create('/tree', 'main', 'codex');
+		assert.equal(createdOptions.at(-1).retainContextWhenHidden, true);
+
+		session.ready = true;
+		panel.visible = false;
+		viewStateHandler();
+		session.receive({ type: 'selectModel', model: 'gpt-5.4' });
+		assert.equal(posted.length, 0);
+
+		panel.visible = true;
+		viewStateHandler();
+		assert.equal(posted.length, 1);
+		assert.equal(posted[0].type, 'update');
+
+		const agy = new AgyGui({}, 'test', log, () => {}, store(), new ChatDrafts(store(), log), {});
+		agy.create('/tree', 'main', 'agy');
+		assert.equal(createdOptions.at(-1).retainContextWhenHidden, true);
+	} finally {
+		vscode.window.createWebviewPanel = originalCreate;
+	}
+});

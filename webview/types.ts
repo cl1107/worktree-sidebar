@@ -1,0 +1,221 @@
+export type ChatIdentity = {
+	cwd: string;
+	nativeId?: string;
+	draftId?: string;
+};
+
+export type DraftImage = {
+	id: string;
+	name: string;
+	mimeType: 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp';
+	data: string;
+};
+
+export type Row = {
+	id: string;
+	label: string;
+	text: string;
+	detail?: string;
+	folded?: boolean;
+	status?: string;
+	turnId?: string;
+	hasDiff?: boolean;
+	images?: string[];
+	phase?: string;
+	activityKind?: string;
+};
+
+export type Delta = {
+	id: string;
+	text?: string;
+	detail?: string;
+};
+
+export type TurnActivity = {
+	id: string;
+	status: string;
+	startedAt?: number;
+	durationMs?: number;
+};
+
+export type PickerOption = {
+	value: string;
+	label: string;
+	description?: string;
+	default?: boolean;
+};
+
+export type ModelPickerState = {
+	loading: boolean;
+	busy: boolean;
+	model?: { value: string; label: string };
+	effort?: { value: string; label: string };
+	models: PickerOption[];
+	efforts: PickerOption[];
+	effortLabel?: string;
+};
+
+export type ContextUsage = {
+	used: number;
+	limit: number;
+};
+
+export type ChatState = {
+	status: string;
+	waitingApproval?: boolean;
+	preparing?: boolean;
+	busy: boolean;
+	canStop?: boolean;
+	chatName?: string;
+	usage?: ContextUsage;
+	canQueue?: boolean;
+	canSteer?: boolean;
+	model?: { model?: string; effort?: string };
+	modelPicker?: ModelPickerState;
+	permission?: string;
+	canImages?: boolean;
+	canFork?: boolean;
+	hasOlder?: boolean;
+	error?: string;
+};
+
+export type QueuedItem = {
+	id: string;
+	text: string;
+	failed?: boolean;
+};
+
+export type ApprovalDecision = {
+	id: string;
+	label: string;
+};
+
+export type ApprovalRequest = {
+	key: string;
+	title: string;
+	detail?: string;
+	decisions: ApprovalDecision[];
+};
+
+export type CompletionKind = 'file' | 'symbol' | 'directory' | 'skill' | 'command';
+
+export type CompletionItem = {
+	kind: CompletionKind;
+	id: string;
+	label: string;
+	detail?: string;
+};
+
+export type HostMessage =
+	| {
+		type: 'update';
+		reset?: boolean;
+		chat?: ChatIdentity;
+		draft?: string;
+		draftImages?: DraftImage[];
+		approvals?: ApprovalRequest[];
+		attachments?: string[];
+		sent?: string;
+		queue?: QueuedItem[];
+		rows?: Row[];
+		turns?: TurnActivity[];
+		activeTurn?: string;
+		deltas?: Delta[];
+		older?: Row[];
+		state?: ChatState;
+	}
+	| {
+		type: 'completionResults';
+		request: string;
+		items?: CompletionItem[];
+		error?: string;
+	}
+	| {
+		type: 'completionSelected';
+		request: string;
+		inserted?: string;
+	}
+	| {
+		type: 'chatImage';
+		request: string;
+		src?: string;
+	}
+	| {
+		type: 'permissionsDone';
+	};
+
+export type WebviewMessage =
+	| { type: 'ready' }
+	| { type: 'draft'; text: string }
+	| { type: 'draftImages'; images: DraftImage[] }
+	| { type: 'send'; text: string; submission: string; steer: boolean; images: DraftImage[] }
+	| { type: 'stop' }
+	| { type: 'newChat' }
+	| { type: 'history' }
+	| { type: 'older' }
+	| { type: 'chatActions' }
+	| { type: 'permissions' }
+	| { type: 'loadModels' }
+	| { type: 'selectModel'; model: string }
+	| { type: 'selectEffort'; effort: string }
+	| { type: 'approve'; key: string; decision: string }
+	| { type: 'queue'; action: 'editStart' | 'editCancel' | 'edit' | 'up' | 'down' | 'remove' | 'retry'; id: string; text?: string }
+	| { type: 'removeFile'; relative: string }
+	| { type: 'dropFiles'; uris: string[] }
+	| { type: 'copyResponse'; text: string }
+	| { type: 'openLink'; href: string }
+	| { type: 'openDiff'; id: string }
+	| { type: 'rowFork'; id: string }
+	| { type: 'rowRewind'; id: string }
+	| { type: 'completionSearch'; request: string; kind: 'reference' | 'skill'; query: string }
+	| { type: 'completionSelect'; request: string; kind: CompletionKind; id: string }
+	| { type: 'readChatImage'; request: string; source: string };
+
+export type PersistedWebviewState = {
+	draft?: string;
+	chat?: ChatIdentity;
+	pending?: {
+		id: string;
+		revised: boolean;
+		images?: string[];
+	};
+};
+
+export type VsCodeApi = {
+	postMessage(message: WebviewMessage): void;
+	getState(): PersistedWebviewState | undefined;
+	setState(state: PersistedWebviewState): void;
+};
+
+export type BootConfig = {
+	agent: string;
+	branch: string;
+	cwd: string;
+	files: boolean;
+	model: boolean;
+};
+
+export type StatusTone = '' | 'error' | 'running' | 'done' | 'neutral';
+export type EffortTier = '' | 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'max';
+
+export type EntryRecord = {
+	id: string;
+	label: string;
+	text: string;
+	detail: string;
+	folded: boolean;
+	status: string;
+	turnId: string;
+	hasDiff: boolean;
+	images: string[];
+	phase: string;
+	activityKind: string;
+	optimistic?: boolean;
+};
+
+export type TurnRecord = {
+	id: string;
+	entryIds: string[];
+	activity?: TurnActivity;
+	optimistic?: boolean;
+};

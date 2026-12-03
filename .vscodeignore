@@ -1,7 +1,11 @@
 src/**
+webview/**
 test/**
 tsconfig.json
+vite.config.mts
 package-lock.json
+pnpm-lock.yaml
+pnpm-workspace.yaml
 .gitignore
 .github/**
 *.vsix

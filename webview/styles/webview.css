@@ -68,6 +68,10 @@ body {
 	scrollbar-color: var(--vscode-scrollbarSlider-background, color-mix(in srgb, var(--fg) 22%, transparent)) transparent;
 }
 
+#app {
+	display: contents;
+}
+
 button, textarea, input {
 	font: inherit;
 	color: inherit;
@@ -321,8 +325,13 @@ button.primary:hover:not(:disabled) {
 }
 
 /* Transcript Entries */
+.chat-turn {
+	contain: layout style;
+}
+
 .entry {
 	min-width: 0;
+	contain: layout style;
 }
 
 .user {
@@ -538,11 +547,13 @@ button.primary:hover:not(:disabled) {
 	white-space: normal;
 }
 
-.markdown > :first-child {
+.markdown > :first-child,
+.markdown > .md-block:first-child > :first-child {
 	margin-top: 0;
 }
 
-.markdown > :last-child {
+.markdown > :last-child,
+.markdown > .md-block:last-child > :last-child {
 	margin-bottom: 0;
 }
 
@@ -1478,4 +1489,216 @@ button.attachment-remove {
 		animation-iteration-count: 1 !important;
 		transition-duration: 0.01ms !important;
 	}
+}
+.chat-completion-anchor {
+	position: relative;
+}
+
+.chat-completion {
+	position: absolute;
+	z-index: 25;
+	inset-inline: 0;
+	bottom: calc(100% + 8px);
+	display: grid;
+	max-height: min(42vh, 20rem);
+	grid-template-rows: auto minmax(0, 1fr) auto;
+	border: 1px solid var(--border-default, var(--separator));
+	border-radius: var(--radius-md, 12px);
+	background-color: var(--bg, var(--vscode-editor-background));
+	background-image: linear-gradient(
+		var(--surface-elevated, var(--vscode-quickInput-background, var(--surface))),
+		var(--surface-elevated, var(--vscode-quickInput-background, var(--surface)))
+	);
+	color: var(--surface-elevated-fg, var(--vscode-quickInput-foreground, var(--vscode-foreground)));
+	box-shadow: var(--shadow-popover, 0 8px 24px rgb(0 0 0 / 0.25));
+	overflow: hidden;
+	transform-origin: bottom center;
+	animation: menu-in 130ms var(--ease, ease-out) both;
+}
+
+.chat-completion[hidden], .chat-completion-list[hidden], .chat-completion-status[hidden] {
+	display: none;
+}
+
+.chat-completion-title {
+	padding: 8px 12px 6px;
+	border-bottom: 1px solid var(--border-subtle, var(--separator));
+	font-size: 0.82em;
+	font-weight: 500;
+	color: var(--muted, var(--vscode-descriptionForeground));
+}
+
+.chat-completion-list {
+	overflow-y: auto;
+	padding: 4px;
+}
+
+.chat-completion-item {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	min-width: 0;
+	min-height: 30px;
+	padding: 4px 8px;
+	border-radius: var(--radius-xs, 6px);
+	cursor: pointer;
+	transition: background-color 100ms ease-out;
+}
+
+.chat-completion-item[aria-selected="true"] {
+	background: var(--surface-hover, var(--vscode-quickInputList-focusBackground, var(--vscode-list-activeSelectionBackground)));
+	color: var(--fg, var(--vscode-quickInputList-focusForeground, var(--vscode-list-activeSelectionForeground)));
+}
+
+.chat-completion-icon {
+	flex: 0 0 1.1em;
+	text-align: center;
+	font-size: 0.95em;
+	color: var(--vscode-symbolIcon-fileForeground, var(--muted));
+}
+
+.chat-completion-label, .chat-completion-detail {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.chat-completion-label {
+	flex: 0 1 auto;
+	font-weight: 500;
+}
+
+.chat-completion-detail {
+	flex: 1 1 35%;
+	font-family: var(--vscode-editor-font-family), monospace;
+	font-size: 0.86em;
+	color: var(--muted);
+}
+
+.chat-completion-status {
+	padding: 8px 12px 10px;
+	color: var(--muted, var(--vscode-descriptionForeground));
+	font-size: 0.88em;
+}
+#chat-images {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 6px;
+	list-style: none;
+	margin: 0 0 6px;
+	padding: 2px 2px 0;
+}
+
+.chat-image-attachment {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	max-width: 13rem;
+	padding: 3px 4px 3px 4px;
+	border: 1px solid var(--border-subtle, var(--separator));
+	border-radius: var(--radius-sm, 8px);
+	background: var(--surface);
+}
+
+.chat-image-attachment img {
+	width: 30px;
+	height: 30px;
+	flex: none;
+	object-fit: cover;
+	border-radius: 5px;
+}
+
+.chat-image-name {
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	font-size: 0.86em;
+	color: var(--fg-secondary);
+}
+
+.chat-image-attachment button {
+	width: 22px;
+	min-width: 22px;
+	height: 22px;
+	min-height: 22px;
+	padding: 0;
+	border: 0;
+	border-radius: 5px;
+	background: transparent;
+	color: var(--muted);
+}
+
+.chat-image-attachment button:hover:not(:disabled) {
+	background: var(--surface-hover);
+	color: var(--fg);
+}
+
+#chat-image-error {
+	margin: 2px 4px 6px;
+	color: var(--danger, var(--vscode-errorForeground));
+	font-size: 0.88em;
+	overflow-wrap: anywhere;
+}
+
+.chat-transcript-image {
+	display: block;
+	max-width: 100%;
+	max-height: 26rem;
+	object-fit: contain;
+	border-radius: var(--radius-sm, 8px);
+}
+
+button.chat-image-thumbnail {
+	max-width: 100%;
+	min-height: 0;
+	padding: 0;
+	border: 0;
+	border-radius: var(--radius-sm, 8px);
+	background: transparent;
+	cursor: zoom-in;
+}
+
+button.chat-image-thumbnail:hover:not(:disabled) {
+	background: transparent;
+	outline: 1px solid var(--focus-ring, var(--vscode-focusBorder));
+}
+
+.chat-image-thumbnail img {
+	display: block;
+}
+
+.chat-image-dialog {
+	max-width: calc(100% - 28px);
+	max-height: calc(100% - 28px);
+	padding: 10px;
+	border: 1px solid var(--border-default, var(--separator));
+	border-radius: var(--radius-md, 12px);
+	background: var(--surface-elevated, var(--vscode-editorWidget-background));
+	box-shadow: var(--shadow-popover, 0 12px 32px rgb(0 0 0 / 0.35));
+}
+
+.chat-image-dialog::backdrop {
+	background: rgb(0 0 0 / 68%);
+	backdrop-filter: blur(4px);
+	cursor: zoom-out;
+}
+
+.chat-image-dialog button {
+	display: flex;
+	width: 28px;
+	min-width: 28px;
+	height: 28px;
+	padding: 0;
+	margin: 0 0 8px auto;
+	border-radius: var(--radius-sm, 8px);
+}
+
+.chat-image-dialog img {
+	display: block;
+	max-width: calc(100vw - 48px);
+	max-height: calc(100dvh - 80px);
+	margin-inline: auto;
+	border-radius: var(--radius-xs, 6px);
+	object-fit: contain;
 }

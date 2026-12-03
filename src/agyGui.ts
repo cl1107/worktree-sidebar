@@ -8,7 +8,7 @@ import { ChatQueue, QueuedPrompt } from './chatQueue';
 import { AgyOptions, AgySettingChoice } from './agyOptions';
 import { formatEffortLabel, ModelPickerState } from './codexModel';
 import { copyResponse, withFileReferences } from './chatComposer';
-import { agentEditorHtml, markdownAssets, openTranscriptLink } from './agentEditor';
+import { agentEditorHtml, openTranscriptLink } from './agentEditor';
 import { ChatTurnActivity } from './chatTurnActivity';
 import { agentIcon } from './agentIcons';
 import { Row, string } from './codexTranscript';
@@ -32,7 +32,6 @@ export class AgyGui implements vscode.Disposable {
 	private readonly sessions = new Set<AgySession>();
 	private readonly icon: ReturnType<typeof agentIcon>;
 	private readonly media: vscode.Uri;
-	private readonly markdown: vscode.Uri;
 
 	constructor(
 		extension: vscode.Uri,
@@ -46,7 +45,6 @@ export class AgyGui implements vscode.Disposable {
 	) {
 		this.icon = agentIcon(extension, 'agy');
 		this.media = vscode.Uri.joinPath(extension, 'media');
-		this.markdown = markdownAssets(extension);
 	}
 
 	notify(event: NotificationSoundEvent): void {
@@ -93,10 +91,11 @@ export class AgyGui implements vscode.Disposable {
 		const number = 1 + Math.max(0, ...this.matching(cwd).map(session => session.number));
 		const panel = restored ?? vscode.window.createWebviewPanel('worktreeSidebar.agyGui', `Antigravity · ${branch} #${number}`, vscode.ViewColumn.Active, {
 			enableScripts: true,
-			localResourceRoots: [this.media, this.markdown],
+			retainContextWhenHidden: true,
+			localResourceRoots: [this.media],
 		});
 		panel.iconPath = this.icon;
-		panel.webview.options = { enableScripts: true, localResourceRoots: [this.media, this.markdown] };
+		panel.webview.options = { enableScripts: true, localResourceRoots: [this.media] };
 		const preference = restored
 			? this.drafts.panelPermission('agy', chat)
 			: sessionId ? undefined : this.globalState.get(permissionPreference);
@@ -113,7 +112,7 @@ export class AgyGui implements vscode.Disposable {
 		if (full || mode) {
 			this.drafts.savePanelPermission('agy', chat, full ? { action: 'full' } : { action: 'option', value: mode });
 		}
-		panel.webview.html = agentEditorHtml(panel.webview, this.media, this.markdown, branch, cwd, { agent: 'Antigravity', model: true });
+		panel.webview.html = agentEditorHtml(panel.webview, this.media, branch, cwd, { agent: 'Antigravity', model: true });
 		this.onChange();
 	}
 
@@ -161,6 +160,7 @@ class AgySession {
 	private readonly rows = new Map<string, Row>();
 	private readonly snapshots = new Map<string, FileSnapshot[]>();
 	private readonly changed = new Set<Row>();
+	private readonly deltas = new Map<string, { id: string; text?: string; detail?: string }>();
 	private readonly approvals = new Map<string, PendingApproval>();
 	private rpc?: StdioRpc;
 	private options = new AgyOptions();
@@ -174,6 +174,7 @@ class AgySession {
 	private attached = false;
 	private loadingSession = false;
 	private ready = false;
+	private pendingFlush = false;
 	private closed = false;
 	private busy = false;
 	private prompting = false;
@@ -242,8 +243,8 @@ class AgySession {
 			if (panel.active) {
 				this.focused = performance.now();
 			}
-			if (!panel.visible) {
-				this.ready = false;
+			if (panel.visible !== false && this.ready && this.pendingFlush && !this.closed) {
+				this.flushNow();
 			}
 		});
 		panel.webview.onDidReceiveMessage((value: unknown) => this.receive(value));
@@ -336,6 +337,7 @@ class AgySession {
 				this.replayHasResponse = false;
 				this.snapshots.clear();
 				this.changed.clear();
+				this.deltas.clear();
 				this.chunk = undefined;
 				this.reset = true;
 				this.loadingSession = true;
@@ -525,7 +527,7 @@ class AgySession {
 			case 'removeFile':
 				if (typeof input.relative === 'string' && this.references.delete(input.relative)) {
 					this.saveDraft();
-					this.schedule();
+					this.flushNow();
 				}
 				break;
 			case 'openLink':
@@ -660,7 +662,7 @@ class AgySession {
 					if (input.action === 'retry') {
 						this.error = undefined;
 					}
-					this.schedule();
+					this.flushNow();
 					this.drainQueue();
 				}
 				break;
@@ -679,7 +681,7 @@ class AgySession {
 					} else {
 						this.error = 'The message could not be queued. Remove a queued message or image and try again.';
 					}
-					this.schedule();
+					this.flushNow();
 				} else if (!this.approvals.size) {
 					this.run(() => this.prompt(item, true));
 				}
@@ -697,7 +699,7 @@ class AgySession {
 					} catch (error) {
 						this.error = this.gui.report(error);
 					}
-					this.schedule();
+					this.flushNow();
 				}
 				break;
 			case 'approve': {
@@ -711,7 +713,7 @@ class AgySession {
 					} catch (error) {
 						this.error = this.gui.report(error);
 					}
-					this.schedule();
+					this.flushNow();
 				}
 				break;
 			}
@@ -833,7 +835,7 @@ class AgySession {
 			this.gui.drafts.saveModel('agy', this.chat, selection);
 			void this.gui.rememberModel(selection).then(undefined, error => this.gui.report(error));
 		}
-		this.schedule();
+		this.flushNow();
 	}
 
 	private hasPendingSettings(): boolean {
@@ -951,7 +953,7 @@ class AgySession {
 		}
 		this.error = undefined;
 		this.busy = true;
-		this.schedule();
+		this.flushNow();
 		void action().catch(error => {
 			if (!this.closed) {
 				this.queue.pause();
@@ -961,7 +963,7 @@ class AgySession {
 			}
 		}).finally(() => {
 			this.busy = false;
-			this.schedule();
+			this.flushNow();
 			this.drainQueue();
 		});
 	}
@@ -1048,7 +1050,7 @@ class AgySession {
 		this.draftPrompt = draft ? item : undefined;
 		this.renderedDraftPrompt = false;
 		this.chunk = undefined;
-		this.schedule();
+		this.flushNow();
 		let outcome = 'failed';
 		try {
 			const text = withFileReferences(item.text, item.input.files);
@@ -1208,8 +1210,17 @@ class AgySession {
 
 	private appendChunk(kind: string, text: string): void {
 		if (this.chunk?.kind === kind) {
-			this.chunk.row.text += text;
-			this.changed.add(this.chunk.row);
+			const row = this.chunk.row;
+			row.text += text;
+			// Send O(1) incremental deltas once the row has been published to the webview.
+			if (!this.changed.has(row)) {
+				const existing = this.deltas.get(row.id);
+				if (existing) {
+					existing.text = (existing.text ?? '') + text;
+				} else {
+					this.deltas.set(row.id, { id: row.id, text });
+				}
+			}
 			this.schedule();
 			return;
 		}
@@ -1225,6 +1236,7 @@ class AgySession {
 		if (previous) {
 			this.changed.delete(previous);
 		}
+		this.deltas.delete(row.id);
 		this.rows.set(row.id, row);
 		this.changed.add(row);
 		this.schedule();
@@ -1262,16 +1274,44 @@ class AgySession {
 		this.schedule();
 	}
 
+	private flushNow(): void {
+		if (!this.ready || this.closed) {
+			return;
+		}
+		if (this.panel.visible === false) {
+			this.pendingFlush = true;
+			return;
+		}
+		if (this.timer) {
+			clearTimeout(this.timer);
+			this.timer = undefined;
+		}
+		this.pendingFlush = false;
+		this.publish(this.reset);
+	}
+
 	private schedule(): void {
-		if (!this.ready || this.closed || this.timer) {
+		if (!this.ready || this.closed) {
+			return;
+		}
+		if (this.panel.visible === false) {
+			this.pendingFlush = true;
+			return;
+		}
+		if (this.timer) {
 			return;
 		}
 		this.timer = setTimeout(() => {
 			this.timer = undefined;
 			if (this.ready && !this.closed) {
+				if (this.panel.visible === false) {
+					this.pendingFlush = true;
+					return;
+				}
+				this.pendingFlush = false;
 				this.publish(this.reset);
 			}
-		}, 32);
+		}, 16);
 	}
 
 	private status(): string {
@@ -1292,8 +1332,10 @@ class AgySession {
 
 	private publish(reset: boolean): void {
 		const rows = [...(reset ? this.rows.values() : this.changed)];
+		const deltas = reset ? undefined : [...this.deltas.values()];
 		this.reset = false;
 		this.changed.clear();
+		this.deltas.clear();
 		const pendingModelOption = this.pendingModel
 			? this.options.pickerOptions('model').find(item => item.value === this.pendingModel)
 				?? { value: this.pendingModel, label: this.pendingModel }
@@ -1324,7 +1366,7 @@ class AgySession {
 			effortLabel: 'Thinking level',
 		};
 		void this.panel.webview.postMessage({
-			type: 'update', reset, chat: this.chat, draft: reset ? this.draftText : undefined, draftImages: reset ? this.draftImages : undefined, rows, sent: this.sent, queue: this.queue.view(), attachments: [...this.references], approvals: [...this.approvals.values()].map(approval => approval.view),
+			type: 'update', reset, chat: this.chat, draft: reset ? this.draftText : undefined, draftImages: reset ? this.draftImages : undefined, rows, deltas: deltas?.length ? deltas : undefined, sent: this.sent, queue: this.queue.view(), attachments: [...this.references], approvals: [...this.approvals.values()].map(approval => approval.view),
 			turns: this.activity.drain(reset), activeTurn: this.activeTurn,
 			state: {
 				model: shownModel ? { model: shownModel.label, effort: shownEffort?.label } : this.attached ? undefined : this.selectedModel,
