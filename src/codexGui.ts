@@ -386,6 +386,7 @@ class CodexSession {
 	closed = false;
 	focused = performance.now();
 	private ready = false;
+	private reset = true;
 	private pendingFlush = false;
 	private flushTimer?: NodeJS.Timeout;
 	private operation?: Promise<void>;
@@ -710,7 +711,7 @@ class CodexSession {
 			case 'ready':
 				this.queue.cancelEdits();
 				this.ready = true;
-				this.publish(true);
+				this.reset = true;
 				if (this.threadId && !this.server && !this.error) {
 					this.run(async () => {
 						const server = await this.attach();
@@ -718,16 +719,19 @@ class CodexSession {
 							await this.loadHistory(server);
 						}
 					});
-				} else if (!this.threadId && !this.resolvedExecutable && !this.prewarming && !this.error) {
-					this.prewarming = true;
-					void this.connection().then(server => this.loadModelsFrom(server, false)).catch(error => {
-						if (!this.closed && !this.operation) {
-							this.error = this.gui.report(error);
-						}
-					}).finally(() => {
-						this.prewarming = false;
-						this.schedule();
-					});
+				} else {
+					if (!this.threadId && !this.resolvedExecutable && !this.prewarming && !this.error) {
+						this.prewarming = true;
+						void this.connection().then(server => this.loadModelsFrom(server, false)).catch(error => {
+							if (!this.closed && !this.operation) {
+								this.error = this.gui.report(error);
+							}
+						}).finally(() => {
+							this.prewarming = false;
+							this.schedule();
+						});
+					}
+					this.flushNow();
 				}
 				this.drainQueue();
 				break;
@@ -765,7 +769,11 @@ class CodexSession {
 				const text = string(input.text);
 				const id = string(input.submission);
 				const images = this.parseImages(input.images);
-				if (!images || text === undefined || (!text.trim() && !images.length) || !id || this.closed) {
+				if (!id || this.closed) {
+					break;
+				}
+				if (!images || text === undefined || (!text.trim() && !images.length)) {
+					this.rejectSubmission(id);
 					break;
 				}
 				if (this.turn && input.steer !== true) {
@@ -778,19 +786,25 @@ class CodexSession {
 					this.flushNow();
 				} else if (this.turn && input.steer === true) {
 					const expectedTurnId = this.turn;
-					this.run(async () => {
+					const started = this.run(async () => {
 						await this.fileDrops;
 						const item = this.capturePrompt(text, id, images);
 						await this.sendPrompt(item, expectedTurnId);
 						this.acceptPrompt(item);
 					});
+					if (!started) {
+						this.rejectSubmission(id);
+					}
 				} else {
-					this.run(async () => {
+					const started = this.run(async () => {
 						await this.fileDrops;
 						const item = this.capturePrompt(text, id, images);
 						await this.sendPrompt(item);
 						this.acceptPrompt(item);
 					});
+					if (!started) {
+						this.rejectSubmission(id);
+					}
 				}
 				break;
 			}
@@ -1039,7 +1053,8 @@ class CodexSession {
 				await this.loadHistory(server);
 			} finally {
 				if (this.ready && !this.closed) {
-					this.publish(true);
+					this.reset = true;
+					this.flushNow();
 				}
 			}
 		}
@@ -1122,9 +1137,17 @@ class CodexSession {
 		}
 	}
 
-	private run(action: () => Promise<void>): void {
-		if (this.operation || this.closed) {
+	private rejectSubmission(id: string): void {
+		if (this.closed) {
 			return;
+		}
+		void this.panel.webview.postMessage({ type: 'sendRejected', submission: id });
+		this.flushNow();
+	}
+
+	private run(action: () => Promise<void>): boolean {
+		if (this.operation || this.closed) {
+			return false;
 		}
 		this.error = undefined;
 		this.operation = action().catch(error => {
@@ -1135,6 +1158,7 @@ class CodexSession {
 			this.drainQueue();
 		});
 		this.flushNow();
+		return true;
 	}
 
 	event(event: ServerEvent): void {
@@ -1319,7 +1343,7 @@ class CodexSession {
 			this.flushTimer = undefined;
 		}
 		this.pendingFlush = false;
-		this.publish(false);
+		this.publish(this.reset);
 	}
 
 	private schedule(): void {
@@ -1341,12 +1365,13 @@ class CodexSession {
 					return;
 				}
 				this.pendingFlush = false;
-				this.publish(false);
+				this.publish(this.reset);
 			}
 		}, 16);
 	}
 
 	private publish(reset: boolean): void {
+		this.reset = false;
 		const changes = this.transcript.drain();
 		const older = this.olderRows;
 		this.olderRows = [];

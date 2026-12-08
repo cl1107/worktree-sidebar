@@ -564,3 +564,82 @@ test('Codex and Antigravity retain webview context when hidden and flush deferre
 		vscode.window.createWebviewPanel = originalCreate;
 	}
 });
+
+test('restored Codex and Antigravity sessions do not publish idle state before attach starts and reject send while busy', async () => {
+	const log = { error: assert.fail };
+	const originalCreate = vscode.window.createWebviewPanel;
+	try {
+		// 1. Codex restored session: ready while hidden, then revealed, and send rejected while busy
+		const codexPosted = [];
+		let codexViewState;
+		const codexPanel = {
+			visible: false,
+			active: false,
+			onDidDispose() {},
+			onDidChangeViewState(handler) { codexViewState = handler; },
+			webview: {
+				asWebviewUri: uri => uri,
+				onDidReceiveMessage() {},
+				async postMessage(message) { codexPosted.push(message); },
+			},
+		};
+		vscode.window.createWebviewPanel = () => codexPanel;
+		const codex = new CodexGui({}, 'test', log, () => {}, () => undefined, store(), new ChatDrafts(store(), log), {});
+		const codexSession = codex.create('/tree', 'main', 'codex', 'thread-restore');
+		let resolveCodexAttach;
+		codexSession.attach = () => new Promise(resolve => { resolveCodexAttach = resolve; });
+		codexSession.loadHistory = async () => {};
+
+		codexSession.receive({ type: 'ready' });
+		// Hidden panel must not leak an un-busy reset frame while attach() is running.
+		assert.equal(codexPosted.length, 0);
+
+		codexPanel.visible = true;
+		codexViewState();
+		assert.equal(codexPosted.length, 1);
+		assert.equal(codexPosted[0].reset, true);
+		assert.equal(codexPosted[0].state.busy, true);
+
+		// A send arriving while attach() is still in progress must be explicitly rejected rather than silently dropped.
+		codexSession.receive({ type: 'send', text: 'hello while loading', submission: 'sub-codex-1', steer: false, images: [] });
+		const codexRejected = codexPosted.find(msg => msg.type === 'sendRejected' && msg.submission === 'sub-codex-1');
+		assert.ok(codexRejected, 'Codex should reject send when an operation is already running');
+
+		resolveCodexAttach({});
+		await codexSession.operation;
+
+		// 2. Antigravity restored session: ready while visible must publish busy:true immediately and reject send while busy
+		const agyPosted = [];
+		const agyPanel = {
+			visible: true,
+			active: true,
+			onDidDispose() {},
+			onDidChangeViewState() {},
+			webview: {
+				asWebviewUri: uri => uri,
+				onDidReceiveMessage() {},
+				async postMessage(message) { agyPosted.push(message); },
+			},
+		};
+		vscode.window.createWebviewPanel = () => agyPanel;
+		const agy = new AgyGui({}, 'test', log, () => {}, store(), new ChatDrafts(store(), log), {});
+		agy.create('/tree', 'main', 'agy', 'sess-restore');
+		const [agySession] = agy.sessions;
+		let resolveAgyAttach;
+		agySession.attach = () => new Promise(resolve => { resolveAgyAttach = resolve; });
+
+		agySession.receive({ type: 'ready' });
+		assert.equal(agyPosted.length, 1);
+		assert.equal(agyPosted[0].reset, true);
+		assert.equal(agyPosted[0].state.busy, true);
+
+		agySession.receive({ type: 'send', text: 'hello while loading', submission: 'sub-agy-1', steer: false, images: [] });
+		const agyRejected = agyPosted.find(msg => msg.type === 'sendRejected' && msg.submission === 'sub-agy-1');
+		assert.ok(agyRejected, 'Antigravity should reject send when busy');
+
+		resolveAgyAttach({});
+		await new Promise(resolve => setImmediate(resolve));
+	} finally {
+		vscode.window.createWebviewPanel = originalCreate;
+	}
+});

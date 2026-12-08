@@ -142,6 +142,10 @@ export type HostMessage =
 	}
 	| {
 		type: 'permissionsDone';
+	}
+	| {
+		type: 'sendRejected';
+		submission: string;
 	};
 
 export type WebviewMessage =

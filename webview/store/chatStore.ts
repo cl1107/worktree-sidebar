@@ -502,6 +502,16 @@ export function createChatStore(boot: BootConfig) {
 			setChoosingPermission(false);
 			return;
 		}
+		if (update.type === 'sendRejected') {
+			const pending = pendingSubmission();
+			if (pending && pending.id === update.submission) {
+				setStore((draft) => {
+					rollbackPendingSubmission(draft, pending);
+				});
+				syncElapsedTimer(Boolean(effectiveActiveTurn()));
+			}
+			return;
+		}
 		if (update.type !== 'update') {
 			return;
 		}

@@ -566,20 +566,22 @@ class AgySession {
 			case 'ready':
 				this.queue.cancelEdits();
 				this.ready = true;
-				this.publish(true);
+				this.reset = true;
 				if (this.sessionId && !this.attached && !this.error) {
 					this.run(async () => { await this.attach(); });
-				} else if (!this.sessionId && !this.prewarming && !this.error) {
-					this.prewarming = true;
-					void this.attach().catch(error => {
-						if (!this.closed && !this.busy && !this.error) {
-							this.error = this.gui.report(error);
-						}
-					}).finally(() => {
-						this.prewarming = false;
-						this.schedule();
-					});
-					this.schedule();
+				} else {
+					if (!this.sessionId && !this.prewarming && !this.error) {
+						this.prewarming = true;
+						void this.attach().catch(error => {
+							if (!this.closed && !this.busy && !this.error) {
+								this.error = this.gui.report(error);
+							}
+						}).finally(() => {
+							this.prewarming = false;
+							this.schedule();
+						});
+					}
+					this.flushNow();
 				}
 				this.drainQueue();
 				break;
@@ -670,7 +672,11 @@ class AgySession {
 				const text = string(input.text);
 				const id = string(input.submission);
 				const images = this.parseImages(input.images);
-				if (!images || text === undefined || (!text.trim() && !images.length) || !id || this.closed) {
+				if (!id || this.closed) {
+					break;
+				}
+				if (!images || text === undefined || (!text.trim() && !images.length)) {
+					this.rejectSubmission(id);
 					break;
 				}
 				const item = { id, text, imageBytes: images.reduce((bytes, image) => bytes + image.data.length, 0),
@@ -682,8 +688,12 @@ class AgySession {
 						this.error = 'The message could not be queued. Remove a queued message or image and try again.';
 					}
 					this.flushNow();
-				} else if (!this.approvals.size) {
-					this.run(() => this.prompt(item, true));
+				} else if (!this.approvals.size && !this.stopping) {
+					if (!this.run(() => this.prompt(item, true))) {
+						this.rejectSubmission(id);
+					}
+				} else {
+					this.rejectSubmission(id);
 				}
 				break;
 			}
@@ -947,9 +957,17 @@ class AgySession {
 		return true;
 	}
 
-	private run(action: () => Promise<void>): void {
-		if (this.busy || this.closed) {
+	private rejectSubmission(id: string): void {
+		if (this.closed) {
 			return;
+		}
+		void this.panel.webview.postMessage({ type: 'sendRejected', submission: id });
+		this.flushNow();
+	}
+
+	private run(action: () => Promise<void>): boolean {
+		if (this.busy || this.closed) {
+			return false;
 		}
 		this.error = undefined;
 		this.busy = true;
@@ -966,6 +984,7 @@ class AgySession {
 			this.flushNow();
 			this.drainQueue();
 		});
+		return true;
 	}
 
 	private acceptPrompt(item: AgyPrompt): void {
