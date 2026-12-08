@@ -106,7 +106,9 @@ exports.run = async () => {
 		await fs.writeFile(script, '#!/bin/sh\n{ pwd -P; git branch --show-current; printf "%s\\n" "$WORKTREE_HOST_MARK"; } > "$1"\nexec /bin/sleep 60\n', { mode: 0o755 });
 		const markerA = path.join(root, 'probe-a');
 		const markerB = path.join(root, 'probe-b');
+		assert(config().get('agentPresets').some(preset => preset.id === 'freehand' && preset.executable === 'freehand'));
 		assert(config().get('agentPresets').some(preset => preset.id === 'copilot' && preset.executable === 'copilot'));
+		assert(config().get('agentPresets').some(preset => preset.id === 'grok' && preset.executable === 'grok'));
 		await config().update('agentPresets', [{id:'probe',name:'Probe',executable:script,args:[markerA]}], vscode.ConfigurationTarget.Global);
 		vscode.window.showQuickPick = async items => (await items)[0];
 		await run('agent', node('A 中文'));
@@ -262,10 +264,45 @@ exports.run = async () => {
 		vscode.window.showQuickPick = async items => (await items)[0];
 		mark('Antigravity opens isolated editor tabs, tracks them in the session menu, and supports the terminal setting');
 
+		await config().update('agentPresets', [
+			{ id: 'freehand', name: 'Freehand', executable: script, args: [markerA] },
+		], vscode.ConfigurationTarget.Global);
+		assert.equal(config().get('freehandInterface'), 'web');
+		const freehandTabs = () => vscode.window.tabGroups.all.flatMap(group => group.tabs)
+			.filter(tab => tab.input instanceof vscode.TabInputWebview && tab.label.startsWith('Freehand · '));
+		await run('freehand', aNode);
+		await run('freehand', bNode);
+		await until(() => freehandTabs().length === 2, 'Each worktree should open a Freehand editor');
+		assert(!vscode.window.terminals.length);
+		assert(tree.getTreeItem(aNode).description.includes('1 Freehand editor'));
+		await run('freehand', aNode);
+		await until(() => vscode.window.tabGroups.activeTabGroup.activeTab?.label === 'Freehand · feat/a #1',
+			'The Freehand shortcut should focus the existing editor for its worktree');
+		choose('New Freehand Session');
+		await run('moreAgents', aNode);
+		await until(() => freehandTabs().some(tab => tab.label === 'Freehand · feat/a #2'),
+			'The session menu should open a new Freehand editor');
+		choose('Freehand · feat/a #1');
+		await run('moreAgents', aNode);
+		await until(() => vscode.window.tabGroups.activeTabGroup.activeTab?.label === 'Freehand · feat/a #1',
+			'The session menu should focus the selected Freehand editor');
+		await vscode.window.tabGroups.close(freehandTabs());
+		await until(() => !tree.getTreeItem(aNode).description.includes('Freehand editor'),
+			'Closing Freehand editors should clear the worktree badge');
+		await config().update('freehandInterface', 'tui', vscode.ConfigurationTarget.Global);
+		await run('freehand', aNode);
+		assert(vscode.window.terminals.some(terminal => terminal.name === 'Freehand · feat/a #1'));
+		for (const terminal of vscode.window.terminals) { terminal.dispose(); }
+		await until(() => !vscode.window.terminals.length, 'Freehand terminal should close');
+		await config().update('freehandInterface', undefined, vscode.ConfigurationTarget.Global);
+		vscode.window.showQuickPick = async items => (await items)[0];
+		mark('Freehand opens isolated web editors, tracks them in the session menu, and supports the terminal setting');
+
 		if (process.env.WORKTREE_TEST_INSTALLED_CLI === '1') {
 			await config().update('codexInterface', 'tui', vscode.ConfigurationTarget.Global);
 			await config().update('agyInterface', 'tui', vscode.ConfigurationTarget.Global);
-			for (const [id, interactiveShell] of [['codex', false], ['grok', false], ['agy', true], ['copilot', false]]) {
+			await config().update('freehandInterface', 'tui', vscode.ConfigurationTarget.Global);
+			for (const [id, interactiveShell] of [['codex', false], ['freehand', false], ['agy', true], ['copilot', false]]) {
 				await config().update('agentPresets', [{ id, name: id, executable: id, args: ['--version'], interactiveShell }], vscode.ConfigurationTarget.Global);
 				let exit;
 				const close = vscode.window.onDidCloseTerminal(terminal => {
@@ -282,7 +319,8 @@ exports.run = async () => {
 			}
 			await config().update('codexInterface', undefined, vscode.ConfigurationTarget.Global);
 			await config().update('agyInterface', undefined, vscode.ConfigurationTarget.Global);
-			mark('Direct Codex, Grok, agy and Copilot CLI actions exited 0 from real VS Code editor terminals with --version');
+			await config().update('freehandInterface', undefined, vscode.ConfigurationTarget.Global);
+			mark('Direct Codex, Freehand, agy and Copilot CLI actions exited 0 from real VS Code editor terminals with --version');
 		}
 
 		const destination = path.join(root, 'Created 中文');

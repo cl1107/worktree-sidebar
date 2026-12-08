@@ -2,7 +2,7 @@
 	"name": "worktree-sidebar",
 	"displayName": "Worktrees",
 	"description": "Browse and manage local Git worktrees in one VS Code window.",
-	"version": "1.0.0",
+	"version": "1.1.0",
 	"publisher": "cl1107",
 	"icon": "assets/icons/extension-icon.png",
 	"license": "MIT",
@@ -19,7 +19,8 @@
 	"main": "./out/extension.js",
 	"activationEvents": [
 		"onWebviewPanel:worktreeSidebar.codexGui",
-		"onWebviewPanel:worktreeSidebar.agyGui"
+		"onWebviewPanel:worktreeSidebar.agyGui",
+		"onWebviewPanel:worktreeSidebar.freehandGui"
 	],
 	"extensionKind": [
 		"workspace"
@@ -182,6 +183,15 @@
 				}
 			},
 			{
+				"command": "worktreeSidebar.freehand",
+				"title": "Open or Focus Freehand",
+				"category": "Worktrees",
+				"icon": {
+					"light": "assets/icons/light/freehand.svg",
+					"dark": "assets/icons/dark/freehand.svg"
+				}
+			},
+			{
 				"command": "worktreeSidebar.grok",
 				"title": "Open or Focus Grok",
 				"category": "Worktrees",
@@ -324,7 +334,7 @@
 					"group": "inline@2"
 				},
 				{
-					"command": "worktreeSidebar.grok",
+					"command": "worktreeSidebar.freehand",
 					"when": "view == worktreeSidebar.tree && viewItem =~ /^worktreeAvailable/",
 					"group": "inline@3"
 				},
@@ -487,6 +497,20 @@
 					"scope": "application",
 					"description": "Interface used when opening new Antigravity sessions from Worktrees."
 				},
+				"worktreeSidebar.freehandInterface": {
+					"type": "string",
+					"enum": [
+						"tui",
+						"web"
+					],
+					"enumDescriptions": [
+						"Open Freehand in a terminal.",
+						"Open Freehand in a worktree-bound editor using Freehand Web UI."
+					],
+					"default": "web",
+					"scope": "application",
+					"description": "Interface used when opening new Freehand sessions from Worktrees."
+				},
 				"worktreeSidebar.notificationSound.enabled": {
 					"type": "boolean",
 					"default": true,
@@ -554,9 +578,9 @@
 							"args": []
 						},
 						{
-							"id": "grok",
-							"name": "Grok",
-							"executable": "grok",
+							"id": "freehand",
+							"name": "Freehand",
+							"executable": "freehand",
 							"args": []
 						},
 						{
@@ -570,6 +594,12 @@
 							"id": "copilot",
 							"name": "Copilot CLI",
 							"executable": "copilot",
+							"args": []
+						},
+						{
+							"id": "grok",
+							"name": "Grok",
+							"executable": "grok",
 							"args": []
 						}
 					]

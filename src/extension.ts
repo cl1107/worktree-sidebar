@@ -5,9 +5,10 @@ import { ChatDiffs } from './chatActions';
 import { ChatDrafts, readChatIdentity } from './chatDrafts';
 import { AgyGui } from './agyGui';
 import { CodexGui, useCodexGui } from './codexGui';
+import { FreehandGui, freehandWebviewType, readFreehandPanelState, useFreehandWeb } from './freehandGui';
 import { available, canonical, contains, MoveEndpoint, OccupiedBranch, remotes, Repository, RepositoryQueue, syncBranch, syncTarget, Worktree } from './git';
 import { WorktreeTasks } from './worktreeActions';
-import { Preset, primaryAgents, Terminals } from './terminals';
+import { agentCommands, Preset, Terminals } from './terminals';
 import { branchName, Node, RepoNode, WorktreeNode, WorktreeTree, worktreeName } from './tree';
 
 interface ScmRepository {
@@ -34,9 +35,10 @@ export async function activate(context: vscode.ExtensionContext) {
 	const codex: CodexGui = new CodexGui(context.extensionUri, version, log, () => tree.changed.fire(undefined),
 		location => tree.activeWorktree(location)?.location, context.globalState, drafts, chatDiffs);
 	const agy: AgyGui = new AgyGui(context.extensionUri, version, log, () => tree.changed.fire(undefined), context.globalState, drafts, chatDiffs);
+	const freehand = new FreehandGui(context.extensionUri, log, () => tree.changed.fire(undefined));
 	let gitApi: GitApi | undefined;
 	const tree = new WorktreeTree(log, node => terminals.count(node), () => gitApi?.repositories.map(repo => repo.rootUri) ?? [],
-		node => codex.count(node), node => agy.count(node));
+		node => codex.count(node), node => agy.count(node), node => freehand.count(node));
 	const view = vscode.window.createTreeView('worktreeSidebar.tree', {
 		treeDataProvider: tree,
 		dragAndDropController: {
@@ -76,6 +78,32 @@ export async function activate(context: vscode.ExtensionContext) {
 			},
 		}));
 	}
+	context.subscriptions.push(vscode.window.registerWebviewPanelSerializer(freehandWebviewType, {
+		async deserializeWebviewPanel(panel, state: unknown) {
+			try {
+				const restored = readFreehandPanelState(state);
+				if (!restored) {
+					panel.dispose();
+					return;
+				}
+				await tree.refresh();
+				const node = tree.activeWorktree(restored.cwd);
+				if (!node || node.location !== restored.cwd) {
+					throw new Error('This Freehand panel’s worktree is unavailable.');
+				}
+				const entry = await node.parent.repo.get(node.entry.path);
+				const cwd = await node.parent.repo.verifyCheckout(entry);
+				if (cwd !== restored.cwd) {
+					throw new Error('This Freehand panel’s worktree has changed.');
+				}
+				freehand.restore(panel, restored, worktreeName(entry), terminals.get('freehand').executable);
+			} catch (error) {
+				panel.dispose();
+				log.error(String(error));
+				void vscode.window.showWarningMessage('Could not reopen a Freehand editor. See the Worktrees log for details.');
+			}
+		},
+	}));
 	const queue = new RepositoryQueue();
 	const tasks = new WorktreeTasks();
 	const statusPoll = setInterval(() => {
@@ -83,7 +111,7 @@ export async function activate(context: vscode.ExtensionContext) {
 			tree.scheduleStatus();
 		}
 	}, 15000);
-	context.subscriptions.push(log, terminals, codex, agy, drafts, chatDiffs, tree, view, tasks, new vscode.Disposable(() => clearInterval(statusPoll)),
+	context.subscriptions.push(log, terminals, codex, agy, freehand, drafts, chatDiffs, tree, view, tasks, new vscode.Disposable(() => clearInterval(statusPoll)),
 		view.onDidChangeVisibility(event => { if (event.visible) { tree.scheduleStatus(); } }),
 		vscode.workspace.onDidSaveTextDocument(() => tree.scheduleStatus()),
 		vscode.tasks.onDidEndTask(() => tree.scheduleStatus()),
@@ -305,6 +333,8 @@ export async function activate(context: vscode.ExtensionContext) {
 				codex.open(checkout, preset, fresh);
 			} else if (preset?.id === 'agy' && vscode.workspace.getConfiguration('worktreeSidebar').get('agyInterface') === 'gui') {
 				agy.open(checkout, preset, fresh);
+			} else if (preset && useFreehandWeb(preset)) {
+				freehand.open(checkout, preset, fresh);
 			} else {
 				await terminals.open(checkout, cwd, fresh, preset);
 			}
@@ -325,7 +355,7 @@ export async function activate(context: vscode.ExtensionContext) {
 			}
 		});
 	}
-	for (const id of primaryAgents) {
+	for (const id of agentCommands) {
 		register(id, async node => {
 			const worktree = await pickWorktree(node);
 			if (worktree) {
@@ -338,7 +368,7 @@ export async function activate(context: vscode.ExtensionContext) {
 		if (!worktree) {
 			return;
 		}
-		const choices = terminals.sessionChoices(worktree, [...codex.choices(worktree), ...agy.choices(worktree)],
+		const choices = terminals.sessionChoices(worktree, [...codex.choices(worktree), ...freehand.choices(worktree), ...agy.choices(worktree)],
 			preset => openSession(worktree, true, preset));
 		function addActions(group: string, actions: [id: string, label: string][]): void {
 			choices.push({ label: group, kind: vscode.QuickPickItemKind.Separator });
@@ -639,6 +669,9 @@ export async function activate(context: vscode.ExtensionContext) {
 		}
 		if (agy.inDirectory(location)) {
 			throw new Error('Close the Antigravity editors for this directory first.');
+		}
+		if (freehand.inDirectory(location)) {
+			throw new Error('Close the Freehand editors for this directory first.');
 		}
 	}
 

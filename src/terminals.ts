@@ -1,5 +1,6 @@
 import { constants } from 'node:fs';
 import { access, stat } from 'node:fs/promises';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { agentIcon } from './agentIcons';
@@ -23,13 +24,25 @@ function isPreset(value: unknown): value is Preset {
 		&& (!('interactiveShell' in value) || typeof value.interactiveShell === 'boolean');
 }
 
-export const primaryAgents = ['codex', 'grok', 'agy', 'copilot'];
+export const primaryAgents = ['codex', 'freehand', 'agy', 'copilot'];
+export const agentCommands = [...primaryAgents, 'grok'];
+
+const builtinPresets: readonly Preset[] = [
+	{ id: 'codex', name: 'Codex', executable: 'codex', args: [] },
+	{ id: 'freehand', name: 'Freehand', executable: 'freehand', args: [] },
+	{ id: 'agy', name: 'Antigravity', executable: 'agy', args: [], interactiveShell: true },
+	{ id: 'copilot', name: 'Copilot CLI', executable: 'copilot', args: [] },
+	{ id: 'grok', name: 'Grok', executable: 'grok', args: [] },
+];
 
 const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
 
 export async function directExecutable(name: string): Promise<string> {
 	const candidates = path.isAbsolute(name) ? [name] : path.basename(name) === name && name !== '.' && name !== '..'
-		? (process.env.PATH ?? '').split(path.delimiter).filter(dir => path.isAbsolute(dir)).map(dir => path.join(dir, name))
+		? [
+			...(process.env.PATH ?? '').split(path.delimiter).filter(dir => path.isAbsolute(dir)).map(dir => path.join(dir, name)),
+			...(process.platform !== 'win32' && name === 'freehand' ? [path.join(os.homedir(), '.local', 'bin', 'freehand')] : []),
+		]
 		: [];
 	for (const candidate of candidates) {
 		try {
@@ -87,16 +100,32 @@ export class Terminals implements vscode.Disposable {
 	}
 
 	private presets(): Preset[] {
-		const presets = vscode.workspace.getConfiguration('worktreeSidebar').get<unknown>('agentPresets');
+		const config = vscode.workspace.getConfiguration('worktreeSidebar');
+		const inspected = config.inspect<unknown>('agentPresets');
+		const customized = inspected?.globalValue !== undefined
+			|| inspected?.workspaceValue !== undefined
+			|| inspected?.workspaceFolderValue !== undefined;
+		const presets = config.get<unknown>('agentPresets');
+		if (!customized && presets === undefined) {
+			return builtinPresets.map(preset => ({ ...preset, args: [...preset.args] }));
+		}
 		if (!Array.isArray(presets) || !presets.every(isPreset) || new Set(presets.map(preset => preset.id)).size !== presets.length) {
 			throw new Error('Agent presets need valid names, executables, argument arrays and unique IDs.');
+		}
+		if (!customized && builtinPresets.some(builtin => !presets.some(preset => preset.id === builtin.id))) {
+			return builtinPresets.map(preset => ({ ...preset, args: [...preset.args] }));
 		}
 		return presets;
 	}
 
 	private defaultPreset(id: string): Preset | undefined {
 		const defaults = vscode.workspace.getConfiguration('worktreeSidebar').inspect<unknown>('agentPresets')?.defaultValue;
-		return Array.isArray(defaults) ? defaults.filter(isPreset).find(preset => preset.id === id) : undefined;
+		const configured = Array.isArray(defaults) ? defaults.filter(isPreset).find(preset => preset.id === id) : undefined;
+		if (configured) {
+			return configured;
+		}
+		const builtin = builtinPresets.find(preset => preset.id === id);
+		return builtin ? { ...builtin, args: [...builtin.args] } : undefined;
 	}
 
 	get(id: string): Preset {
@@ -199,7 +228,7 @@ export class Terminals implements vscode.Disposable {
 			const counterKey = JSON.stringify([repo, node.location, id]);
 			const number = (this.counters.get(counterKey) ?? 0) + 1;
 			agent = { id, number, counterKey };
-			if (id === 'codex' || id === 'grok' || id === 'agy') {
+			if (id === 'codex' || id === 'grok' || id === 'agy' || id === 'freehand') {
 				options.iconPath = agentIcon(this.extension, id);
 			} else {
 				options.iconPath = new vscode.ThemeIcon(id === 'copilot' ? 'copilot' : 'hubot');
