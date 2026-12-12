@@ -332,6 +332,7 @@ export function Composer(): JSX.Element {
 						</button>
 						<button
 							id="skill"
+							hidden={chat.boot.agent === 'Copilot'}
 							class="ghost tool-btn"
 							type="button"
 							aria-label="Choose a skill or command"
@@ -344,6 +345,7 @@ export function Composer(): JSX.Element {
 						</button>
 						<button
 							id="permissions"
+							hidden={chat.boot.agent === 'Copilot'}
 							class="ghost tool-btn"
 							type="button"
 							aria-label="Choose chat permissions"

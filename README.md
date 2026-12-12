@@ -8,7 +8,7 @@
 ## 核心特性
 
 - **统一 Worktree 侧栏**：自动发现同一仓库下的主工作树与所有 linked worktree，按需展开文件树、搜索文件，并实时展示改动数与上游领先/落后提交数。
-- **多 AI Agent 原生集成**：在 worktree 行内一键打开或唤回 **Codex**、**Freehand**、**Antigravity**、**Copilot CLI** 会话，更多会话（含 **Grok**）收拢在 `…` 菜单中。
+- **多 AI Agent 原生集成**：在 worktree 行内一键打开或唤回 **Codex**、**Freehand**、**Antigravity**、**Copilot** 会话，更多会话（含 **Grok**）收拢在 `…` 菜单中。
 - **独立会话与工作树绑定**：Codex（`app-server`）、Freehand（`freehand web`）、Antigravity（`agy acp`）均以编辑器标签页绑定到目标 worktree 目录，支持同一窗口多分支并行开发，重启 VS Code 后可恢复标签页。
 - **完整 Git 与任务工作流**：无需加入多根工作区即可在原生 Source Control 查看改动、快进 Pull / 推送 Push、跨 worktree 迁移未提交改动、运行 npm scripts / shell 任务，以及基于提交图检查并安全清理已合并 worktree。
 
@@ -47,8 +47,18 @@ code --install-extension cl1107.worktree-sidebar
 | **Codex** | Worktree 行内 | 内置聊天 GUI（`codex app-server`） | `worktreeSidebar.codexInterface: "tui"` |
 | **Freehand** | Worktree 行内 | 内嵌 Web UI（`freehand web --background`） | `worktreeSidebar.freehandInterface: "tui"` |
 | **Antigravity** | Worktree 行内 | 内置聊天 GUI（`agy acp`） | `worktreeSidebar.agyInterface: "tui"` |
-| **Copilot CLI** | Worktree 行内 | 编辑器终端（`copilot`） | — |
+| **Copilot** | Worktree 行内 | 内置聊天 GUI（Agent Host Protocol） | `worktreeSidebar.copilotInterface: "tui"` |
 | **Grok** | `…` 菜单 | 编辑器终端（`grok`） | — |
+
+### 辅助侧边栏与快捷引用
+
+在 Codex、Antigravity、Freehand 或 Copilot 编辑器标题栏选择 **Move Agent to Secondary Side Bar**，即可将当前会话移到辅助侧边栏（默认在右侧）。选择 **Move Agent to Editor** 可移回编辑器。侧边栏一次显示一个会话，换入其他会话时，原会话会回到编辑器。
+
+在代码编辑器中按 **⌘⌥K**（Windows / Linux 用 **Ctrl+Alt+K**），可将所选代码、相对路径和行号添加到草稿。没有选区时添加当前文件引用。也可以通过右键菜单分别添加文件或选区。同一 worktree 打开多个 GUI 时，先选择目标会话。添加引用后由你确认并发送。
+
+### Copilot GUI
+
+使用本机 VS Code 的 Agent Host Protocol（AHP）连接 Copilot。请先在 VS Code 中登录 GitHub Copilot 并启用 Agent Host。插件使用随 VS Code 提供的 `code-tunnel agent endpoints` 发现本机套接字，按所选 worktree 创建会话。支持流式回复、文件与符号补全、工具审批和停止当前轮次。已在 macOS 的 VS Code 1.150 上验证本机连接。
 
 ### 内置聊天能力（Codex / Antigravity）
 
@@ -74,6 +84,8 @@ code --install-extension cl1107.worktree-sidebar
 | `worktreeSidebar.codexInterface` | `"gui"` | Codex 启动模式（`gui` / `tui`） |
 | `worktreeSidebar.freehandInterface` | `"web"` | Freehand 启动模式（`web` / `tui`） |
 | `worktreeSidebar.agyInterface` | `"gui"` | Antigravity 启动模式（`gui` / `tui`） |
+| `worktreeSidebar.copilotInterface` | `"gui"` | Copilot 启动模式（`gui` / `tui`） |
+| `worktreeSidebar.guiLocation` | `"editor"` | 新 GUI 会话的位置，`sidebar` 表示辅助侧边栏 |
 | `worktreeSidebar.terminalLocation` | `"editor"` | 终端打开位置（`editor` / `panel`） |
 | `worktreeSidebar.hiddenNames` | `[".git", "node_modules"]` | 侧栏文件树和文件搜索中隐藏的名称 |
 | `worktreeSidebar.agentPresets` | 内置 5 个预设 | 自定义 CLI 预设（支持 `interactiveShell` 以兼容 Zsh/Bash alias） |

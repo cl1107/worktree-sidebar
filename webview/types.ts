@@ -1,7 +1,7 @@
 export type ChatIdentity = {
 	cwd: string;
 	nativeId?: string;
-	draftId?: string;
+	key: string;
 };
 
 export type DraftImage = {
@@ -107,6 +107,7 @@ export type CompletionItem = {
 };
 
 export type HostMessage =
+	| { type: 'addReference'; text: string }
 	| {
 		type: 'update';
 		reset?: boolean;
@@ -192,6 +193,7 @@ export type VsCodeApi = {
 };
 
 export type BootConfig = {
+	key: string;
 	agent: string;
 	branch: string;
 	cwd: string;

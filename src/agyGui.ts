@@ -1,3 +1,4 @@
+import { AgentDock, AgentPanel } from './agentPanel';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { agyCompactCommand, agyContextUsage, agyFileSnapshots, ChatDiffs, ContextUsage, FileSnapshot, pickChatName } from './chatActions';
@@ -42,6 +43,7 @@ export class AgyGui implements vscode.Disposable {
 		readonly drafts: ChatDrafts,
 		readonly diffs: ChatDiffs,
 		private readonly notifySound: NotificationSoundNotifier = playNotificationSound,
+		private readonly dock?: AgentDock,
 	) {
 		this.icon = agentIcon(extension, 'agy');
 		this.media = vscode.Uri.joinPath(extension, 'media');
@@ -89,11 +91,11 @@ export class AgyGui implements vscode.Disposable {
 	private create(cwd: string, branch: string, executable: string, sessionId?: string,
 		chat = newChatIdentity(cwd, sessionId), restored?: vscode.WebviewPanel): void {
 		const number = 1 + Math.max(0, ...this.matching(cwd).map(session => session.number));
-		const panel = restored ?? vscode.window.createWebviewPanel('worktreeSidebar.agyGui', `Antigravity · ${branch} #${number}`, vscode.ViewColumn.Active, {
+		const panel = new AgentPanel(cwd, 'worktreeSidebar.agyGui', `Antigravity · ${branch} #${number}`, {
 			enableScripts: true,
 			retainContextWhenHidden: true,
 			localResourceRoots: [this.media],
-		});
+		}, restored, this.dock);
 		panel.iconPath = this.icon;
 		panel.webview.options = { enableScripts: true, localResourceRoots: [this.media] };
 		const preference = restored
@@ -112,7 +114,7 @@ export class AgyGui implements vscode.Disposable {
 		if (full || mode) {
 			this.drafts.savePanelPermission('agy', chat, full ? { action: 'full' } : { action: 'option', value: mode });
 		}
-		panel.webview.html = agentEditorHtml(panel.webview, this.media, branch, cwd, { agent: 'Antigravity', model: true });
+		panel.webview.html = agentEditorHtml(panel.webview, this.media, branch, cwd, { key: chat.key, agent: 'Antigravity', model: true });
 		this.onChange();
 	}
 
@@ -209,7 +211,7 @@ class AgySession {
 
 	constructor(
 		private readonly gui: AgyGui,
-		readonly panel: vscode.WebviewPanel,
+		readonly panel: AgentPanel,
 		readonly cwd: string,
 		readonly branch: string,
 		readonly executable: string,
@@ -247,7 +249,12 @@ class AgySession {
 				this.flushNow();
 			}
 		});
-		panel.webview.onDidReceiveMessage((value: unknown) => this.receive(value));
+		panel.onFile = file => {
+			this.references.add(path.relative(this.cwd, file));
+			this.saveDraft();
+			this.flushNow();
+		};
+		panel.onMessage((value: unknown) => this.receive(value));
 	}
 
 	focus(): void {
@@ -1294,6 +1301,7 @@ class AgySession {
 	}
 
 	private flushNow(): void {
+		this.panel.updateSession(this.chatName, this.prompting);
 		if (!this.ready || this.closed) {
 			return;
 		}
@@ -1310,6 +1318,7 @@ class AgySession {
 	}
 
 	private schedule(): void {
+		this.panel.updateSession(this.chatName, this.prompting);
 		if (!this.ready || this.closed) {
 			return;
 		}

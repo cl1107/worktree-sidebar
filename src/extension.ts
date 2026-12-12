@@ -1,3 +1,6 @@
+import { CopilotGui } from './copilotGui';
+import { SessionNode, SessionTree } from './sessionTree';
+import { AgentDock, AgentPanel } from './agentPanel';
 import * as path from 'node:path';
 import { realpath, stat } from 'node:fs/promises';
 import * as vscode from 'vscode';
@@ -9,7 +12,7 @@ import { FreehandGui, freehandWebviewType, readFreehandPanelState, useFreehandWe
 import { available, canonical, contains, MoveEndpoint, OccupiedBranch, remotes, Repository, RepositoryQueue, syncBranch, syncTarget, Worktree } from './git';
 import { WorktreeTasks } from './worktreeActions';
 import { agentCommands, Preset, Terminals } from './terminals';
-import { branchName, Node, RepoNode, WorktreeNode, WorktreeTree, worktreeName } from './tree';
+import { branchName, FileNode, Node, RepoNode, WorktreeNode, WorktreeTree, worktreeName } from './tree';
 
 interface ScmRepository {
 	readonly rootUri: vscode.Uri;
@@ -32,13 +35,15 @@ export async function activate(context: vscode.ExtensionContext) {
 	const version = String(context.extension.packageJSON.version);
 	const drafts = new ChatDrafts(context.workspaceState, log);
 	const chatDiffs = new ChatDiffs();
+	const dock = new AgentDock(context);
 	const codex: CodexGui = new CodexGui(context.extensionUri, version, log, () => tree.changed.fire(undefined),
-		location => tree.activeWorktree(location)?.location, context.globalState, drafts, chatDiffs);
-	const agy: AgyGui = new AgyGui(context.extensionUri, version, log, () => tree.changed.fire(undefined), context.globalState, drafts, chatDiffs);
-	const freehand = new FreehandGui(context.extensionUri, log, () => tree.changed.fire(undefined));
+		location => tree.activeWorktree(location)?.location, context.globalState, drafts, chatDiffs, undefined, dock);
+	const agy: AgyGui = new AgyGui(context.extensionUri, version, log, () => tree.changed.fire(undefined), context.globalState, drafts, chatDiffs, undefined, dock);
+	const copilot = new CopilotGui(vscode.Uri.joinPath(context.extensionUri, 'media'), dock, () => tree.changed.fire(undefined), log);
+	const freehand = new FreehandGui(context.extensionUri, log, () => tree.changed.fire(undefined), dock);
 	let gitApi: GitApi | undefined;
 	const tree = new WorktreeTree(log, node => terminals.count(node), () => gitApi?.repositories.map(repo => repo.rootUri) ?? [],
-		node => codex.count(node), node => agy.count(node), node => freehand.count(node));
+		node => codex.count(node), node => agy.count(node), node => freehand.count(node), node => copilot.choices(node).length);
 	const view = vscode.window.createTreeView('worktreeSidebar.tree', {
 		treeDataProvider: tree,
 		dragAndDropController: {
@@ -49,6 +54,14 @@ export async function activate(context: vscode.ExtensionContext) {
 			},
 		},
 	});
+	const sessions = new SessionTree(tree, dock, terminals);
+	const sessionView = vscode.window.createTreeView('worktreeSidebar.sessions', { treeDataProvider: sessions });
+	context.subscriptions.push(sessionView, sessions.changed,
+		tree.onDidChangeTreeData(node => {
+			if (!node) sessions.changed.fire();
+		}),
+		dock.sessionChanged.event(() => sessions.changed.fire()),
+	);
 	for (const [agent, gui] of [['codex', codex], ['agy', agy]] as const) {
 		const viewType = agent === 'codex' ? 'worktreeSidebar.codexGui' : 'worktreeSidebar.agyGui';
 		context.subscriptions.push(vscode.window.registerWebviewPanelSerializer(viewType, {
@@ -111,7 +124,7 @@ export async function activate(context: vscode.ExtensionContext) {
 			tree.scheduleStatus();
 		}
 	}, 15000);
-	context.subscriptions.push(log, terminals, codex, agy, freehand, drafts, chatDiffs, tree, view, tasks, new vscode.Disposable(() => clearInterval(statusPoll)),
+	context.subscriptions.push(log, terminals, codex, agy, freehand, copilot, drafts, chatDiffs, tree, view, tasks, new vscode.Disposable(() => clearInterval(statusPoll)),
 		view.onDidChangeVisibility(event => { if (event.visible) { tree.scheduleStatus(); } }),
 		vscode.workspace.onDidSaveTextDocument(() => tree.scheduleStatus()),
 		vscode.tasks.onDidEndTask(() => tree.scheduleStatus()),
@@ -221,6 +234,26 @@ export async function activate(context: vscode.ExtensionContext) {
 		const file = await tree.resolveFileNode(uri);
 		await view.reveal(file, { select: true, focus: true });
 	});
+	register<SessionNode>('focusSession', async node => {
+		if (!node) return;
+		if (node.target instanceof AgentPanel) node.target.reveal();
+		else node.target.show();
+		if (view.visible) {
+			await view.reveal(node.parent, { select: true, focus: false, expand: false });
+		}
+	});
+	register<SessionNode>('dockSession', node => {
+		if (node?.target instanceof AgentPanel) return dock.show(node.target);
+	});
+	register<SessionNode>('undockSession', node => {
+		if (node?.target instanceof AgentPanel && node.target.inSidebar) node.target.move();
+	});
+	register<SessionNode>('closeSession', node => node?.target.dispose());
+	register('moveAgentToSidebar', () => dock.show());
+	register('moveAgentToEditor', () => dock.current?.move());
+	register('closeAgentView', () => dock.current?.dispose());
+	register('referenceFile', () => dock.reference(false, file => tree.activeWorktree(file)?.location));
+	register('referenceSelection', () => dock.reference(true, file => tree.activeWorktree(file)?.location));
 	register<vscode.Uri | Node>('addToCodex', async argument => {
 		const uri = argument === undefined ? vscode.window.activeTextEditor?.document.uri
 			: argument instanceof vscode.Uri ? argument : argument.kind === 'file' ? argument.uri : undefined;
@@ -243,7 +276,7 @@ export async function activate(context: vscode.ExtensionContext) {
 			if (!contains(location, file)) {
 				throw new Error('The file is outside the selected worktree.');
 			}
-			codex.open({ ...worktree, entry, location }, terminals.get('codex'), false, file);
+			await dock.open(() => codex.open({ ...worktree, entry, location }, terminals.get('codex'), false, file));
 		});
 	});
 	register('create', async node => {
@@ -329,12 +362,14 @@ export async function activate(context: vscode.ExtensionContext) {
 				throw new Error('The terminal directory is unavailable or outside this worktree.');
 			}
 			const checkout = { ...node, entry, location };
-			if (preset && useCodexGui(preset)) {
-				codex.open(checkout, preset, fresh);
+			if (preset?.id === 'copilot' && vscode.workspace.getConfiguration('worktreeSidebar').get('copilotInterface') === 'gui') {
+				await dock.open(() => copilot.open(checkout, fresh));
+			} else if (preset && useCodexGui(preset)) {
+				await dock.open(() => codex.open(checkout, preset, fresh));
 			} else if (preset?.id === 'agy' && vscode.workspace.getConfiguration('worktreeSidebar').get('agyInterface') === 'gui') {
-				agy.open(checkout, preset, fresh);
+				await dock.open(() => agy.open(checkout, preset, fresh));
 			} else if (preset && useFreehandWeb(preset)) {
-				freehand.open(checkout, preset, fresh);
+				await dock.open(() => freehand.open(checkout, preset, fresh));
 			} else {
 				await terminals.open(checkout, cwd, fresh, preset);
 			}
@@ -368,7 +403,7 @@ export async function activate(context: vscode.ExtensionContext) {
 		if (!worktree) {
 			return;
 		}
-		const choices = terminals.sessionChoices(worktree, [...codex.choices(worktree), ...freehand.choices(worktree), ...agy.choices(worktree)],
+		const choices = terminals.sessionChoices(worktree, [...codex.choices(worktree), ...freehand.choices(worktree), ...agy.choices(worktree), ...copilot.choices(worktree)],
 			preset => openSession(worktree, true, preset));
 		function addActions(group: string, actions: [id: string, label: string][]): void {
 			choices.push({ label: group, kind: vscode.QuickPickItemKind.Separator });
@@ -529,18 +564,49 @@ export async function activate(context: vscode.ExtensionContext) {
 			await tasks.run(worktree, action => queue.run(worktree.parent.repo.id, action));
 		}
 	});
-	register('folderTerminal', async node => {
-		if (node?.kind === 'directory') {
-			let parent = node.parent;
-			while (parent.kind !== 'worktree') {
-				parent = parent.parent;
+	function fileWorktree(node: FileNode): WorktreeNode {
+		let parent = node.parent;
+		while (parent.kind !== 'worktree') {
+			parent = parent.parent;
+		}
+		return parent;
+	}
+
+	for (const name of ['openFile', 'openToSide']) {
+		register(name, node => {
+			if (node?.kind === 'file') {
+				const viewColumn = name === 'openToSide' ? vscode.ViewColumn.Beside : vscode.ViewColumn.Active;
+				return vscode.commands.executeCommand('vscode.open', node.uri, { viewColumn, preview: false });
 			}
-			await openSession(parent, true, undefined, node.uri);
+		});
+	}
+	register('copyName', node => {
+		if (node?.kind === 'file' || node?.kind === 'directory') {
+			return vscode.env.clipboard.writeText(path.basename(node.uri.fsPath));
+		}
+	});
+	register('copyRelativePath', node => {
+		if (node?.kind === 'file' || node?.kind === 'directory') {
+			return vscode.env.clipboard.writeText(path.relative(fileWorktree(node).uri.fsPath, node.uri.fsPath));
+		}
+	});
+	register('folderTerminal', node => {
+		if (node?.kind === 'file' || node?.kind === 'directory') {
+			const folder = node.kind === 'directory' ? node.uri : node.parent.uri;
+			return openSession(fileWorktree(node), true, undefined, folder);
 		}
 	});
 
 	for (const name of ['newWindow', 'addFolder', 'reveal', 'copy']) {
 		register(name, async node => {
+			if (node?.kind === 'file' || node?.kind === 'directory') {
+				if (name === 'copy') {
+					return vscode.env.clipboard.writeText(node.uri.fsPath);
+				}
+				if (name === 'reveal') {
+					return vscode.commands.executeCommand('revealFileInOS', node.uri);
+				}
+			}
 			const worktree = await pickWorktree(node);
 			if (!worktree) {
 				return;
@@ -669,6 +735,9 @@ export async function activate(context: vscode.ExtensionContext) {
 		}
 		if (agy.inDirectory(location)) {
 			throw new Error('Close the Antigravity editors for this directory first.');
+		}
+		if (copilot.inDirectory(location)) {
+			throw new Error('Close the Copilot chats for this directory first.');
 		}
 		if (freehand.inDirectory(location)) {
 			throw new Error('Close the Freehand editors for this directory first.');
@@ -825,5 +894,5 @@ export async function activate(context: vscode.ExtensionContext) {
 		}
 	}
 	await tree.refresh();
-	return { tree, view };
+	return { tree, view, sessions, sessionView };
 }

@@ -227,7 +227,7 @@ export function Transcript(): JSX.Element {
 						Start a conversation on <span>{chat.boot.branch}</span>
 					</p>
 					<p class="empty-hint">
-						Type <kbd>@</kbd> to reference worktree files or <kbd>/</kbd> for skills and commands
+						Type <kbd>@</kbd> to reference worktree files{chat.boot.agent !== 'Copilot' && <> or <kbd>/</kbd> for skills and commands</>}
 					</p>
 				</div>
 			</div>

@@ -52,7 +52,7 @@ function escapeHtml(text: string): string {
 
 export function agentEditorHtml(
 	webview: vscode.Webview, media: vscode.Uri, branch: string, cwd: string,
-	options: { agent: string; files?: boolean; model?: boolean },
+	options: { key: string; agent: string; files?: boolean; model?: boolean },
 ): string {
 	const nonce = randomUUID();
 	const asset = (file: string) => webview.asWebviewUri(vscode.Uri.joinPath(media, file)).toString();
@@ -69,7 +69,7 @@ export function agentEditorHtml(
 <title>${agentName} · ${branchName}</title>
 </head>
 <body${options.files ? ' data-files="enabled"' : ''}>
-<div id="app" data-agent="${agentName}" data-branch="${branchName}" data-cwd="${cwdAttr}" data-files="${options.files ? 'enabled' : 'disabled'}" data-model="${options.model === false ? 'disabled' : 'enabled'}"></div>
+<div id="app" data-key="${escapeHtml(options.key)}" data-agent="${agentName}" data-branch="${branchName}" data-cwd="${cwdAttr}" data-files="${options.files ? 'enabled' : 'disabled'}" data-model="${options.model === false ? 'disabled' : 'enabled'}"></div>
 <script nonce="${nonce}" src="${asset('webview.js')}"></script>
 </body>
 </html>`;

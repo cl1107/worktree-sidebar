@@ -198,6 +198,14 @@ for (const method of ["pushState", "replaceState"]) {
   };
 }
 origAddEventListener("hashchange", notifyHash);
+origAddEventListener("message", event => {
+  if (event.source !== window.parent || event.data?.type !== "addReference" || typeof event.data.text !== "string") return;
+  const input = document.querySelector("textarea#input");
+  if (!input) return;
+  input.value += (input.value ? "\\n" : "") + event.data.text + "\\n";
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+  input.focus();
+});
 })();`;
 }
 

@@ -2,7 +2,7 @@
 	"name": "worktree-sidebar",
 	"displayName": "Worktrees",
 	"description": "Browse and manage local Git worktrees in one VS Code window.",
-	"version": "1.1.0",
+	"version": "1.2.0",
 	"publisher": "cl1107",
 	"icon": "assets/icons/extension-icon.png",
 	"license": "MIT",
@@ -48,6 +48,7 @@
 		"@types/markdown-it": "^14.2.0",
 		"@types/node": "^22.0.0",
 		"@types/vscode": "~1.95.0",
+		"@types/ws": "^8.18.2",
 		"@vscode/vsce": "^4.1.1",
 		"markdown-it": "14.3.3",
 		"solid-js": "^2.0.4",
@@ -62,13 +63,33 @@
 					"title": "Worktrees",
 					"icon": "media/worktrees.svg"
 				}
+			],
+			"secondarySidebar": [
+				{
+					"id": "worktreeAgents",
+					"title": "Worktree Agents",
+					"icon": "media/worktrees.svg"
+				}
 			]
 		},
 		"views": {
 			"worktreeSidebar": [
 				{
+					"id": "worktreeSidebar.sessions",
+					"name": "Sessions",
+					"initialSize": 1
+				},
+				{
 					"id": "worktreeSidebar.tree",
-					"name": "Worktrees"
+					"name": "Worktrees",
+					"initialSize": 3
+				}
+			],
+			"worktreeAgents": [
+				{
+					"type": "webview",
+					"id": "worktreeSidebar.agentView",
+					"name": "Agent"
 				}
 			]
 		},
@@ -76,6 +97,10 @@
 			{
 				"view": "worktreeSidebar.tree",
 				"contents": "Open a local Git repository or one of its worktrees.\n[Refresh](command:worktreeSidebar.refresh)"
+			},
+			{
+				"view": "worktreeSidebar.sessions",
+				"contents": "No open sessions.\n[Start New Agent Session](command:worktreeSidebar.newAgent)"
 			}
 		],
 		"commands": [
@@ -116,6 +141,27 @@
 			{
 				"command": "worktreeSidebar.newAgent",
 				"title": "Start New Agent Session",
+				"category": "Worktrees",
+				"icon": "$(add)"
+			},
+			{
+				"command": "worktreeSidebar.openFile",
+				"title": "Open",
+				"category": "Worktrees"
+			},
+			{
+				"command": "worktreeSidebar.openToSide",
+				"title": "Open to the Side",
+				"category": "Worktrees"
+			},
+			{
+				"command": "worktreeSidebar.copyRelativePath",
+				"title": "Copy Relative Path",
+				"category": "Worktrees"
+			},
+			{
+				"command": "worktreeSidebar.copyName",
+				"title": "Copy Name",
 				"category": "Worktrees"
 			},
 			{
@@ -211,7 +257,7 @@
 			},
 			{
 				"command": "worktreeSidebar.copilot",
-				"title": "Open or Focus Copilot CLI",
+				"title": "Open or Focus Copilot",
 				"category": "Worktrees",
 				"icon": "$(copilot)"
 			},
@@ -256,6 +302,52 @@
 				"title": "Find File in Worktree",
 				"category": "Worktrees",
 				"icon": "$(search)"
+			},
+			{
+				"command": "worktreeSidebar.moveAgentToSidebar",
+				"title": "Move Agent to Secondary Side Bar",
+				"category": "Worktrees",
+				"icon": "$(layout-sidebar-right)"
+			},
+			{
+				"command": "worktreeSidebar.moveAgentToEditor",
+				"title": "Move Agent to Editor",
+				"category": "Worktrees",
+				"icon": "$(open-preview)"
+			},
+			{
+				"command": "worktreeSidebar.closeAgentView",
+				"title": "Close Agent Session",
+				"category": "Worktrees",
+				"icon": "$(close)"
+			},
+			{
+				"command": "worktreeSidebar.referenceFile",
+				"title": "Add Current File to Agent",
+				"category": "Worktrees"
+			},
+			{
+				"command": "worktreeSidebar.referenceSelection",
+				"title": "Add Selection to Agent",
+				"category": "Worktrees"
+			},
+			{
+				"command": "worktreeSidebar.dockSession",
+				"title": "Move Session to Secondary Side Bar",
+				"category": "Worktrees",
+				"icon": "$(layout-sidebar-right)"
+			},
+			{
+				"command": "worktreeSidebar.undockSession",
+				"title": "Move Session to Editor",
+				"category": "Worktrees",
+				"icon": "$(open-preview)"
+			},
+			{
+				"command": "worktreeSidebar.closeSession",
+				"title": "Close Session",
+				"category": "Worktrees",
+				"icon": "$(close)"
 			}
 		],
 		"menus": {
@@ -271,6 +363,16 @@
 					"command": "worktreeSidebar.addToCodex",
 					"when": "resourceScheme == file",
 					"group": "navigation@90"
+				},
+				{
+					"command": "worktreeSidebar.referenceFile",
+					"when": "resourceScheme == file",
+					"group": "navigation@89"
+				},
+				{
+					"command": "worktreeSidebar.referenceSelection",
+					"when": "resourceScheme == file && editorHasSelection",
+					"group": "navigation@89"
 				}
 			],
 			"editor/title/context": [
@@ -287,6 +389,11 @@
 			],
 			"view/title": [
 				{
+					"command": "worktreeSidebar.newAgent",
+					"when": "view == worktreeSidebar.sessions",
+					"group": "navigation@1"
+				},
+				{
 					"command": "worktreeSidebar.create",
 					"when": "view == worktreeSidebar.tree",
 					"group": "navigation@1"
@@ -300,13 +407,63 @@
 					"command": "worktreeSidebar.log",
 					"when": "view == worktreeSidebar.tree",
 					"group": "diagnostics"
+				},
+				{
+					"command": "worktreeSidebar.moveAgentToSidebar",
+					"when": "view == worktreeSidebar.agentView",
+					"group": "navigation@0"
+				},
+				{
+					"command": "worktreeSidebar.moveAgentToEditor",
+					"when": "view == worktreeSidebar.agentView",
+					"group": "navigation@1"
+				},
+				{
+					"command": "worktreeSidebar.closeAgentView",
+					"when": "view == worktreeSidebar.agentView",
+					"group": "navigation@2"
 				}
 			],
 			"view/item/context": [
 				{
-					"command": "worktreeSidebar.addToCodex",
+					"command": "worktreeSidebar.openFile",
 					"when": "view == worktreeSidebar.tree && viewItem == file",
 					"group": "navigation@1"
+				},
+				{
+					"command": "worktreeSidebar.openToSide",
+					"when": "view == worktreeSidebar.tree && viewItem == file",
+					"group": "navigation@2"
+				},
+				{
+					"command": "worktreeSidebar.reveal",
+					"when": "view == worktreeSidebar.tree && viewItem =~ /^(file|directory)$/",
+					"group": "navigation@3"
+				},
+				{
+					"command": "worktreeSidebar.addToCodex",
+					"when": "view == worktreeSidebar.tree && viewItem == file",
+					"group": "1_tools@1"
+				},
+				{
+					"command": "worktreeSidebar.folderTerminal",
+					"when": "view == worktreeSidebar.tree && viewItem =~ /^(file|directory)$/",
+					"group": "1_tools@2"
+				},
+				{
+					"command": "worktreeSidebar.copy",
+					"when": "view == worktreeSidebar.tree && viewItem =~ /^(file|directory)$/",
+					"group": "2_copy@1"
+				},
+				{
+					"command": "worktreeSidebar.copyRelativePath",
+					"when": "view == worktreeSidebar.tree && viewItem =~ /^(file|directory)$/",
+					"group": "2_copy@2"
+				},
+				{
+					"command": "worktreeSidebar.copyName",
+					"when": "view == worktreeSidebar.tree && viewItem =~ /^(file|directory)$/",
+					"group": "2_copy@3"
 				},
 				{
 					"command": "worktreeSidebar.create",
@@ -399,11 +556,6 @@
 					"group": "management@2"
 				},
 				{
-					"command": "worktreeSidebar.folderTerminal",
-					"when": "view == worktreeSidebar.tree && viewItem =~ /^directory/",
-					"group": "terminal"
-				},
-				{
 					"command": "worktreeSidebar.pull",
 					"when": "view == worktreeSidebar.tree && viewItem =~ /^worktreeAvailable.*Branch$/",
 					"group": "git@1"
@@ -427,9 +579,45 @@
 					"command": "worktreeSidebar.moveChanges",
 					"when": "view == worktreeSidebar.tree && viewItem =~ /^worktreeAvailable/",
 					"group": "git@3"
+				},
+				{
+					"command": "worktreeSidebar.newAgent",
+					"when": "view == worktreeSidebar.sessions && viewItem == sessionGroup",
+					"group": "inline@1"
+				},
+				{
+					"command": "worktreeSidebar.dockSession",
+					"when": "view == worktreeSidebar.sessions && viewItem == editorSession",
+					"group": "inline@1"
+				},
+				{
+					"command": "worktreeSidebar.undockSession",
+					"when": "view == worktreeSidebar.sessions && viewItem == sidebarSession",
+					"group": "inline@1"
+				},
+				{
+					"command": "worktreeSidebar.closeSession",
+					"when": "view == worktreeSidebar.sessions && viewItem =~ /^(editor|sidebar|terminal)Session$/",
+					"group": "inline@2"
 				}
 			],
 			"commandPalette": [
+				{
+					"command": "worktreeSidebar.openFile",
+					"when": "false"
+				},
+				{
+					"command": "worktreeSidebar.openToSide",
+					"when": "false"
+				},
+				{
+					"command": "worktreeSidebar.copyRelativePath",
+					"when": "false"
+				},
+				{
+					"command": "worktreeSidebar.copyName",
+					"when": "false"
+				},
 				{
 					"command": "worktreeSidebar.folderTerminal",
 					"when": "false"
@@ -441,6 +629,25 @@
 				{
 					"command": "worktreeSidebar.unlock",
 					"when": "false"
+				},
+				{
+					"command": "worktreeSidebar.dockSession",
+					"when": "false"
+				},
+				{
+					"command": "worktreeSidebar.undockSession",
+					"when": "false"
+				},
+				{
+					"command": "worktreeSidebar.closeSession",
+					"when": "false"
+				}
+			],
+			"editor/title": [
+				{
+					"command": "worktreeSidebar.moveAgentToSidebar",
+					"when": "activeWebviewPanelId =~ /^worktreeSidebar\\.(codex|agy|freehand|copilot)Gui$/",
+					"group": "navigation"
 				}
 			]
 		},
@@ -603,8 +810,46 @@
 							"args": []
 						}
 					]
+				},
+				"worktreeSidebar.guiLocation": {
+					"type": "string",
+					"enum": [
+						"editor",
+						"sidebar"
+					],
+					"default": "editor",
+					"scope": "application",
+					"description": "Where to open new Agent GUI sessions."
+				},
+				"worktreeSidebar.copilotInterface": {
+					"type": "string",
+					"enum": [
+						"gui",
+						"tui"
+					],
+					"default": "gui",
+					"scope": "application",
+					"description": "Use the local VS Code Agent Host or Copilot CLI in a terminal."
 				}
 			}
-		}
+		},
+		"keybindings": [
+			{
+				"command": "worktreeSidebar.referenceSelection",
+				"key": "ctrl+alt+k",
+				"mac": "cmd+alt+k",
+				"when": "editorTextFocus && resourceScheme == file && editorHasSelection"
+			},
+			{
+				"command": "worktreeSidebar.referenceFile",
+				"key": "ctrl+alt+k",
+				"mac": "cmd+alt+k",
+				"when": "editorTextFocus && resourceScheme == file && !editorHasSelection"
+			}
+		]
+	},
+	"dependencies": {
+		"@microsoft/agent-host-protocol": "^1.1.0",
+		"ws": "^8.23.2"
 	}
 }

@@ -36,6 +36,7 @@ export class WorktreeTree implements vscode.TreeDataProvider<Node>, vscode.Dispo
 		private readonly codexEditors: (node: WorktreeNode) => number,
 		private readonly agyEditors: (node: WorktreeNode) => number,
 		private readonly freehandEditors: (node: WorktreeNode) => number,
+		private readonly copilotEditors: (node: WorktreeNode) => number,
 	) {}
 
 	refresh(): Promise<void> {
@@ -183,6 +184,7 @@ export class WorktreeTree implements vscode.TreeDataProvider<Node>, vscode.Dispo
 				const codex = this.codexEditors(node);
 				const agy = this.agyEditors(node);
 				const freehand = this.freehandEditors(node);
+				const copilot = this.copilotEditors(node);
 				const status = this.statuses.get(node.location);
 				const sync = status?.ahead !== undefined && status.behind !== undefined
 					? `↑${status.ahead} ↓${status.behind}`
@@ -194,12 +196,18 @@ export class WorktreeTree implements vscode.TreeDataProvider<Node>, vscode.Dispo
 					status && (status.count ? `${status.count} changed` : 'Clean'),
 					sync,
 					!entry.bare && !node.available && 'Path unavailable',
+				].filter(Boolean);
+				const sessionDetails = [
 					count > 0 && `${count} terminal${count === 1 ? '' : 's'}`,
 					codex > 0 && `${codex} Codex editor${codex === 1 ? '' : 's'}`,
 					agy > 0 && `${agy} Antigravity editor${agy === 1 ? '' : 's'}`,
+					copilot > 0 && `${copilot} Copilot chat${copilot === 1 ? '' : 's'}`,
 					freehand > 0 && `${freehand} Freehand editor${freehand === 1 ? '' : 's'}`,
 				].filter(Boolean);
-				item.description = states.join(' · ');
+				const total = count + codex + agy + copilot + freehand;
+				const summary = sessionDetails.length > 1 ? [`${total} sessions`] : sessionDetails;
+				item.description = [...states, ...summary].join(' · ');
+				states.push(...sessionDetails);
 				item.accessibilityInformation = { label: [worktreeName(entry), ...states].join(', ') };
 				item.tooltip = [entry.path, entry.head, status?.upstream, ...states, entry.locked, entry.prunable].filter(Boolean).join('\n');
 				item.iconPath = new vscode.ThemeIcon(entry.locked !== undefined ? 'lock' : 'git-branch');

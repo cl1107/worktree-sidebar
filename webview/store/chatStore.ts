@@ -107,7 +107,8 @@ export function createChatStore(boot: BootConfig) {
 		? window.acquireVsCodeApi()
 		: createFallbackVsCodeApi();
 
-	const saved = vscode.getState();
+	const previous = vscode.getState();
+	const saved = previous?.chat?.key === boot.key ? previous : undefined;
 
 	const [store, setStore] = createStore<StoreData>({
 		topOrder: [],
@@ -164,12 +165,11 @@ export function createChatStore(boot: BootConfig) {
 		vscode.postMessage(msg);
 	}
 
-	function flushDraftPersist(report: boolean): void {
+	function flushDraftPersist(report: boolean, text = promptText()): void {
 		if (draftTimer !== undefined) {
 			clearTimeout(draftTimer);
 			draftTimer = undefined;
 		}
-		const text = promptText();
 		const pending = pendingSubmission();
 		vscode.setState({
 			draft: text,
@@ -489,6 +489,14 @@ export function createChatStore(boot: BootConfig) {
 
 	function receiveHostMessage(update: HostMessage): void {
 		if (!update || typeof update !== 'object') {
+			return;
+		}
+		if (update.type === 'addReference') {
+			const draft = promptText();
+			const next = (draft ? draft + '\n' : '') + update.text + '\n';
+			updatePromptText(next);
+			flushDraftPersist(true, next);
+			onFocusPrompt?.();
 			return;
 		}
 		if (onCompletionMessage?.(update)) {

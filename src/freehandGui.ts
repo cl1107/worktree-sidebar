@@ -1,3 +1,4 @@
+import { AgentDock, AgentPanel } from './agentPanel';
 import { randomUUID } from 'node:crypto';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
@@ -124,13 +125,20 @@ iframe { display: block; }
 <script nonce="${nonce}">
 const vscode = acquireVsCodeApi();
 const state = ${state};
+document.querySelector('iframe').addEventListener('load', () => vscode.postMessage({ type: 'ready' }));
 vscode.setState(state);
 window.addEventListener('message', event => {
-  if (event.origin !== ${JSON.stringify(origin)}) { return; }
+  const frame = document.querySelector("iframe");
+  if (event.source !== frame.contentWindow && event.data?.type === "addReference") {
+    frame.contentWindow.postMessage(event.data, ${JSON.stringify(origin)});
+    return;
+  }
+  if (event.source !== frame.contentWindow || event.origin !== ${JSON.stringify(origin)}) { return; }
   const data = event.data;
   if (data && data.type === 'freehandHash' && typeof data.hash === 'string') {
     state.hash = /^#[A-Za-z0-9_.-]*$/.test(data.hash) ? data.hash : '';
     vscode.setState(state);
+    vscode.postMessage({ type: 'hash', hash: state.hash });
   }
 });
 </script>
@@ -147,6 +155,7 @@ export class FreehandGui implements vscode.Disposable {
 		extension: vscode.Uri,
 		private readonly log: vscode.LogOutputChannel,
 		private readonly onChange: () => void,
+		private readonly dock?: AgentDock,
 	) {
 		this.icon = agentIcon(extension, 'freehand');
 		this.bridge = new FreehandBridge(async (executable, cwd) => {
@@ -187,10 +196,10 @@ export class FreehandGui implements vscode.Disposable {
 
 	private create(cwd: string, branch: string, executable: string, hash = '', restored?: vscode.WebviewPanel): void {
 		const number = 1 + Math.max(0, ...this.matching(cwd).map(session => session.number));
-		const panel = restored ?? vscode.window.createWebviewPanel(freehandWebviewType, `Freehand · ${branch} #${number}`, vscode.ViewColumn.Active, {
+		const panel = new AgentPanel(cwd, freehandWebviewType, `Freehand · ${branch} #${number}`, {
 			enableScripts: true,
 			retainContextWhenHidden: true,
-		});
+		}, restored, this.dock);
 		panel.iconPath = this.icon;
 		const session = new FreehandSession(this, this.bridge, panel, cwd, branch, executable, number, hash);
 		this.sessions.add(session);
@@ -229,12 +238,12 @@ class FreehandSession {
 	constructor(
 		private readonly gui: FreehandGui,
 		private readonly bridge: FreehandBridge,
-		readonly panel: vscode.WebviewPanel,
+		readonly panel: AgentPanel,
 		readonly cwd: string,
 		readonly branch: string,
 		readonly executable: string,
 		readonly number: number,
-		private readonly hash: string,
+		private hash: string,
 	) {
 		panel.onDidDispose(() => {
 			this.closed = true;
@@ -249,11 +258,13 @@ class FreehandSession {
 				this.focused = performance.now();
 			}
 		});
-		panel.webview.onDidReceiveMessage((value: unknown) => {
+		panel.onMessage((value: unknown) => {
 			if (typeof value !== 'object' || value === null || !('type' in value)) {
 				return;
 			}
-			if (value.type === 'retry') {
+			if (value.type === 'hash' && 'hash' in value && typeof value.hash === 'string' && /^#[A-Za-z0-9_.-]*$/.test(value.hash)) {
+				this.hash = value.hash;
+			} else if (value.type === 'retry') {
 				void this.start();
 			} else if (value.type === 'showLog') {
 				this.gui.showLog();
@@ -292,7 +303,8 @@ class FreehandSession {
 				enableScripts: true,
 				portMapping: [{ webviewPort: registration.port, extensionHostPort: registration.port }],
 			};
-			this.panel.webview.html = frameHtml(this.branch, this.cwd, this.hash, iframeUrl);
+			this.panel.render = () => frameHtml(this.branch, this.cwd, this.hash, iframeUrl);
+			this.panel.webview.html = this.panel.render();
 		} catch (error) {
 			if (this.closed) {
 				return;

@@ -6,6 +6,7 @@ import './styles/webview.css';
 
 function readBootConfig(root: HTMLElement): BootConfig {
 	return {
+		key: root.dataset.key ?? '',
 		agent: root.dataset.agent || 'Agent',
 		branch: root.dataset.branch || '',
 		cwd: root.dataset.cwd || '',

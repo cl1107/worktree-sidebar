@@ -1,3 +1,4 @@
+import { AgentDock, AgentPanel } from './agentPanel';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { realpath, stat } from 'node:fs/promises';
@@ -70,6 +71,7 @@ export class CodexGui implements vscode.Disposable {
 		readonly drafts: ChatDrafts,
 		readonly diffs: ChatDiffs,
 		private readonly notifySound: NotificationSoundNotifier = playNotificationSound,
+		private readonly dock?: AgentDock,
 	) {
 		this.icon = agentIcon(extension, 'codex');
 		this.media = vscode.Uri.joinPath(extension, 'media');
@@ -139,11 +141,11 @@ export class CodexGui implements vscode.Disposable {
 	private create(cwd: string, branch: string, executable: string, threadId?: string,
 		chat = newChatIdentity(cwd, threadId), restored?: vscode.WebviewPanel): CodexSession {
 		const number = 1 + Math.max(0, ...[...this.sessions].filter(session => session.cwd === cwd).map(session => session.number));
-		const panel = restored ?? vscode.window.createWebviewPanel('worktreeSidebar.codexGui', `Codex · ${branch} #${number}`, vscode.ViewColumn.Active, {
+		const panel = new AgentPanel(cwd, 'worktreeSidebar.codexGui', `Codex · ${branch} #${number}`, {
 			enableScripts: true,
 			retainContextWhenHidden: true,
 			localResourceRoots: [this.media],
-		});
+		}, restored, this.dock);
 		panel.iconPath = this.icon;
 		panel.webview.options = { enableScripts: true, localResourceRoots: [this.media] };
 		const saved = restored
@@ -158,7 +160,7 @@ export class CodexGui implements vscode.Disposable {
 		}
 		this.drafts.savePanelPermission('codex', chat, permission);
 		this.sessions.add(session);
-		panel.webview.html = agentEditorHtml(panel.webview, this.media, branch, cwd, { agent: 'Codex', files: true, model: true });
+		panel.webview.html = agentEditorHtml(panel.webview, this.media, branch, cwd, { key: chat.key, agent: 'Codex', files: true, model: true });
 		this.onChange();
 		return session;
 	}
@@ -414,7 +416,7 @@ class CodexSession {
 
 	constructor(
 		private readonly gui: CodexGui,
-		readonly panel: vscode.WebviewPanel,
+		readonly panel: AgentPanel,
 		readonly cwd: string,
 		readonly branch: string,
 		readonly executable: string,
@@ -443,7 +445,8 @@ class CodexSession {
 				this.flushNow();
 			}
 		});
-		panel.webview.onDidReceiveMessage((value: unknown) => this.receive(value));
+		panel.onFile = file => this.addFiles([file]);
+		panel.onMessage((value: unknown) => this.receive(value));
 	}
 
 	focus(): void {
@@ -1331,6 +1334,7 @@ class CodexSession {
 	}
 
 	private flushNow(): void {
+		this.panel.updateSession(this.chatName, Boolean(this.turn));
 		if (!this.ready || this.closed) {
 			return;
 		}
@@ -1347,6 +1351,7 @@ class CodexSession {
 	}
 
 	private schedule(): void {
+		this.panel.updateSession(this.chatName, Boolean(this.turn));
 		if (!this.ready || this.closed) {
 			return;
 		}

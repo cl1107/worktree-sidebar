@@ -92,7 +92,7 @@ export class Terminals implements vscode.Disposable {
 	}
 
 	count(node: WorktreeNode): number {
-		return this.inDirectory(node.location);
+		return this.sessions(node).length;
 	}
 
 	inDirectory(location: string): number {
@@ -150,6 +150,10 @@ export class Terminals implements vscode.Disposable {
 		return (await vscode.window.showQuickPick(presets.map(preset => ({
 			label: preset.name, description: preset.executable, preset,
 		})), { placeHolder: 'Select an Agent preset' }))?.preset;
+	}
+
+	openTerminals(node: WorktreeNode): vscode.Terminal[] {
+		return this.sessions(node).map(([terminal]) => terminal);
 	}
 
 	private sessions(node: WorktreeNode): [vscode.Terminal, ManagedTerminal][] {

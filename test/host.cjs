@@ -298,7 +298,31 @@ exports.run = async () => {
 		vscode.window.showQuickPick = async items => (await items)[0];
 		mark('Freehand opens isolated web editors, tracks them in the session menu, and supports the terminal setting');
 
+		await run('copilot', aNode);
+		const copilotTab = () => vscode.window.tabGroups.all.flatMap(group => group.tabs).find(tab => tab.label.startsWith('Copilot · '));
+		await until(() => !!copilotTab(), 'Copilot should open an Agent Host editor');
+		await run('moveAgentToSidebar');
+		await until(() => !copilotTab(), 'Copilot should move to the secondary sidebar');
+		assert(tree.getTreeItem(aNode).description.includes('1 Copilot chat'));
+		const referenceEditor = await vscode.window.showTextDocument(documents[0]);
+		referenceEditor.selection = new vscode.Selection(0, 0, 0, 2);
+		await run('referenceSelection');
+		await run('referenceFile');
+		await run('moveAgentToEditor');
+		await until(() => !!copilotTab(), 'Copilot should return to the editor');
+		await vscode.window.tabGroups.close(copilotTab());
+		await until(() => !tree.getTreeItem(aNode).description.includes('Copilot chat'), 'Closing Copilot should release the session');
+		assert.deepEqual(errors, []);
+		await config().update('guiLocation', 'sidebar', vscode.ConfigurationTarget.Global);
+		await run('copilot', bNode);
+		await until(() => tree.getTreeItem(bNode).description.includes('1 Copilot chat') && !copilotTab(), 'Copilot should open in the sidebar');
+		await run('closeAgentView');
+		await until(() => !tree.getTreeItem(bNode).description.includes('Copilot chat'), 'Closing the sidebar session should remove it');
+		await config().update('guiLocation', undefined, vscode.ConfigurationTarget.Global);
+		mark('Copilot GUI moves between editor and sidebar and accepts file and code references');
+
 		if (process.env.WORKTREE_TEST_INSTALLED_CLI === '1') {
+			await config().update('copilotInterface', 'tui', vscode.ConfigurationTarget.Global);
 			await config().update('codexInterface', 'tui', vscode.ConfigurationTarget.Global);
 			await config().update('agyInterface', 'tui', vscode.ConfigurationTarget.Global);
 			await config().update('freehandInterface', 'tui', vscode.ConfigurationTarget.Global);
@@ -317,6 +341,7 @@ exports.run = async () => {
 					close.dispose();
 				}
 			}
+			await config().update('copilotInterface', undefined, vscode.ConfigurationTarget.Global);
 			await config().update('codexInterface', undefined, vscode.ConfigurationTarget.Global);
 			await config().update('agyInterface', undefined, vscode.ConfigurationTarget.Global);
 			await config().update('freehandInterface', undefined, vscode.ConfigurationTarget.Global);
