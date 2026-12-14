@@ -338,7 +338,7 @@ export class Repository {
 		return current;
 	}
 
-	async moveChanges(source: MoveEndpoint, target: MoveEndpoint, checkEditors: () => Promise<void>): Promise<string> {
+	async moveChanges(source: MoveEndpoint, target: MoveEndpoint, checkEditors: () => Promise<void>): Promise<void> {
 		await this.checkMove(source, target);
 		await checkEditors();
 		const marker = `Worktrees move ${randomUUID()}`;
@@ -363,10 +363,19 @@ export class Repository {
 			}
 			await this.checkIgnoredMovePaths(target.location, { oid, base, index, untracked });
 			await git(target.location, 'stash', 'apply', '--index', oid);
-			return oid;
 		} catch (error) {
 			const recovery = saved ? `Backup stash retained: ${saved}.` : `Inspect the shared stash list for “${marker}” before retrying.`;
 			throw new Error(`Could not complete the move. ${recovery} ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+		}
+		await this.dropStash(saved);
+	}
+
+	private async dropStash(oid: string): Promise<void> {
+		const records = await this.run('stash', 'list', '--format=%H%x00%gd');
+		const match = records.split('\n').find(record => record.startsWith(oid + '\0'));
+		const ref = match?.split('\0')[1];
+		if (ref) {
+			await this.run('stash', 'drop', ref);
 		}
 	}
 

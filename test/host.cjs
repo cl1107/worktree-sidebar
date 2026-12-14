@@ -612,8 +612,8 @@ exports.run = async () => {
 		assert(targetScm);
 		assert(targetScm.state.indexChanges.some(change => change.uri.fsPath === path.join(moveTarget, 'same.md')));
 		assert(targetScm.state.workingTreeChanges.some(change => change.uri.fsPath === path.join(moveTarget, 'same.md')));
-		assert.match(await git(existing, 'stash', 'list'), /Worktrees move/);
-		mark('Move command cancellation and dirty target are safe; confirmed move retains backup and opens target SCM');
+		assert.doesNotMatch(await git(existing, 'stash', 'list'), /Worktrees move/);
+		mark('Move command cancellation and dirty target are safe; confirmed move drops transfer stash and opens target SCM');
 
 		await fs.writeFile(path.join(moveTarget, 'same.md'), 'destination search content\n');
 		await fs.mkdir(path.join(moveTarget, 'node_modules'));

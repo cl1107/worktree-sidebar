@@ -742,17 +742,16 @@ export async function activate(context: vscode.ExtensionContext) {
 			detail: [
 				`From ${worktreeName(source.entry)} · ${source.location}`,
 				`To ${worktreeName(target.entry)} · ${target.location}`,
-				'Moves staged, unstaged and untracked changes. Ignored files stay in the source. A backup stash is retained.',
+				'Moves staged, unstaged and untracked changes. Ignored files stay in the source.',
 				'Pause Agents or other processes writing to these directories before proceeding.',
 			].join('\n'),
 		}, confirm) !== confirm) {
 			return;
 		}
-		let backup = '';
 		await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: 'Moving Worktree Changes' },
-			() => mutate(repo, async () => { backup = await repo.moveChanges(source, target, checkEditors); }));
-		const message = `Moved changes to ${worktreeName(target.entry)}. Backup stash: ${backup.slice(0, 12)}.`;
-		log.info(`Moved worktree changes from ${source.location} to ${target.location}. Backup stash: ${backup}`);
+			() => mutate(repo, () => repo.moveChanges(source, target, checkEditors)));
+		const message = `Moved changes to ${worktreeName(target.entry)}.`;
+		log.info(`Moved worktree changes from ${source.location} to ${target.location}.`);
 		try {
 			await showSourceControl(target.location);
 			void vscode.window.showInformationMessage(message);

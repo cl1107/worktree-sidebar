@@ -153,7 +153,7 @@ test('status reports both change sides, rename paths, and ahead/behind from loca
 	]);
 });
 
-test('move transfers index, working files and untracked files while retaining the exact backup', async t => {
+test('move transfers index, working files and untracked files without leaving a stash behind', async t => {
 	const { root, base, repo } = await fixture(t);
 	const dst = path.join(root, '目标 checkout');
 	const head = await repo.resolve('refs/heads/main');
@@ -171,13 +171,12 @@ test('move transfers index, working files and untracked files while retaining th
 	await assert.rejects(repo.moveChanges(source, target, async () => {}), /target worktree must be clean/);
 	assert.equal((await git(base, 'rev-parse', 'refs/stash')).trim(), old);
 	await fs.unlink(path.join(dst, 'dirty'));
-	const backup = await repo.moveChanges(source, target, async () => {});
-	assert.notEqual(backup, old);
+	await repo.moveChanges(source, target, async () => {});
 	assert.equal(await repo.dirty(source.entry), false);
 	assert.equal(await git(dst, 'show', ':same.md'), 'staged\n');
 	assert.equal(await fs.readFile(path.join(dst, 'same.md'), 'utf8'), 'staged\nworking\n');
 	assert.equal(await fs.readFile(path.join(dst, '新 file'), 'utf8'), 'untracked');
-	assert.deepEqual((await git(base, 'stash', 'list', '--format=%H')).trim().split('\n'), [backup, old]);
+	assert.deepEqual((await git(base, 'stash', 'list', '--format=%H')).trim().split('\n'), [old]);
 });
 
 test('move failures leave the backup retrievable across worktrees', async t => {
