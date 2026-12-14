@@ -1,6 +1,6 @@
-import { CopilotGui } from './copilotGui';
+import { CopilotGui, copilotWebviewType } from './copilotGui';
 import { SessionNode, SessionTree } from './sessionTree';
-import { AgentDock, AgentPanel } from './agentPanel';
+import { AgentDock, AgentPanel, DockedAgentId, DockedSessionState, HistoryAgentId, SidebarWorktreeOption } from './agentPanel';
 import * as path from 'node:path';
 import { realpath, stat } from 'node:fs/promises';
 import * as vscode from 'vscode';
@@ -58,10 +58,26 @@ export async function activate(context: vscode.ExtensionContext) {
 	const sessionView = vscode.window.createTreeView('worktreeSidebar.sessions', { treeDataProvider: sessions });
 	context.subscriptions.push(sessionView, sessions.changed,
 		tree.onDidChangeTreeData(node => {
-			if (!node) sessions.changed.fire();
+			if (!node) {
+				sessions.changed.fire();
+				dock.refreshLauncher();
+			}
 		}),
 		dock.sessionChanged.event(() => sessions.changed.fire()),
 	);
+	async function verifyWorktreeByCwd(cwd: string): Promise<{ node: WorktreeNode; entry: Worktree } | undefined> {
+		await tree.refresh();
+		const node = tree.activeWorktree(cwd);
+		if (!node || node.location !== cwd) {
+			return undefined;
+		}
+		const entry = await node.parent.repo.get(node.entry.path);
+		const verified = await node.parent.repo.verifyCheckout(entry);
+		if (verified !== cwd) {
+			return undefined;
+		}
+		return { node, entry };
+	}
 	for (const [agent, gui] of [['codex', codex], ['agy', agy]] as const) {
 		const viewType = agent === 'codex' ? 'worktreeSidebar.codexGui' : 'worktreeSidebar.agyGui';
 		context.subscriptions.push(vscode.window.registerWebviewPanelSerializer(viewType, {
@@ -72,17 +88,11 @@ export async function activate(context: vscode.ExtensionContext) {
 						panel.dispose();
 						return;
 					}
-					await tree.refresh();
-					const node = tree.activeWorktree(chat.cwd);
-					if (!node || node.location !== chat.cwd) {
-						throw new Error('This chat’s worktree is unavailable.');
+					const verified = await verifyWorktreeByCwd(chat.cwd);
+					if (!verified) {
+						throw new Error('This chat’s worktree is unavailable or has changed.');
 					}
-					const entry = await node.parent.repo.get(node.entry.path);
-					const cwd = await node.parent.repo.verifyCheckout(entry);
-					if (cwd !== chat.cwd) {
-						throw new Error('This chat’s worktree has changed.');
-					}
-					gui.restore(panel, chat, worktreeName(entry), terminals.get(agent).executable);
+					gui.restore(panel, chat, worktreeName(verified.entry), terminals.get(agent).executable);
 				} catch (error) {
 					panel.dispose();
 					log.error(String(error));
@@ -99,21 +109,35 @@ export async function activate(context: vscode.ExtensionContext) {
 					panel.dispose();
 					return;
 				}
-				await tree.refresh();
-				const node = tree.activeWorktree(restored.cwd);
-				if (!node || node.location !== restored.cwd) {
-					throw new Error('This Freehand panel’s worktree is unavailable.');
+				const verified = await verifyWorktreeByCwd(restored.cwd);
+				if (!verified) {
+					throw new Error('This Freehand panel’s worktree is unavailable or has changed.');
 				}
-				const entry = await node.parent.repo.get(node.entry.path);
-				const cwd = await node.parent.repo.verifyCheckout(entry);
-				if (cwd !== restored.cwd) {
-					throw new Error('This Freehand panel’s worktree has changed.');
-				}
-				freehand.restore(panel, restored, worktreeName(entry), terminals.get('freehand').executable);
+				freehand.restore(panel, restored, worktreeName(verified.entry), terminals.get('freehand').executable);
 			} catch (error) {
 				panel.dispose();
 				log.error(String(error));
 				void vscode.window.showWarningMessage('Could not reopen a Freehand editor. See the Worktrees log for details.');
+			}
+		},
+	}));
+	context.subscriptions.push(vscode.window.registerWebviewPanelSerializer(copilotWebviewType, {
+		async deserializeWebviewPanel(panel, state: unknown) {
+			try {
+				const chat = readChatIdentity(state);
+				if (!chat) {
+					panel.dispose();
+					return;
+				}
+				const verified = await verifyWorktreeByCwd(chat.cwd);
+				if (!verified) {
+					throw new Error('This Copilot panel’s worktree is unavailable or has changed.');
+				}
+				copilot.restore(panel, chat, worktreeName(verified.entry));
+			} catch (error) {
+				panel.dispose();
+				log.error(String(error));
+				void vscode.window.showWarningMessage('Could not reopen a Copilot editor. See the Worktrees log for details.');
 			}
 		},
 	}));
@@ -140,10 +164,10 @@ export async function activate(context: vscode.ExtensionContext) {
 		}),
 	);
 
-	function register<T = Node>(name: string, action: (argument?: T) => unknown) {
-		context.subscriptions.push(vscode.commands.registerCommand('worktreeSidebar.' + name, async (argument?: T) => {
+	function register<T = Node>(name: string, action: (argument?: T, ...rest: unknown[]) => unknown) {
+		context.subscriptions.push(vscode.commands.registerCommand('worktreeSidebar.' + name, async (argument?: T, ...rest: unknown[]) => {
 			try {
-				return await action(argument);
+				return await action(argument, ...rest);
 			} catch (error) {
 				log.error(String(error));
 				if (await vscode.window.showErrorMessage(error instanceof Error ? error.message : String(error), 'Show Log') === 'Show Log') {
@@ -248,10 +272,45 @@ export async function activate(context: vscode.ExtensionContext) {
 	register<SessionNode>('undockSession', node => {
 		if (node?.target instanceof AgentPanel && node.target.inSidebar) node.target.move();
 	});
-	register<SessionNode>('closeSession', node => node?.target.dispose());
-	register('moveAgentToSidebar', () => dock.show());
+	register<SessionNode>('closeSession', node => {
+		if (node?.target instanceof AgentPanel) node.target.dispose(true);
+		else node?.target.dispose();
+	});
+	register<unknown>('moveAgentToSidebar', (resource, context) => dock.showFromContext(resource, context));
 	register('moveAgentToEditor', () => dock.current?.move());
-	register('closeAgentView', () => dock.current?.dispose());
+	register('closeAgentView', () => dock.closeCurrent());
+	register('newSidebarAgent', async () => {
+		const worktree = await pickWorktree(undefined);
+		if (!worktree) return;
+		const agents = availableGuiAgents();
+		if (!agents.length) {
+			throw new Error('No GUI agent presets are enabled.');
+		}
+		const picked = agents.length === 1
+			? agents[0]
+			: await vscode.window.showQuickPick(agents.map(item => ({ label: item.label, id: item.id })), {
+				title: `New Sidebar Session · ${worktreeName(worktree.entry)}`,
+			});
+		if (picked) {
+			await openSession(worktree, true, terminals.get(picked.id), undefined, 'sidebar');
+		}
+	});
+	register('resumeSidebarHistory', async () => {
+		const worktree = await pickWorktree(undefined);
+		if (!worktree) return;
+		const agents = availableHistoryAgents();
+		if (!agents.length) {
+			throw new Error('No GUI agents with session history are enabled.');
+		}
+		const picked = agents.length === 1
+			? agents[0]
+			: await vscode.window.showQuickPick(agents.map(item => ({ label: `${item.label} History…`, id: item.id })), {
+				title: `Resume History in Side Bar · ${worktreeName(worktree.entry)}`,
+			});
+		if (picked) {
+			await openHistory(worktree, picked.id, 'sidebar');
+		}
+	});
 	register('referenceFile', () => dock.reference(false, file => tree.activeWorktree(file)?.location));
 	register('referenceSelection', () => dock.reference(true, file => tree.activeWorktree(file)?.location));
 	register<vscode.Uri | Node>('addToCodex', async argument => {
@@ -353,7 +412,61 @@ export async function activate(context: vscode.ExtensionContext) {
 		}
 	});
 
-	async function openSession(node: WorktreeNode, fresh: boolean, preset?: Preset, folder?: vscode.Uri) {
+	function isGuiPreset(preset: Preset): boolean {
+		const config = vscode.workspace.getConfiguration('worktreeSidebar');
+		return (preset.id === 'copilot' && config.get('copilotInterface') === 'gui')
+			|| useCodexGui(preset)
+			|| (preset.id === 'agy' && config.get('agyInterface') === 'gui')
+			|| useFreehandWeb(preset);
+	}
+
+	function tryGetPreset(id: string): Preset | undefined {
+		try {
+			return terminals.get(id);
+		} catch {
+			return undefined;
+		}
+	}
+
+	function availableGuiAgents(): { id: DockedAgentId; label: string }[] {
+		const result: { id: DockedAgentId; label: string }[] = [];
+		for (const id of ['codex', 'agy', 'freehand', 'copilot'] as const) {
+			const preset = tryGetPreset(id);
+			if (preset && isGuiPreset(preset)) {
+				result.push({ id, label: preset.name });
+			}
+		}
+		return result;
+	}
+
+	function availableHistoryAgents(): { id: HistoryAgentId; label: string }[] {
+		const result: { id: HistoryAgentId; label: string }[] = [];
+		const codexPreset = tryGetPreset('codex');
+		if (codexPreset && useCodexGui(codexPreset)) {
+			result.push({ id: 'codex', label: codexPreset.name });
+		}
+		const agyPreset = tryGetPreset('agy');
+		if (agyPreset && vscode.workspace.getConfiguration('worktreeSidebar').get('agyInterface') === 'gui') {
+			result.push({ id: 'agy', label: agyPreset.name });
+		}
+		return result;
+	}
+
+	async function openHistory(node: WorktreeNode, agent: HistoryAgentId, target?: 'sidebar' | 'editor') {
+		await queue.run(node.parent.repo.id, async () => {
+			const entry = await node.parent.repo.get(node.entry.path);
+			const location = await node.parent.repo.verifyCheckout(entry);
+			const checkout = { ...node, entry, location };
+			const preset = terminals.get(agent);
+			if (agent === 'codex') {
+				await codex.pickHistory(checkout, preset, target);
+			} else {
+				await agy.pickHistory(checkout, preset, target);
+			}
+		});
+	}
+
+	async function openSession(node: WorktreeNode, fresh: boolean, preset?: Preset, folder?: vscode.Uri, target?: 'sidebar' | 'editor') {
 		await queue.run(node.parent.repo.id, async () => {
 			const entry = await node.parent.repo.get(node.entry.path);
 			const location = await node.parent.repo.verifyCheckout(entry);
@@ -363,18 +476,67 @@ export async function activate(context: vscode.ExtensionContext) {
 			}
 			const checkout = { ...node, entry, location };
 			if (preset?.id === 'copilot' && vscode.workspace.getConfiguration('worktreeSidebar').get('copilotInterface') === 'gui') {
-				await dock.open(() => copilot.open(checkout, fresh));
+				await dock.open(() => copilot.open(checkout, fresh), target);
 			} else if (preset && useCodexGui(preset)) {
-				await dock.open(() => codex.open(checkout, preset, fresh));
+				await dock.open(() => codex.open(checkout, preset, fresh), target);
 			} else if (preset?.id === 'agy' && vscode.workspace.getConfiguration('worktreeSidebar').get('agyInterface') === 'gui') {
-				await dock.open(() => agy.open(checkout, preset, fresh));
+				await dock.open(() => agy.open(checkout, preset, fresh), target);
 			} else if (preset && useFreehandWeb(preset)) {
-				await dock.open(() => freehand.open(checkout, preset, fresh));
+				await dock.open(() => freehand.open(checkout, preset, fresh), target);
 			} else {
 				await terminals.open(checkout, cwd, fresh, preset);
 			}
 		});
 	}
+
+	dock.setLauncher({
+		async restore(sidebarView: vscode.WebviewView, state: DockedSessionState): Promise<boolean> {
+			const cwd = state.agent === 'freehand' ? state.state.cwd : state.chat.cwd;
+			const verified = await verifyWorktreeByCwd(cwd);
+			if (!verified) {
+				return false;
+			}
+			const branch = worktreeName(verified.entry);
+			if (state.agent === 'codex') {
+				codex.restore(sidebarView, state.chat, branch, terminals.get('codex').executable);
+			} else if (state.agent === 'agy') {
+				agy.restore(sidebarView, state.chat, branch, terminals.get('agy').executable);
+			} else if (state.agent === 'freehand') {
+				freehand.restore(sidebarView, state.state, branch, terminals.get('freehand').executable);
+			} else {
+				copilot.restore(sidebarView, state.chat, branch);
+			}
+			return true;
+		},
+		worktrees(activeFile?: string): SidebarWorktreeOption[] {
+			const active = activeFile ? tree.activeWorktree(activeFile) : undefined;
+			const multiRepo = tree.repositories.length > 1;
+			return tree.repositories.flatMap(repo => repo.worktrees)
+				.filter(node => node.available)
+				.map(node => ({
+					cwd: node.location,
+					label: worktreeName(node.entry),
+					description: multiRepo ? path.basename(path.dirname(node.parent.repo.id)) : undefined,
+					selected: active?.location === node.location,
+				}));
+		},
+		agents: availableGuiAgents,
+		historyAgents: availableHistoryAgents,
+		async openNew(agent: DockedAgentId, cwd: string): Promise<void> {
+			const node = tree.activeWorktree(cwd);
+			if (!node || node.location !== cwd) {
+				throw new Error('This worktree is no longer available.');
+			}
+			await openSession(node, true, terminals.get(agent), undefined, 'sidebar');
+		},
+		async openHistory(agent: HistoryAgentId, cwd: string): Promise<void> {
+			const node = tree.activeWorktree(cwd);
+			if (!node || node.location !== cwd) {
+				throw new Error('This worktree is no longer available.');
+			}
+			await openHistory(node, agent, 'sidebar');
+		},
+	});
 
 	for (const { name, fresh, agent } of [
 		{ name: 'terminal', fresh: false, agent: false }, { name: 'newTerminal', fresh: true, agent: false },
@@ -403,8 +565,32 @@ export async function activate(context: vscode.ExtensionContext) {
 		if (!worktree) {
 			return;
 		}
-		const choices = terminals.sessionChoices(worktree, [...codex.choices(worktree), ...freehand.choices(worktree), ...agy.choices(worktree), ...copilot.choices(worktree)],
-			preset => openSession(worktree, true, preset));
+		const dockButton: vscode.QuickInputButton = {
+			iconPath: new vscode.ThemeIcon('layout-sidebar-right'),
+			tooltip: 'Open in Secondary Side Bar',
+		};
+		const choices = terminals.sessionChoices(
+			worktree,
+			[...codex.choices(worktree), ...freehand.choices(worktree), ...agy.choices(worktree), ...copilot.choices(worktree)],
+			preset => openSession(worktree, true, preset),
+			{
+				canDock: isGuiPreset,
+				start: preset => openSession(worktree, true, preset, undefined, 'sidebar'),
+				button: dockButton,
+			},
+		);
+		const historyAgents = worktree.available ? availableHistoryAgents() : [];
+		if (historyAgents.length) {
+			choices.push({ label: 'Resume History', kind: vscode.QuickPickItemKind.Separator });
+			for (const agent of historyAgents) {
+				choices.push({
+					label: `Resume ${agent.label} History…`,
+					buttons: [dockButton],
+					run: () => openHistory(worktree, agent.id),
+					runInSidebar: () => openHistory(worktree, agent.id, 'sidebar'),
+				});
+			}
+		}
 		function addActions(group: string, actions: [id: string, label: string][]): void {
 			choices.push({ label: group, kind: vscode.QuickPickItemKind.Separator });
 			for (const [id, label] of actions) {
@@ -436,11 +622,27 @@ export async function activate(context: vscode.ExtensionContext) {
 			}
 			addActions('Worktree Management', management);
 		}
-		const choice = await vscode.window.showQuickPick(choices, {
-			title: 'Worktree Actions · ' + worktreeName(worktree.entry),
-			placeHolder: 'Choose a session or worktree action',
+		const picker = vscode.window.createQuickPick<typeof choices[number]>();
+		picker.title = 'Worktree Actions · ' + worktreeName(worktree.entry);
+		picker.placeholder = 'Choose a session or worktree action';
+		picker.items = choices;
+		const picked = await new Promise<{ item: typeof choices[number]; sidebar: boolean } | undefined>(resolve => {
+			let settled = false;
+			const finish = (value?: { item: typeof choices[number]; sidebar: boolean }) => {
+				if (settled) return;
+				settled = true;
+				resolve(value);
+				picker.hide();
+			};
+			picker.onDidAccept(() => finish(picker.selectedItems[0] ? { item: picker.selectedItems[0], sidebar: false } : undefined));
+			picker.onDidTriggerItemButton(event => finish({ item: event.item, sidebar: true }));
+			picker.onDidHide(() => finish(undefined));
+			picker.show();
 		});
-		await choice?.run?.();
+		picker.dispose();
+		if (picked) {
+			await (picked.sidebar && picked.item.runInSidebar ? picked.item.runInSidebar() : picked.item.run?.());
+		}
 	});
 	async function showSourceControl(location: string): Promise<void> {
 		if (!gitApi) {

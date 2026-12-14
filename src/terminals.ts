@@ -61,7 +61,10 @@ export async function directExecutable(name: string): Promise<string> {
 
 type ManagedTerminal = { repo: string; location: string; cwd: string; agent?: { id: string; number: number; counterKey: string } };
 export type SessionFocus = { label: string; focus(): void };
-export type SessionChoice = vscode.QuickPickItem & { run?(): void | Thenable<unknown> };
+export type SessionChoice = vscode.QuickPickItem & {
+	run?(): void | Thenable<unknown>;
+	runInSidebar?(): void | Thenable<unknown>;
+};
 
 export class Terminals implements vscode.Disposable {
 	private readonly managed = new Map<vscode.Terminal, ManagedTerminal>();
@@ -162,7 +165,12 @@ export class Terminals implements vscode.Disposable {
 			.sort(([a], [b]) => (this.focused.get(b) ?? 0) - (this.focused.get(a) ?? 0));
 	}
 
-	sessionChoices(node: WorktreeNode, editors: SessionFocus[], start: (preset: Preset) => Promise<void>): SessionChoice[] {
+	sessionChoices(
+		node: WorktreeNode,
+		editors: SessionFocus[],
+		start: (preset: Preset) => Promise<void>,
+		sidebar?: { canDock(preset: Preset): boolean; start(preset: Preset): Promise<void>; button: vscode.QuickInputButton },
+	): SessionChoice[] {
 		const sessions = this.sessions(node).filter(([, info]) => !!info.agent);
 		const choices: SessionChoice[] = [];
 		if (editors.length) {
@@ -186,7 +194,13 @@ export class Terminals implements vscode.Disposable {
 		if (presets.length) {
 			choices.push({ label: 'New Session', kind: vscode.QuickPickItemKind.Separator });
 			for (const preset of presets) {
-				choices.push({ label: `New ${preset.name} Session`, run: () => start(preset) });
+				const dockable = Boolean(sidebar?.canDock(preset));
+				choices.push({
+					label: `New ${preset.name} Session`,
+					buttons: dockable && sidebar ? [sidebar.button] : undefined,
+					run: () => start(preset),
+					runInSidebar: dockable && sidebar ? () => sidebar.start(preset) : undefined,
+				});
 			}
 		}
 		return choices;

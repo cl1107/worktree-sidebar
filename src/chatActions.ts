@@ -37,6 +37,10 @@ export async function pickChatName(value: string, token: vscode.CancellationToke
 	return name?.trim() || undefined;
 }
 
+export function codexDeepLink(threadId: string): string {
+	return `codex://threads/${encodeURIComponent(threadId)}`;
+}
+
 export async function renameCodexChat(rpc: StdioRpc, threadId: string, name: string): Promise<void> {
 	await rpc.request('thread/name/set', { threadId, name });
 }

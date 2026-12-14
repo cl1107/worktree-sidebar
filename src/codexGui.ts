@@ -1,4 +1,4 @@
-import { AgentDock, AgentPanel } from './agentPanel';
+import { AgentDock, AgentPanel, Surface } from './agentPanel';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { realpath, stat } from 'node:fs/promises';
@@ -11,7 +11,7 @@ import {
 	chooseCodexPermission, codexLaunchPermission, CodexPermission, codexPermissionLabel, CodexSkill, codexTurnPermission,
 	copyResponse, withFileReferences,
 } from './chatComposer';
-import { ChatDiffs, ContextUsage, codexContextUsage, compactCodexChat, forkCodexChat, pickChatName, renameCodexChat, revertCodexChat } from './chatActions';
+import { ChatDiffs, ContextUsage, codexContextUsage, codexDeepLink, compactCodexChat, forkCodexChat, pickChatName, renameCodexChat, revertCodexChat } from './chatActions';
 import { ChatDrafts, ChatIdentity, ChatModel, readChatModel, DraftImage, newChatIdentity, readDraftImages } from './chatDrafts';
 import { WorktreeCompletion, filterChatCompletions, codexSkillCompletions, CodexSkillCompletion } from './chatCompletion';
 import { codexImageInput, readWorktreeChatImage } from './chatImages';
@@ -121,25 +121,39 @@ export class CodexGui implements vscode.Disposable {
 	}
 
 	newChat(session: CodexSession): void {
-		this.create(session.cwd, session.branch, session.executable);
+		const create = () => this.create(session.cwd, session.branch, session.executable);
+		if (session.panel.inSidebar && this.dock) {
+			void this.dock.open(create, 'sidebar');
+		} else {
+			create();
+		}
 	}
 
-	restore(panel: vscode.WebviewPanel, chat: ChatIdentity, branch: string, executable: string): void {
+	restore(panel: Surface, chat: ChatIdentity, branch: string, executable: string): void {
 		const existing = chat.nativeId ? this.matchingByThread(chat.cwd, chat.nativeId) : undefined;
 		if (existing && !existing.closed) {
-			panel.dispose();
-			existing.focus();
+			if ('onDidChangeViewState' in panel) {
+				panel.dispose();
+				existing.focus();
+			} else {
+				void this.dock?.show(existing.panel);
+			}
 			return;
 		}
 		this.create(chat.cwd, branch, executable, chat.nativeId, chat, panel);
 	}
 
 	openFork(session: CodexSession, id: string): void {
-		this.create(session.cwd, session.branch, session.executable, id);
+		const create = () => this.create(session.cwd, session.branch, session.executable, id);
+		if (session.panel.inSidebar && this.dock) {
+			void this.dock.open(create, 'sidebar');
+		} else {
+			create();
+		}
 	}
 
 	private create(cwd: string, branch: string, executable: string, threadId?: string,
-		chat = newChatIdentity(cwd, threadId), restored?: vscode.WebviewPanel): CodexSession {
+		chat = newChatIdentity(cwd, threadId), restored?: Surface): CodexSession {
 		const number = 1 + Math.max(0, ...[...this.sessions].filter(session => session.cwd === cwd).map(session => session.number));
 		const panel = new AgentPanel(cwd, 'worktreeSidebar.codexGui', `Codex · ${branch} #${number}`, {
 			enableScripts: true,
@@ -147,6 +161,7 @@ export class CodexGui implements vscode.Disposable {
 			localResourceRoots: [this.media],
 		}, restored, this.dock);
 		panel.iconPath = this.icon;
+		panel.serialize = () => ({ agent: 'codex', chat: { ...chat } });
 		panel.webview.options = { enableScripts: true, localResourceRoots: [this.media] };
 		const saved = restored
 			? this.drafts.panelPermission('codex', chat)
@@ -161,6 +176,7 @@ export class CodexGui implements vscode.Disposable {
 		this.drafts.savePanelPermission('codex', chat, permission);
 		this.sessions.add(session);
 		panel.webview.html = agentEditorHtml(panel.webview, this.media, branch, cwd, { key: chat.key, agent: 'Codex', files: true, model: true });
+		panel.stateChanged();
 		this.onChange();
 		return session;
 	}
@@ -232,9 +248,70 @@ export class CodexGui implements vscode.Disposable {
 		return server.modelsRequest;
 	}
 
+	async pickHistory(node: WorktreeNode, preset: Preset, target?: 'sidebar' | 'editor'): Promise<void> {
+		const name = process.platform === 'win32' && !path.extname(preset.executable) ? preset.executable + '.exe' : preset.executable;
+		const executable = await directExecutable(name);
+		const server = await this.server(executable);
+		const branch = worktreeName(node.entry);
+		try {
+			const threadId = await this.pickThreadId(node.location, branch, server);
+			if (!threadId) {
+				return;
+			}
+			let existing = this.matchingByThread(node.location, threadId);
+			if (existing?.closed) {
+				await existing.released;
+				existing = this.matchingByThread(node.location, threadId);
+			}
+			if (existing) {
+				if (target === 'sidebar' && this.dock && !existing.panel.inSidebar) {
+					await this.dock.show(existing.panel);
+				} else {
+					existing.focus();
+				}
+			} else if (this.dock) {
+				await this.dock.open(() => this.create(node.location, branch, preset.executable, threadId), target);
+			} else {
+				this.create(node.location, branch, preset.executable, threadId);
+			}
+		} finally {
+			this.idle(executable);
+		}
+	}
+
 	async history(session: CodexSession, server: Server): Promise<void> {
 		const token = session.cancellation.token;
 		if (token.isCancellationRequested) {
+			return;
+		}
+		const threadId = await this.pickThreadId(session.cwd, session.branch, server, token);
+		if (!threadId || session.closed) {
+			return;
+		}
+		let existing = this.matchingByThread(session.cwd, threadId);
+		if (existing?.closed) {
+			await existing.released;
+			existing = this.matchingByThread(session.cwd, threadId);
+		}
+		if (session.closed) {
+			return;
+		}
+		const target = session.panel.inSidebar ? 'sidebar' : undefined;
+		if (existing) {
+			if (target === 'sidebar' && this.dock && !existing.panel.inSidebar) {
+				await this.dock.show(existing.panel);
+			} else {
+				existing.focus();
+			}
+		} else if (target === 'sidebar' && this.dock) {
+			await this.dock.open(() => this.create(session.cwd, session.branch, session.executable, threadId), 'sidebar');
+		} else {
+			this.create(session.cwd, session.branch, session.executable, threadId);
+		}
+	}
+
+	private async pickThreadId(cwd: string, branch: string, server: Server, token?: vscode.CancellationToken): Promise<string | undefined> {
+		if (token?.isCancellationRequested) {
 			return;
 		}
 
@@ -242,20 +319,19 @@ export class CodexGui implements vscode.Disposable {
 			{ action: 'resume'; threadId: string } | { action: 'more'; cursor: string }
 		);
 		const picker = vscode.window.createQuickPick<HistoryItem>();
-		picker.title = `Codex History · ${session.branch}`;
+		picker.title = `Codex History · ${branch}`;
 		picker.placeholder = 'Search session titles in this worktree';
 		const subscriptions: vscode.Disposable[] = [];
 		let debounce: NodeJS.Timeout | undefined;
 		let revision = 0;
 		let closed = false;
-		let threadId: string | undefined;
 		try {
-			threadId = await new Promise<string | undefined>((resolve, reject) => {
+			return await new Promise<string | undefined>((resolve, reject) => {
 				const load = async (cursor: string | null) => {
 					const requestRevision = revision;
 					try {
 						const result = page(await server.rpc.request('thread/list', {
-							cwd: session.cwd, limit: 24, cursor, modelProviders: [], searchTerm: picker.value.trim() || null,
+							cwd, limit: 24, cursor, modelProviders: [], searchTerm: picker.value.trim() || null,
 						}));
 						if (closed || requestRevision !== revision) {
 							return;
@@ -264,11 +340,11 @@ export class CodexGui implements vscode.Disposable {
 						for (const value of result.data) {
 							const thread = record(value);
 							const id = string(thread?.id);
-							const cwd = string(thread?.cwd);
-							if (!id || !cwd) {
+							const threadCwd = string(thread?.cwd);
+							if (!id || !threadCwd) {
 								throw new Error('Codex returned a session without an ID or working directory.');
 							}
-							if (cwd === session.cwd) {
+							if (threadCwd === cwd) {
 								items.push({
 									action: 'resume',
 									threadId: id,
@@ -291,8 +367,10 @@ export class CodexGui implements vscode.Disposable {
 						}
 					}
 				};
+				if (token) {
+					subscriptions.push(token.onCancellationRequested(() => resolve(undefined)));
+				}
 				subscriptions.push(
-				token.onCancellationRequested(() => resolve(undefined)),
 				picker.onDidHide(() => resolve(undefined)),
 				picker.onDidChangeValue(() => {
 					revision++;
@@ -323,22 +401,6 @@ export class CodexGui implements vscode.Disposable {
 			clearTimeout(debounce);
 			subscriptions.forEach(subscription => subscription.dispose());
 			picker.dispose();
-		}
-		if (!threadId || session.closed) {
-			return;
-		}
-		let existing = this.matchingByThread(session.cwd, threadId);
-		if (existing?.closed) {
-			await existing.released;
-			existing = this.matchingByThread(session.cwd, threadId);
-		}
-		if (session.closed) {
-			return;
-		}
-		if (existing) {
-			existing.focus();
-		} else {
-			this.create(session.cwd, session.branch, session.executable, threadId);
 		}
 	}
 
@@ -534,6 +596,7 @@ class CodexSession {
 		}
 		this.threadId = id;
 		this.chat.nativeId = id;
+		this.panel.stateChanged();
 		if (!resumed && this.selectedModel) {
 			this.gui.drafts.saveModel('codex', this.chat, this.selectedModel);
 		}
@@ -983,7 +1046,7 @@ class CodexSession {
 		if (this.turn) {
 			return;
 		}
-		const choices = ['Rename chat', 'Compact context', 'Fork chat', 'View worktree diff'];
+		const choices = ['Rename chat', 'Compact context', 'Fork chat', 'Copy deep link', 'View worktree diff'];
 		const choice = await vscode.window.showQuickPick(choices, { title: 'Codex Chat' }, this.cancellation.token);
 		if (!choice || this.closed) {
 			return;
@@ -991,6 +1054,16 @@ class CodexSession {
 		if (choice === 'View worktree diff') {
 			await this.verifyDirectory();
 			await this.gui.diffs.openWorktree(this.cwd);
+			return;
+		}
+		if (choice === 'Copy deep link') {
+			if (!this.threadId) {
+				void vscode.window.showInformationMessage('Start a chat first to copy its deep link.');
+				return;
+			}
+			const link = codexDeepLink(this.threadId);
+			await vscode.env.clipboard.writeText(link);
+			void vscode.window.showInformationMessage(`Copied deep link: ${link}`);
 			return;
 		}
 		if (choice === 'Rename chat') {

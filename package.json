@@ -2,7 +2,7 @@
 	"name": "worktree-sidebar",
 	"displayName": "Worktrees",
 	"description": "Browse and manage local Git worktrees in one VS Code window.",
-	"version": "1.2.0",
+	"version": "1.2.4",
 	"publisher": "cl1107",
 	"icon": "assets/icons/extension-icon.png",
 	"license": "MIT",
@@ -20,7 +20,8 @@
 	"activationEvents": [
 		"onWebviewPanel:worktreeSidebar.codexGui",
 		"onWebviewPanel:worktreeSidebar.agyGui",
-		"onWebviewPanel:worktreeSidebar.freehandGui"
+		"onWebviewPanel:worktreeSidebar.freehandGui",
+		"onWebviewPanel:worktreeSidebar.copilotGui"
 	],
 	"extensionKind": [
 		"workspace"
@@ -75,14 +76,14 @@
 		"views": {
 			"worktreeSidebar": [
 				{
-					"id": "worktreeSidebar.sessions",
-					"name": "Sessions",
-					"initialSize": 1
-				},
-				{
 					"id": "worktreeSidebar.tree",
 					"name": "Worktrees",
 					"initialSize": 3
+				},
+				{
+					"id": "worktreeSidebar.sessions",
+					"name": "Sessions",
+					"initialSize": 1
 				}
 			],
 			"worktreeAgents": [
@@ -322,6 +323,18 @@
 				"icon": "$(close)"
 			},
 			{
+				"command": "worktreeSidebar.newSidebarAgent",
+				"title": "New Agent Session in Secondary Side Bar",
+				"category": "Worktrees",
+				"icon": "$(add)"
+			},
+			{
+				"command": "worktreeSidebar.resumeSidebarHistory",
+				"title": "Resume Agent History in Secondary Side Bar",
+				"category": "Worktrees",
+				"icon": "$(history)"
+			},
+			{
 				"command": "worktreeSidebar.referenceFile",
 				"title": "Add Current File to Agent",
 				"category": "Worktrees"
@@ -385,6 +398,11 @@
 					"command": "worktreeSidebar.revealFile",
 					"when": "resourceScheme == file",
 					"group": "2_files@2"
+				},
+				{
+					"command": "worktreeSidebar.moveAgentToSidebar",
+					"when": "resourceScheme == webview-panel && (editorTitleContextEditorId =~ /^mainThreadWebview-worktreeSidebar\\.(codex|agy|freehand|copilot)Gui$/ || resourceFilename =~ /^webview-worktreeSidebar\\.(codex|agy|freehand|copilot)Gui-/ || (!editorTitleContextEditorId && activeWebviewPanelId =~ /^worktreeSidebar\\.(codex|agy|freehand|copilot)Gui$/))",
+					"group": "7_new_window@30"
 				}
 			],
 			"view/title": [
@@ -409,19 +427,29 @@
 					"group": "diagnostics"
 				},
 				{
-					"command": "worktreeSidebar.moveAgentToSidebar",
-					"when": "view == worktreeSidebar.agentView",
+					"command": "worktreeSidebar.newSidebarAgent",
+					"when": "view == worktreeSidebar.agentView && !worktreeSidebar.hasDockedAgent",
 					"group": "navigation@0"
 				},
 				{
-					"command": "worktreeSidebar.moveAgentToEditor",
-					"when": "view == worktreeSidebar.agentView",
+					"command": "worktreeSidebar.resumeSidebarHistory",
+					"when": "view == worktreeSidebar.agentView && !worktreeSidebar.hasDockedAgent",
 					"group": "navigation@1"
 				},
 				{
-					"command": "worktreeSidebar.closeAgentView",
+					"command": "worktreeSidebar.moveAgentToSidebar",
 					"when": "view == worktreeSidebar.agentView",
 					"group": "navigation@2"
+				},
+				{
+					"command": "worktreeSidebar.moveAgentToEditor",
+					"when": "view == worktreeSidebar.agentView && worktreeSidebar.hasDockedAgent",
+					"group": "navigation@3"
+				},
+				{
+					"command": "worktreeSidebar.closeAgentView",
+					"when": "view == worktreeSidebar.agentView && worktreeSidebar.hasDockedAgent",
+					"group": "navigation@4"
 				}
 			],
 			"view/item/context": [

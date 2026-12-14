@@ -301,8 +301,15 @@ exports.run = async () => {
 		await run('copilot', aNode);
 		const copilotTab = () => vscode.window.tabGroups.all.flatMap(group => group.tabs).find(tab => tab.label.startsWith('Copilot · '));
 		await until(() => !!copilotTab(), 'Copilot should open an Agent Host editor');
-		await run('moveAgentToSidebar');
-		await until(() => !copilotTab(), 'Copilot should move to the secondary sidebar');
+		await vscode.window.showTextDocument(documents[0]);
+		const inactiveCopilot = copilotTab();
+		assert(inactiveCopilot && !inactiveCopilot.isActive, 'Copilot tab should be inactive before tab-context move');
+		await vscode.commands.executeCommand(
+			'worktreeSidebar.moveAgentToSidebar',
+			vscode.Uri.from({ scheme: 'webview-panel', path: 'webview-panel/webview-worktreeSidebar.copilotGui-test' }),
+			{ groupId: 0, editorIndex: inactiveCopilot.group.tabs.indexOf(inactiveCopilot) },
+		);
+		await until(() => !copilotTab(), 'Copilot should move to the secondary sidebar from tab context menu');
 		assert(tree.getTreeItem(aNode).description.includes('1 Copilot chat'));
 		const referenceEditor = await vscode.window.showTextDocument(documents[0]);
 		referenceEditor.selection = new vscode.Selection(0, 0, 0, 2);
@@ -310,6 +317,10 @@ exports.run = async () => {
 		await run('referenceFile');
 		await run('moveAgentToEditor');
 		await until(() => !!copilotTab(), 'Copilot should return to the editor');
+		await run('moveAgentToSidebar');
+		await until(() => !copilotTab(), 'Active Copilot should move to the secondary sidebar');
+		await run('moveAgentToEditor');
+		await until(() => !!copilotTab(), 'Copilot should return to the editor again');
 		await vscode.window.tabGroups.close(copilotTab());
 		await until(() => !tree.getTreeItem(aNode).description.includes('Copilot chat'), 'Closing Copilot should release the session');
 		assert.deepEqual(errors, []);

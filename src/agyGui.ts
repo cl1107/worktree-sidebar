@@ -1,4 +1,4 @@
-import { AgentDock, AgentPanel } from './agentPanel';
+import { AgentDock, AgentPanel, Surface } from './agentPanel';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { agyCompactCommand, agyContextUsage, agyFileSnapshots, ChatDiffs, ContextUsage, FileSnapshot, pickChatName } from './chatActions';
@@ -78,18 +78,22 @@ export class AgyGui implements vscode.Disposable {
 		}
 	}
 
-	restore(panel: vscode.WebviewPanel, chat: ChatIdentity, branch: string, executable: string): void {
+	restore(panel: Surface, chat: ChatIdentity, branch: string, executable: string): void {
 		const existing = chat.nativeId ? this.matching(chat.cwd).find(session => session.sessionId === chat.nativeId) : undefined;
 		if (existing) {
-			panel.dispose();
-			existing.focus();
+			if ('onDidChangeViewState' in panel) {
+				panel.dispose();
+				existing.focus();
+			} else {
+				void this.dock?.show(existing.panel);
+			}
 			return;
 		}
 		this.create(chat.cwd, branch, executable, chat.nativeId, chat, panel);
 	}
 
 	private create(cwd: string, branch: string, executable: string, sessionId?: string,
-		chat = newChatIdentity(cwd, sessionId), restored?: vscode.WebviewPanel): void {
+		chat = newChatIdentity(cwd, sessionId), restored?: Surface): void {
 		const number = 1 + Math.max(0, ...this.matching(cwd).map(session => session.number));
 		const panel = new AgentPanel(cwd, 'worktreeSidebar.agyGui', `Antigravity · ${branch} #${number}`, {
 			enableScripts: true,
@@ -97,6 +101,7 @@ export class AgyGui implements vscode.Disposable {
 			localResourceRoots: [this.media],
 		}, restored, this.dock);
 		panel.iconPath = this.icon;
+		panel.serialize = () => ({ agent: 'agy', chat: { ...chat } });
 		panel.webview.options = { enableScripts: true, localResourceRoots: [this.media] };
 		const preference = restored
 			? this.drafts.panelPermission('agy', chat)
@@ -115,11 +120,17 @@ export class AgyGui implements vscode.Disposable {
 			this.drafts.savePanelPermission('agy', chat, full ? { action: 'full' } : { action: 'option', value: mode });
 		}
 		panel.webview.html = agentEditorHtml(panel.webview, this.media, branch, cwd, { key: chat.key, agent: 'Antigravity', model: true });
+		panel.stateChanged();
 		this.onChange();
 	}
 
 	newChat(session: AgySession): void {
-		this.create(session.cwd, session.branch, session.executable);
+		const create = () => this.create(session.cwd, session.branch, session.executable);
+		if (session.panel.inSidebar && this.dock) {
+			void this.dock.open(create, 'sidebar');
+		} else {
+			create();
+		}
 	}
 
 	rememberPermission(choice: AgySettingChoice): Thenable<void> {
@@ -132,10 +143,100 @@ export class AgyGui implements vscode.Disposable {
 
 	resume(source: AgySession, sessionId: string): void {
 		const existing = this.matching(source.cwd).find(session => session.sessionId === sessionId);
+		const target = source.panel.inSidebar ? 'sidebar' : undefined;
 		if (existing) {
-			existing.focus();
+			if (target === 'sidebar' && this.dock && !existing.panel.inSidebar) {
+				void this.dock.show(existing.panel);
+			} else {
+				existing.focus();
+			}
+		} else if (target === 'sidebar' && this.dock) {
+			void this.dock.open(() => this.create(source.cwd, source.branch, source.executable, sessionId), 'sidebar');
 		} else {
 			this.create(source.cwd, source.branch, source.executable, sessionId);
+		}
+	}
+
+	async pickHistory(node: WorktreeNode, preset: Preset, target?: 'sidebar' | 'editor'): Promise<void> {
+		const cwd = node.location;
+		const branch = worktreeName(node.entry);
+		const name = process.platform === 'win32' && !path.extname(preset.executable) ? preset.executable + '.exe' : preset.executable;
+		const executable = await directExecutable(name);
+		const rpc = new StdioRpc({
+			executable, args: ['acp'], cwd, label: 'Antigravity ACP', jsonrpc: '2.0',
+			env: { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: 'true' },
+		}, () => {}, () => {}, () => {});
+		const items = new Map<string, HistoryItem>();
+		try {
+			const init = record(await rpc.request('initialize', {
+				protocolVersion: 1, clientInfo: { name: 'worktree_sidebar', title: 'Worktrees', version: this.version },
+				clientCapabilities: {},
+			}));
+			if (init?.protocolVersion !== 1) {
+				throw new Error('Antigravity did not negotiate ACP v1.');
+			}
+			const capabilities = record(init.agentCapabilities);
+			if (capabilities?.loadSession !== true || record(record(capabilities?.sessionCapabilities)?.list) === undefined) {
+				throw new Error('This version of Antigravity ACP does not support listing and loading sessions.');
+			}
+			const cursors = new Set<string>();
+			let cursor: string | undefined;
+			do {
+				const result = record(await rpc.request('session/list', { cwd, cursor }));
+				if (!Array.isArray(result?.sessions)) {
+					throw new Error('Antigravity returned an invalid session list.');
+				}
+				for (const value of result.sessions) {
+					const session = record(value);
+					const sessionId = string(session?.sessionId);
+					const sessionCwd = string(session?.cwd);
+					if (!sessionId || !sessionCwd) {
+						throw new Error('Antigravity returned a session without an ID or working directory.');
+					}
+					if (sessionCwd === cwd && !items.has(sessionId)) {
+						items.set(sessionId, {
+							sessionId,
+							label: this.drafts.name('agy', { key: sessionId, cwd, nativeId: sessionId })
+								|| string(session?.title)?.trim() || 'Untitled session',
+							description: string(session?.updatedAt),
+							detail: sessionId,
+						});
+					}
+				}
+				cursor = string(result.nextCursor);
+				if (cursor && cursors.has(cursor)) {
+					throw new Error('Antigravity repeated a session list cursor.');
+				}
+				if (cursor) {
+					cursors.add(cursor);
+				}
+			} while (cursor);
+		} finally {
+			rpc.close();
+		}
+		if (!items.size) {
+			void vscode.window.showInformationMessage(`No Antigravity history for ${branch}.`);
+			return;
+		}
+		const item = await vscode.window.showQuickPick([...items.values()], {
+			title: `Antigravity History · ${branch}`,
+			placeHolder: 'Search sessions in this worktree',
+			matchOnDetail: true,
+		});
+		if (!item) {
+			return;
+		}
+		const existing = this.matching(cwd).find(session => session.sessionId === item.sessionId);
+		if (existing) {
+			if (target === 'sidebar' && this.dock && !existing.panel.inSidebar) {
+				await this.dock.show(existing.panel);
+			} else {
+				existing.focus();
+			}
+		} else if (this.dock) {
+			await this.dock.open(() => this.create(cwd, branch, preset.executable, item.sessionId), target);
+		} else {
+			this.create(cwd, branch, preset.executable, item.sessionId);
 		}
 	}
 
@@ -360,6 +461,7 @@ class AgySession {
 					throw new Error('Antigravity did not return a session ID.');
 				}
 				this.chat.nativeId = this.sessionId;
+				this.panel.stateChanged();
 				this.saveDraft();
 				this.options.adopt(result);
 				for (const event of this.openingUpdates) {

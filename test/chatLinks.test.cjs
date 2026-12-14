@@ -15,14 +15,23 @@ const vscode = {
 };
 const load = Module._load;
 let openTranscriptLink;
+let codexDeepLink;
 try {
 	Module._load = function (name, ...args) {
 		return name === 'vscode' ? vscode : load.call(this, name, ...args);
 	};
 	({ openTranscriptLink } = require('../out/agentEditor'));
+	({ codexDeepLink } = require('../out/chatActions'));
 } finally {
 	Module._load = load;
 }
+
+test('codexDeepLink builds codex thread deep links', () => {
+	assert.equal(
+		codexDeepLink('01a26e02-3ca2-7900-8412-f073d3b4b66e'),
+		'codex://threads/01a26e02-3ca2-7900-8412-f073d3b4b66e',
+	);
+});
 
 test('chat links open files in another workspace root but reject undeclared siblings and symlink escapes', async t => {
 	const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'worktrees-chat-links-')));

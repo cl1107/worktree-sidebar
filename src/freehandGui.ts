@@ -1,4 +1,4 @@
-import { AgentDock, AgentPanel } from './agentPanel';
+import { AgentDock, AgentPanel, Surface } from './agentPanel';
 import { randomUUID } from 'node:crypto';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
@@ -48,7 +48,7 @@ function loadingHtml(branch: string, cwd: string, hash: string): string {
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'">
 <title>Freehand · ${escapeHtml(branch)}</title>
 <style nonce="${nonce}">
-html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: var(--vscode-editor-background); color: var(--vscode-foreground); font: 13px/1.5 var(--vscode-font-family, sans-serif); }
+html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: var(--vscode-editor-background); color: var(--vscode-foreground); font-family: var(--vscode-font-family, sans-serif); font-size: var(--vscode-editor-font-size, var(--vscode-font-size, 14px)); line-height: 1.5; }
 .wrap { display: flex; align-items: center; justify-content: center; width: 100%; height: 100%; color: var(--vscode-descriptionForeground); }
 </style>
 </head>
@@ -73,9 +73,9 @@ function errorHtml(branch: string, cwd: string, hash: string, detail: string): s
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'">
 <title>Freehand · ${escapeHtml(branch)}</title>
 <style nonce="${nonce}">
-html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: var(--vscode-editor-background); color: var(--vscode-foreground); font: 13px/1.5 var(--vscode-font-family, sans-serif); }
+html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: var(--vscode-editor-background); color: var(--vscode-foreground); font-family: var(--vscode-font-family, sans-serif); font-size: var(--vscode-editor-font-size, var(--vscode-font-size, 14px)); line-height: 1.5; }
 .wrap { max-width: 560px; margin: 48px auto; padding: 0 24px; }
-h2 { margin: 0 0 8px; font-size: 15px; font-weight: 600; }
+h2 { margin: 0 0 8px; font-size: 1.15em; font-weight: 600; }
 p { margin: 0 0 16px; color: var(--vscode-descriptionForeground); white-space: pre-wrap; word-break: break-word; }
 .actions { display: flex; gap: 8px; }
 button { border: 0; border-radius: 2px; padding: 6px 14px; cursor: pointer; font: inherit; background: var(--vscode-button-background); color: var(--vscode-button-foreground); }
@@ -190,11 +190,11 @@ export class FreehandGui implements vscode.Disposable {
 		}
 	}
 
-	restore(panel: vscode.WebviewPanel, state: FreehandPanelState, branch: string, executable: string): void {
+	restore(panel: Surface, state: FreehandPanelState, branch: string, executable: string): void {
 		this.create(state.cwd, branch, executable, state.hash ?? '', panel);
 	}
 
-	private create(cwd: string, branch: string, executable: string, hash = '', restored?: vscode.WebviewPanel): void {
+	private create(cwd: string, branch: string, executable: string, hash = '', restored?: Surface): void {
 		const number = 1 + Math.max(0, ...this.matching(cwd).map(session => session.number));
 		const panel = new AgentPanel(cwd, freehandWebviewType, `Freehand · ${branch} #${number}`, {
 			enableScripts: true,
@@ -203,6 +203,7 @@ export class FreehandGui implements vscode.Disposable {
 		panel.iconPath = this.icon;
 		const session = new FreehandSession(this, this.bridge, panel, cwd, branch, executable, number, hash);
 		this.sessions.add(session);
+		panel.stateChanged();
 		this.onChange();
 		void session.start();
 	}
@@ -258,12 +259,14 @@ class FreehandSession {
 				this.focused = performance.now();
 			}
 		});
+		panel.serialize = () => ({ agent: 'freehand', state: { cwd: this.cwd, hash: this.hash || undefined } });
 		panel.onMessage((value: unknown) => {
 			if (typeof value !== 'object' || value === null || !('type' in value)) {
 				return;
 			}
 			if (value.type === 'hash' && 'hash' in value && typeof value.hash === 'string' && /^#[A-Za-z0-9_.-]*$/.test(value.hash)) {
 				this.hash = value.hash;
+				this.panel.stateChanged();
 			} else if (value.type === 'retry') {
 				void this.start();
 			} else if (value.type === 'showLog') {

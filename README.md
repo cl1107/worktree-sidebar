@@ -5,11 +5,13 @@
 
 在一个 VS Code 窗口中浏览和管理所有本地 Git Worktree，按 worktree 并行查看文件、处理变更、运行任务，以及启动终端或 AI Agent 会话。
 
+![Worktrees 插件界面预览](assets/screenshot.png)
+
 ## 核心特性
 
-- **统一 Worktree 侧栏**：自动发现同一仓库下的主工作树与所有 linked worktree，按需展开文件树、搜索文件，并实时展示改动数与上游领先/落后提交数。
+- **统一 Worktree 与 Sessions 侧栏**：活动栏 **Worktrees** 视图同时包含 **Sessions** 会话列表与 **Worktrees** 文件树——自动发现同一仓库下的主工作树与所有 linked worktree，按需展开文件树、搜索文件，并实时展示改动数、上游领先/落后提交数与活跃会话状态。
 - **多 AI Agent 原生集成**：在 worktree 行内一键打开或唤回 **Codex**、**Freehand**、**Antigravity**、**Copilot** 会话，更多会话（含 **Grok**）收拢在 `…` 菜单中。
-- **独立会话与工作树绑定**：Codex（`app-server`）、Freehand（`freehand web`）、Antigravity（`agy acp`）均以编辑器标签页绑定到目标 worktree 目录，支持同一窗口多分支并行开发，重启 VS Code 后可恢复标签页。
+- **独立会话、辅助侧边栏与代码引用**：Codex（`app-server`）、Freehand（`freehand web`）、Antigravity（`agy acp`）与 Copilot（Agent Host Protocol）均绑定到目标 worktree 目录，支持同一窗口多分支并行开发、编辑器与辅助侧边栏互移，以及编辑器内快捷键引用代码或文件；Codex、Antigravity 与 Freehand 标签页支持重启 VS Code 后恢复。
 - **完整 Git 与任务工作流**：无需加入多根工作区即可在原生 Source Control 查看改动、快进 Pull / 推送 Push、跨 worktree 迁移未提交改动、运行 npm scripts / shell 任务，以及基于提交图检查并安全清理已合并 worktree。
 
 ## 安装
@@ -33,7 +35,7 @@ code --install-extension cl1107.worktree-sidebar
 ## 快速开始
 
 1. 在 VS Code 中打开任意本地 Git 仓库或其 worktree 目录。
-2. 从活动栏打开 **Worktrees** 视图，当前仓库的所有 worktree 会自动列出。
+2. 从活动栏打开 **Worktrees** 视图，当前仓库的所有 worktree 会自动列出；打开任意终端或 Agent 后，上方 **Sessions** 视图会按 worktree 聚合展示所有活跃会话。
 3. 在目标 worktree 行上点击对应按钮：
    - **放大镜**：在当前 worktree 内快速搜文件
    - **终端 / Agent 图标**：打开或唤回对应 worktree 的会话
@@ -50,21 +52,22 @@ code --install-extension cl1107.worktree-sidebar
 | **Copilot** | Worktree 行内 | 内置聊天 GUI（Agent Host Protocol） | `worktreeSidebar.copilotInterface: "tui"` |
 | **Grok** | `…` 菜单 | 编辑器终端（`grok`） | — |
 
-### 辅助侧边栏与快捷引用
+### Sessions 会话列表、辅助侧边栏与快捷引用
 
-在 Codex、Antigravity、Freehand 或 Copilot 编辑器标题栏选择 **Move Agent to Secondary Side Bar**，即可将当前会话移到辅助侧边栏（默认在右侧）。选择 **Move Agent to Editor** 可移回编辑器。侧边栏一次显示一个会话，换入其他会话时，原会话会回到编辑器。
-
-在代码编辑器中按 **⌘⌥K**（Windows / Linux 用 **Ctrl+Alt+K**），可将所选代码、相对路径和行号添加到草稿。没有选区时添加当前文件引用。也可以通过右键菜单分别添加文件或选区。同一 worktree 打开多个 GUI 时，先选择目标会话。添加引用后由你确认并发送。
+- **Sessions 视图**：位于 Worktrees 侧栏顶部，按 worktree 分组列出所有已打开的 Agent GUI 与终端会话，实时标注 `Working`、`Unread`、`Side Bar` 状态。点击任意会话即可快速聚焦并联动定位所属 worktree；支持行内新建会话、一键移入/移出辅助侧边栏和关闭会话。
+- **辅助侧边栏停靠**：可在 Codex、Antigravity、Freehand 或 Copilot 的编辑器标题栏按钮、**编辑器标签页右键菜单**，或 **Sessions 视图** 行内选择 **Move Agent to Secondary Side Bar**（或 **Move Session to Secondary Side Bar**）将当前会话移到辅助侧边栏（默认在右侧）；选择 **Move Agent to Editor** 可移回编辑器。辅助侧边栏一次显示一个会话，换入其他会话时原会话会自动回到编辑器。也可以将 `worktreeSidebar.guiLocation` 设为 `"sidebar"`，让新建 GUI 会话默认直接打开在辅助侧边栏。
+- **代码与文件快捷引用**：在代码编辑器中按 **⌘⌥K**（Windows / Linux 用 **Ctrl+Alt+K**），可将所选代码、相对路径和行号添加到当前 worktree 的 Agent 草稿；没有选区时添加当前文件引用。也可以通过编辑器右键菜单 **Add Selection to Agent** / **Add Current File to Agent** 分别添加。同一 worktree 打开多个 GUI 时，会先选择目标会话；引用内容填入草稿后由你确认发送。
 
 ### Copilot GUI
 
 使用本机 VS Code 的 Agent Host Protocol（AHP）连接 Copilot。请先在 VS Code 中登录 GitHub Copilot 并启用 Agent Host。插件使用随 VS Code 提供的 `code-tunnel agent endpoints` 发现本机套接字，按所选 worktree 创建会话。支持流式回复、文件与符号补全、工具审批和停止当前轮次。已在 macOS 的 VS Code 1.150 上验证本机连接。
 
-### 内置聊天能力（Codex / Antigravity）
+### 内置聊天能力（Codex / Antigravity / Copilot）
 
-- **上下文与补全**：输入 `@` 搜索当前 worktree 文件、目录与代码符号；输入 `/`（Codex 亦支持 `$`）唤起技能与命令；支持右键 **Add to Codex** 或按住 Shift 拖入文件。
-- **附件与消息队列**：支持粘贴/拖入图片、回复中排队追问（Codex 支持 **Steer**）与停止当前轮次。
-- **模型、权限与历史**：分别记忆模型、推理强度与权限模式（Manual approval / Approve for me / Full access）；支持按当前 worktree 搜索并恢复历史会话、改名、压缩上下文、查看 Diff 以及提示音通知。
+- **上下文与补全**：输入 `@` 搜索当前 worktree 文件、目录与代码符号；Codex 与 Antigravity 支持输入 `/`（Codex 亦支持 `$`）唤起技能与命令，支持右键 **Add to Codex** 或按住 Shift 拖入文件。
+- **流式渲染与长会话性能**：支持 Markdown 与代码块增量渲染、折叠活动步骤延迟挂载与已完成回合 `content-visibility` 优化，减少长会话滚动与流式输出开销；Codex 与 Antigravity 会统计并展示每轮活动耗时。
+- **附件与消息队列**：Codex 与 Antigravity 支持粘贴/拖入图片、回复中排队追问（Codex 支持 **Steer**）与停止当前轮次。
+- **模型、权限、历史与通知**：Codex 与 Antigravity 提供内联模型与思考程度下拉选择并分别记忆偏好与权限模式（Manual approval / Approve for me / Full access），运行中切换配置会暂存至下一轮生效；支持按当前 worktree 搜索并恢复历史会话、改名、分叉/回退、压缩上下文、查看 Diff，以及审批、提问与任务完成时的提示音通知。
 
 ### Freehand Web UI
 
@@ -73,7 +76,7 @@ code --install-extension cl1107.worktree-sidebar
 
 ## Worktree 操作
 
-- **文件与定位**：直接展开目录或用 **Find File in Worktree** 搜索；编辑器标题右键可 **Reveal in Worktree File Tree**。
+- **文件树与定位**：直接展开目录或用 **Find File in Worktree** 搜索；文件树内文件/目录右键支持 **Open**、**Open to the Side**、**Reveal in Finder**、**Add to Codex**、**Open Terminal Here**，以及 **Copy Path / Copy Relative Path / Copy Name**；编辑器标题右键可 **Reveal in Worktree File Tree**。
 - **Git 协作**：右键 **View Changes in Source Control** 无需修改工作区即可在原生 SCM 查看 Diff 和提交；支持 **Pull Worktree**（干净且仅快进）、**Push Worktree**（自动跟踪上游）与 **Move Changes to Worktree…**（保留暂存与未跟踪文件并留存备份 stash）。
 - **任务与清理**：**Run Task in Worktree** 可在指定 worktree 执行 npm scripts、shell 命令或文件夹任务；仓库菜单的 **Review Merged Worktrees** 按提交图核对合并状态，移除前自动校验目录干净、无未保存文件且已关闭相关终端与编辑器（Detached HEAD 自动创建保留分支）。
 

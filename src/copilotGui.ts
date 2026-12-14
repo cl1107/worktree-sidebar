@@ -2,11 +2,11 @@ import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import * as vscode from 'vscode';
 import type { ChatState, StringOrMarkdown } from '@microsoft/agent-host-protocol' with { 'resolution-mode': 'import' };
-import { AgentDock, AgentPanel } from './agentPanel';
+import { AgentDock, AgentPanel, Surface } from './agentPanel';
 import { agentEditorHtml, openTranscriptLink } from './agentEditor';
 import { copyResponse, withFileReferences } from './chatComposer';
 import { WorktreeCompletion } from './chatCompletion';
-import { newChatIdentity } from './chatDrafts';
+import { ChatIdentity, newChatIdentity } from './chatDrafts';
 import { CopilotHost, localTransport } from './copilotHost';
 import { available, canonical, contains } from './git';
 import { message, record } from './stdioRpc';
@@ -59,6 +59,8 @@ function transcript(state: ChatState, reset: boolean) {
 	return { rows, approvals };
 }
 
+export const copilotWebviewType = 'worktreeSidebar.copilotGui';
+
 export class CopilotGui {
 	private readonly panels = new Set<AgentPanel>();
 	constructor(private readonly media: vscode.Uri, private readonly dock: AgentDock, private readonly changed: () => void, private readonly log: vscode.LogOutputChannel) {}
@@ -75,19 +77,36 @@ export class CopilotGui {
 	open(node: WorktreeNode, fresh: boolean) {
 		const existing = this.choices(node)[0];
 		if (!fresh && existing) return existing.focus();
-		const branch = worktreeName(node.entry);
+		this.create(node.location, worktreeName(node.entry));
+	}
+
+	restore(surface: Surface, chat: ChatIdentity, branch: string) {
+		this.create(chat.cwd, branch, chat, surface);
+	}
+
+	private create(cwd: string, branch: string, chat = newChatIdentity(cwd), restored?: Surface) {
 		let number = 1;
-		while (this.choices(node).some(item => item.label === `Copilot · ${branch} #${number}`)) number++;
-		const panel = new AgentPanel(node.location, 'worktreeSidebar.copilotGui', `Copilot · ${branch} #${number}`,
-			{ enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [this.media] }, undefined, this.dock);
+		const titles = new Set([...this.panels].filter(panel => panel.cwd === cwd).map(panel => panel.title));
+		while (titles.has(`Copilot · ${branch} #${number}`)) number++;
+		const panel = new AgentPanel(cwd, copilotWebviewType, `Copilot · ${branch} #${number}`,
+			{ enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [this.media] }, restored, this.dock);
 		this.panels.add(panel);
-		const session = new CopilotSession(panel, () => this.open(node, true));
+		const session = new CopilotSession(panel, chat, () => {
+			const start = () => this.create(cwd, branch);
+			if (panel.inSidebar) {
+				void this.dock.open(start, 'sidebar');
+			} else {
+				start();
+			}
+		});
+		panel.serialize = () => ({ agent: 'copilot', chat: { ...session.chat } });
 		panel.onDidDispose(() => {
 			this.panels.delete(panel);
 			void session.dispose().catch(error => this.log.error(message(error)));
 			this.changed();
 		});
-		panel.webview.html = agentEditorHtml(panel.webview, this.media, branch, node.location, { key: session.chat.key, agent: 'Copilot', model: false });
+		panel.webview.html = agentEditorHtml(panel.webview, this.media, branch, cwd, { key: session.chat.key, agent: 'Copilot', model: false });
+		panel.stateChanged();
 		this.changed();
 	}
 
@@ -98,7 +117,6 @@ export class CopilotGui {
 
 class CopilotSession {
 	private readonly host = new CopilotHost(state => this.update(state), error => this.fail(error));
-	readonly chat;
 	private readonly completion;
 	private readonly files = new Set<string>();
 	private draft = '';
@@ -108,8 +126,7 @@ class CopilotSession {
 	private closed = false;
 	private timer?: NodeJS.Timeout;
 
-	constructor(private readonly panel: AgentPanel, private readonly newChat: () => void) {
-		this.chat = newChatIdentity(panel.cwd);
+	constructor(private readonly panel: AgentPanel, readonly chat: ChatIdentity, private readonly newChat: () => void) {
 		this.completion = new WorktreeCompletion(panel.cwd);
 		panel.onFile = file => {
 			this.files.add(path.relative(panel.cwd, file));
