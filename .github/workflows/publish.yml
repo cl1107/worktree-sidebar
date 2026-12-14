@@ -3,7 +3,6 @@ name: VS Code Extension
 on:
   pull_request:
   push:
-    branches: [master]
     tags: ['v*']
 
 permissions:
