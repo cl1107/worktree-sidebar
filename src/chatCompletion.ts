@@ -1,8 +1,19 @@
 import { realpath, stat } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { commonDir, contains, Repository } from './git';
 import { record } from './stdioRpc';
+
+export type WorktreeForFile = (location: string) => string | undefined;
+
+export async function droppedWorktreeFile(uri: string, cwd: string, worktreeForFile: WorktreeForFile): Promise<string> {
+	const file = await realpath(fileURLToPath(uri));
+	if (!contains(cwd, file) || worktreeForFile(file) !== cwd || !(await stat(file)).isFile()) {
+		throw new Error('Drop files from this editor’s worktree.');
+	}
+	return file;
+}
 
 const resultLimit = 20;
 const cacheLifetime = 5000;

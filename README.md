@@ -62,10 +62,14 @@ code --install-extension cl1107.worktree-sidebar
 
 使用本机 VS Code 的 Agent Host Protocol（AHP）连接 Copilot。请先在 VS Code 中登录 GitHub Copilot 并启用 Agent Host。插件使用随 VS Code 提供的 `code-tunnel agent endpoints` 发现本机套接字，按所选 worktree 创建会话。支持流式回复、文件与符号补全、工具审批和停止当前轮次。已在 macOS 的 VS Code 1.150 上验证本机连接。
 
+在输入框下方选择模型和推理强度。可用选项由 Agent Host 提供，新会话会沿用上次仍可用的选择。选择支持图片的模型后，可粘贴或拖入图片。输入 `/` 可搜索技能，也可以直接拖入当前 worktree 的文件。权限菜单只调整当前会话的工具审批方式。
+
+点击聊天顶部的 **History**，或在辅助侧边栏选择 Copilot 历史记录，即可搜索并继续当前 worktree 的 Agent Host 会话。关闭面板会保留已发送过消息的会话。历史记录按工作目录完整路径匹配。仅在 Copilot CLI 中保存的会话可能只出现在 CLI 的 `/resume` 列表中。
+
 ### 内置聊天能力（Codex / Antigravity / Copilot）
 
 - **上下文与补全**：输入 `@` 搜索当前 worktree 文件、目录与代码符号；Codex 与 Antigravity 支持输入 `/`（Codex 亦支持 `$`）唤起技能与命令，支持右键 **Add to Codex** 或按住 Shift 拖入文件。
-- **流式渲染与长会话性能**：支持 Markdown 与代码块增量渲染、折叠活动步骤延迟挂载与已完成回合 `content-visibility` 优化，减少长会话滚动与流式输出开销；Codex 与 Antigravity 会统计并展示每轮活动耗时。
+- **流式渲染与长会话性能**：支持 Markdown 与代码块增量渲染、折叠活动步骤延迟挂载与已完成回合 `content-visibility` 优化，减少长会话滚动与流式输出开销，并显示每轮活动耗时。
 - **附件与消息队列**：Codex 与 Antigravity 支持粘贴/拖入图片、回复中排队追问（Codex 支持 **Steer**）与停止当前轮次。
 - **模型、权限、历史与通知**：Codex 与 Antigravity 提供内联模型与思考程度下拉选择并分别记忆偏好与权限模式（Manual approval / Approve for me / Full access），运行中切换配置会暂存至下一轮生效；支持按当前 worktree 搜索并恢复历史会话、改名、分叉/回退、压缩上下文、查看 Diff，以及审批、提问与任务完成时的提示音通知。
 

@@ -1,3 +1,5 @@
+import { restoreAgyImages } from './agyImages';
+import { HistoryEntry, HistoryPage, historyTime } from './sessionHistory';
 import { AgentDock, AgentPanel, Surface } from './agentPanel';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
@@ -24,7 +26,6 @@ const modelPreference = 'agyGui.defaultModel';
 
 type AgyPrompt = QueuedPrompt<{ files: string[]; images: DraftImage[] }>;
 
-type HistoryItem = vscode.QuickPickItem & { sessionId: string };
 type Decision = { id: string; label: string };
 type Approval = { key: string; title: string; detail: string; decisions: Decision[] };
 type PendingApproval = { id: RpcId; view: Approval };
@@ -157,16 +158,57 @@ export class AgyGui implements vscode.Disposable {
 		}
 	}
 
-	async pickHistory(node: WorktreeNode, preset: Preset, target?: 'sidebar' | 'editor'): Promise<void> {
-		const cwd = node.location;
-		const branch = worktreeName(node.entry);
+	async listSessions(rpc: StdioRpc, cwd: string): Promise<HistoryEntry[]> {
+		const items = new Map<string, HistoryEntry>();
+		const cursors = new Set<string>();
+		let cursor: string | undefined;
+		do {
+			const result = record(await rpc.request('session/list', { cwd, cursor }));
+			if (!Array.isArray(result?.sessions)) {
+				throw new Error('Antigravity returned an invalid session list.');
+			}
+			for (const value of result.sessions) {
+				const session = record(value);
+				const sessionId = string(session?.sessionId);
+				const sessionCwd = string(session?.cwd);
+				if (!sessionId || !sessionCwd) {
+					throw new Error('Antigravity returned a session without an ID or working directory.');
+				}
+				if (sessionCwd === cwd && !items.has(sessionId)) {
+					const updated = session?.updatedAt;
+					if (updated != null && typeof updated !== 'string') {
+						throw new Error('Antigravity returned an invalid session update time.');
+					}
+					items.set(sessionId, {
+						sessionId,
+						label: this.drafts.name('agy', { key: sessionId, cwd, nativeId: sessionId })
+							|| string(session?.title)?.trim() || 'Untitled session',
+						description: updated == null || updated === '0001-01-01T00:00:00Z'
+							? undefined : historyTime(Date.parse(updated)),
+					});
+				}
+			}
+			cursor = string(result.nextCursor);
+			if (cursor && cursors.has(cursor)) {
+				throw new Error('Antigravity repeated a session list cursor.');
+			}
+			if (cursor) {
+				cursors.add(cursor);
+			}
+		} while (cursor);
+		return [...items.values()];
+	}
+
+	async listHistory(cwd: string, preset: Preset, signal?: AbortSignal): Promise<HistoryPage> {
 		const name = process.platform === 'win32' && !path.extname(preset.executable) ? preset.executable + '.exe' : preset.executable;
 		const executable = await directExecutable(name);
+		signal?.throwIfAborted();
 		const rpc = new StdioRpc({
 			executable, args: ['acp'], cwd, label: 'Antigravity ACP', jsonrpc: '2.0',
 			env: { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: 'true' },
 		}, () => {}, () => {}, () => {});
-		const items = new Map<string, HistoryItem>();
+		const cancel = () => rpc.close();
+		signal?.addEventListener('abort', cancel);
 		try {
 			const init = record(await rpc.request('initialize', {
 				protocolVersion: 1, clientInfo: { name: 'worktree_sidebar', title: 'Worktrees', version: this.version },
@@ -179,54 +221,35 @@ export class AgyGui implements vscode.Disposable {
 			if (capabilities?.loadSession !== true || record(record(capabilities?.sessionCapabilities)?.list) === undefined) {
 				throw new Error('This version of Antigravity ACP does not support listing and loading sessions.');
 			}
-			const cursors = new Set<string>();
-			let cursor: string | undefined;
-			do {
-				const result = record(await rpc.request('session/list', { cwd, cursor }));
-				if (!Array.isArray(result?.sessions)) {
-					throw new Error('Antigravity returned an invalid session list.');
-				}
-				for (const value of result.sessions) {
-					const session = record(value);
-					const sessionId = string(session?.sessionId);
-					const sessionCwd = string(session?.cwd);
-					if (!sessionId || !sessionCwd) {
-						throw new Error('Antigravity returned a session without an ID or working directory.');
-					}
-					if (sessionCwd === cwd && !items.has(sessionId)) {
-						items.set(sessionId, {
-							sessionId,
-							label: this.drafts.name('agy', { key: sessionId, cwd, nativeId: sessionId })
-								|| string(session?.title)?.trim() || 'Untitled session',
-							description: string(session?.updatedAt),
-							detail: sessionId,
-						});
-					}
-				}
-				cursor = string(result.nextCursor);
-				if (cursor && cursors.has(cursor)) {
-					throw new Error('Antigravity repeated a session list cursor.');
-				}
-				if (cursor) {
-					cursors.add(cursor);
-				}
-			} while (cursor);
+			return { items: await this.listSessions(rpc, cwd) };
 		} finally {
+			signal?.removeEventListener('abort', cancel);
 			rpc.close();
 		}
-		if (!items.size) {
+	}
+
+	async pickHistory(node: WorktreeNode, preset: Preset, target?: 'sidebar' | 'editor'): Promise<void> {
+		const { items } = await this.listHistory(node.location, preset);
+		const item = await this.pickSession(items, worktreeName(node.entry));
+		if (item) await this.resumeHistory(node, preset, item.sessionId, target);
+	}
+
+	async pickSession(items: HistoryEntry[], branch: string, token?: vscode.CancellationToken) {
+		if (!items.length) {
 			void vscode.window.showInformationMessage(`No Antigravity history for ${branch}.`);
 			return;
 		}
-		const item = await vscode.window.showQuickPick([...items.values()], {
+		return vscode.window.showQuickPick(items.map(item => ({ ...item, detail: item.sessionId })), {
 			title: `Antigravity History · ${branch}`,
 			placeHolder: 'Search sessions in this worktree',
 			matchOnDetail: true,
-		});
-		if (!item) {
-			return;
-		}
-		const existing = this.matching(cwd).find(session => session.sessionId === item.sessionId);
+		}, token);
+	}
+
+	async resumeHistory(node: WorktreeNode, preset: Preset, sessionId: string, target?: 'sidebar' | 'editor'): Promise<void> {
+		const cwd = node.location;
+		const branch = worktreeName(node.entry);
+		const existing = this.matching(cwd).find(session => session.sessionId === sessionId);
 		if (existing) {
 			if (target === 'sidebar' && this.dock && !existing.panel.inSidebar) {
 				await this.dock.show(existing.panel);
@@ -234,9 +257,9 @@ export class AgyGui implements vscode.Disposable {
 				existing.focus();
 			}
 		} else if (this.dock) {
-			await this.dock.open(() => this.create(cwd, branch, preset.executable, item.sessionId), target);
+			await this.dock.open(() => this.create(cwd, branch, preset.executable, sessionId), target);
 		} else {
-			this.create(cwd, branch, preset.executable, item.sessionId);
+			this.create(cwd, branch, preset.executable, sessionId);
 		}
 	}
 
@@ -450,6 +473,13 @@ class AgySession {
 				this.reset = true;
 				this.loadingSession = true;
 				this.options.adopt(await rpc.request('session/load', { ...params, sessionId }, 60000));
+				try {
+					for (const row of restoreAgyImages(this.cwd, sessionId, this.rows.values())) {
+						this.changed.add(row);
+					}
+				} catch (error) {
+					this.error = this.gui.report('Could not restore Antigravity images: ' + message(error));
+				}
 				if (this.replayTurn) {
 					this.activity.load(this.replayTurn, 'completed');
 				}
@@ -506,51 +536,9 @@ class AgySession {
 		if (!this.canList || !this.canLoad) {
 			throw new Error('This version of Antigravity ACP does not support listing and loading sessions.');
 		}
-		const items = new Map<string, HistoryItem>();
-		const cursors = new Set<string>();
-		let cursor: string | undefined;
-		do {
-			const result = record(await rpc.request('session/list', { cwd: this.cwd, cursor }));
-			if (!Array.isArray(result?.sessions)) {
-				throw new Error('Antigravity returned an invalid session list.');
-			}
-			for (const value of result.sessions) {
-				const session = record(value);
-				const sessionId = string(session?.sessionId);
-				const cwd = string(session?.cwd);
-				if (!sessionId || !cwd) {
-					throw new Error('Antigravity returned a session without an ID or working directory.');
-				}
-				if (cwd === this.cwd && !items.has(sessionId)) {
-					items.set(sessionId, {
-						sessionId,
-						label: this.gui.drafts.name('agy', { ...this.chat, nativeId: sessionId })
-							|| string(session?.title)?.trim() || 'Untitled session',
-						description: string(session?.updatedAt),
-						detail: sessionId,
-					});
-				}
-			}
-			cursor = string(result.nextCursor);
-			if (cursor && cursors.has(cursor)) {
-				throw new Error('Antigravity repeated a session list cursor.');
-			}
-			if (cursor) {
-				cursors.add(cursor);
-			}
-		} while (cursor && !this.closed);
-		if (this.closed) {
-			return;
-		}
-		if (!items.size) {
-			void vscode.window.showInformationMessage(`No Antigravity history for ${this.branch}.`);
-			return;
-		}
-		const item = await vscode.window.showQuickPick([...items.values()], {
-			title: `Antigravity History · ${this.branch}`,
-			placeHolder: 'Search sessions in this worktree',
-			matchOnDetail: true,
-		}, this.cancellation.token);
+		const items = await this.gui.listSessions(rpc, this.cwd);
+		if (this.closed) return;
+		const item = await this.gui.pickSession(items, this.branch, this.cancellation.token);
 		if (item && !this.closed) {
 			this.gui.resume(this, item.sessionId);
 		}

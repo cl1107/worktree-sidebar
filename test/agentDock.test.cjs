@@ -204,7 +204,8 @@ test('AgentDock persists docked session across reload and clears on user close o
 		agents: () => [{ id: 'codex', label: 'Codex' }],
 		historyAgents: () => [{ id: 'codex', label: 'Codex' }],
 		openNew: async () => {},
-		openHistory: async () => {},
+		listHistory: async () => ({ items: [] }),
+		resumeHistory: async () => {},
 	});
 	const view2 = createFakeView();
 	dock2.resolveWebviewView(view2);
@@ -223,7 +224,7 @@ test('AgentDock persists docked session across reload and clears on user close o
 	assert.ok(view2.webview.html.includes('New Session'));
 });
 
-test('AgentDock empty launcher dispatches newSession and resumeHistory actions', async () => {
+test('AgentDock launcher only resumes a listed session once, ignoring stale results', async () => {
 	const context = createContext();
 	const dock = new AgentDock(context);
 	const events = [];
@@ -233,7 +234,15 @@ test('AgentDock empty launcher dispatches newSession and resumeHistory actions',
 		agents: () => [{ id: 'codex', label: 'Codex' }, { id: 'copilot', label: 'Copilot CLI' }],
 		historyAgents: () => [{ id: 'codex', label: 'Codex' }],
 		openNew: async (agent, cwd) => { events.push(['new', agent, cwd]); },
-		openHistory: async (agent, cwd) => { events.push(['history', agent, cwd]); },
+		listHistory: async (agent, cwd, search) => {
+			events.push(['list', agent, cwd, search]);
+			return { items: [{ sessionId: search, label: 'Example' }] };
+		},
+		resumeHistory: async (agent, cwd, id) => {
+			events.push(['resume', agent, cwd, id]);
+			await Promise.resolve();
+			dock.detachLauncher();
+		},
 	});
 	const view = createFakeView();
 	dock.resolveWebviewView(view);
@@ -243,11 +252,27 @@ test('AgentDock empty launcher dispatches newSession and resumeHistory actions',
 	assert.ok(view.webview.posted.some(msg => msg.type === 'launcherState' && msg.worktrees.length === 1));
 
 	view.webview.emit({ type: 'newSession', agent: 'copilot', cwd: '/repo/a' });
-	view.webview.emit({ type: 'resumeHistory', agent: 'codex', cwd: '/repo/a' });
+	const query = { type: 'listHistory', agent: 'codex', cwd: '/repo/a', request: 1, search: 'first' };
+	view.webview.emit(query);
+	view.webview.emit({ ...query, request: 2, search: 'second' });
 	await new Promise(resolve => setImmediate(resolve));
-
+	const pages = view.webview.posted.filter(msg => msg.type === 'historyPage');
+	assert.deepEqual(pages.map(page => page.request), [2]);
+	const selection = { type: 'resumeHistory', request: 2, sessionId: 'second' };
+	view.webview.emit({ ...selection, sessionId: 'first' });
+	view.webview.emit(selection);
+	view.webview.emit(selection);
+	await new Promise(resolve => setImmediate(resolve));
 	assert.deepEqual(events, [
 		['new', 'copilot', '/repo/a'],
-		['history', 'codex', '/repo/a'],
+		['list', 'codex', '/repo/a', 'first'],
+		['list', 'codex', '/repo/a', 'second'],
+		['resume', 'codex', '/repo/a', 'second'],
 	]);
+});
+
+test('history timestamps use local calendar fields with seconds and a 24-hour clock', () => {
+	const { historyTime } = require('../out/sessionHistory');
+	assert.equal(historyTime(new Date(2026, 0, 2, 17, 4, 5).getTime()), '2026-01-02 17:04:05');
+	assert.equal(historyTime(new Date(2026, 9, 10, 0, 0, 0).getTime()), '2026-10-10 00:00:00');
 });

@@ -1697,36 +1697,70 @@ button.chat-image-thumbnail:hover:not(:disabled) {
 }
 
 .chat-image-dialog {
-	max-width: calc(100% - 28px);
-	max-height: calc(100% - 28px);
+	width: 100%;
+	height: 100%;
+	max-width: none;
+	max-height: none;
 	padding: 10px;
-	border: 1px solid var(--border-default, var(--separator));
-	border-radius: var(--radius-md, 12px);
-	background: var(--surface-elevated, var(--vscode-editorWidget-background));
-	box-shadow: var(--shadow-popover, 0 12px 32px rgb(0 0 0 / 0.35));
+	border: 0;
+	background: transparent;
+	color: var(--fg);
+	cursor: zoom-out;
+}
+
+.chat-image-dialog[open] {
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
 }
 
 .chat-image-dialog::backdrop {
 	background: rgb(0 0 0 / 68%);
 	backdrop-filter: blur(4px);
-	cursor: zoom-out;
 }
 
-.chat-image-dialog button {
+.chat-image-toolbar {
 	display: flex;
-	width: 28px;
-	min-width: 28px;
-	height: 28px;
-	padding: 0;
-	margin: 0 0 8px auto;
-	border-radius: var(--radius-sm, 8px);
+	align-self: center;
+	align-items: center;
+	gap: 2px;
+	padding: 4px;
+	border: 1px solid var(--border-default);
+	border-radius: var(--radius-md);
+	background: var(--surface-elevated);
+	box-shadow: var(--shadow-popover);
+	cursor: default;
 }
 
-.chat-image-dialog img {
-	display: block;
-	max-width: calc(100vw - 48px);
-	max-height: calc(100dvh - 80px);
-	margin-inline: auto;
-	border-radius: var(--radius-xs, 6px);
-	object-fit: contain;
+.chat-image-toolbar span {
+	width: 5ch;
+	text-align: center;
+	font-size: 0.9em;
+	font-variant-numeric: tabular-nums;
+}
+
+.chat-image-viewport {
+	display: flex;
+	flex: 1;
+	overflow: auto;
+	overscroll-behavior: contain;
+}
+
+.chat-image-viewport img {
+	flex: none;
+	/* VS Code caps images at the webview size. The preview controls its own zoom. */
+	max-width: none;
+	max-height: none;
+	margin: auto;
+	user-select: none;
+	touch-action: none;
+	cursor: zoom-in;
+}
+
+.chat-image-viewport img.zoomed {
+	cursor: grab;
+}
+
+.chat-image-viewport img.zoomed:active {
+	cursor: grabbing;
 }

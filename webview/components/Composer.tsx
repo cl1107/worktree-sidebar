@@ -80,7 +80,7 @@ export function Composer(): JSX.Element {
 		document.addEventListener('dragover', onDocDragOver);
 		document.addEventListener('drop', onDocImageDrop, true);
 
-		// Worktree file drag-and-drop (enabled for Codex)
+		// Worktree file drag-and-drop
 		const cleanupFileDrag: Array<() => void> = [];
 		if (chat.boot.files) {
 			const uriListTypes = ['application/vnd.code.uri-list', 'text/uri-list'];
@@ -332,7 +332,6 @@ export function Composer(): JSX.Element {
 						</button>
 						<button
 							id="skill"
-							hidden={chat.boot.agent === 'Copilot'}
 							class="ghost tool-btn"
 							type="button"
 							aria-label="Choose a skill or command"
@@ -345,7 +344,7 @@ export function Composer(): JSX.Element {
 						</button>
 						<button
 							id="permissions"
-							hidden={chat.boot.agent === 'Copilot'}
+							hidden={chat.boot.agent === 'Copilot' && !chat.store.serverState?.permission}
 							class="ghost tool-btn"
 							type="button"
 							aria-label="Choose chat permissions"

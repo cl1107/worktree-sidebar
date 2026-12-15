@@ -25,7 +25,6 @@ export function Header(): JSX.Element {
 				</button>
 				<button
 					id="history"
-					hidden={chat.boot.agent === 'Copilot'}
 					class="ghost"
 					type="button"
 					title="Browse session history"

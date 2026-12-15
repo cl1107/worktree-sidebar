@@ -1,3 +1,4 @@
+import { HistoryPage } from './sessionHistory';
 import { randomUUID } from 'node:crypto';
 import * as path from 'node:path';
 import { realpath } from 'node:fs/promises';
@@ -13,7 +14,7 @@ export type Surface = vscode.WebviewPanel | vscode.WebviewView;
 type Options = vscode.WebviewPanelOptions & vscode.WebviewOptions;
 
 export type DockedAgentId = 'codex' | 'agy' | 'freehand' | 'copilot';
-export type HistoryAgentId = 'codex' | 'agy';
+export type HistoryAgentId = 'codex' | 'agy' | 'copilot';
 
 export type DockedSessionState =
 	| { agent: 'codex' | 'agy'; chat: ChatIdentity }
@@ -33,7 +34,8 @@ export type SidebarLauncher = {
 	agents(): { id: DockedAgentId; label: string }[];
 	historyAgents(): { id: HistoryAgentId; label: string }[];
 	openNew(agent: DockedAgentId, cwd: string): Promise<void>;
-	openHistory(agent: HistoryAgentId, cwd: string): Promise<void>;
+	listHistory(agent: HistoryAgentId, cwd: string, search: string, cursor: string | undefined, signal: AbortSignal): Promise<HistoryPage>;
+	resumeHistory(agent: HistoryAgentId, cwd: string, sessionId: string): Promise<void>;
 };
 
 export function readDockedSessionState(value: unknown): DockedSessionState | undefined {
@@ -223,6 +225,10 @@ export class AgentDock implements vscode.WebviewViewProvider {
 	private lastEditor = vscode.window.activeTextEditor;
 	private launcher?: SidebarLauncher;
 	private launcherListener?: vscode.Disposable;
+	private history?: {
+		agent: HistoryAgentId; cwd: string; request: number; search: string; cursor?: string;
+		controller: AbortController; sessions: Set<string>; loading: boolean; opening: boolean;
+	};
 	private targetOverride?: 'sidebar' | 'editor';
 	private restoring = false;
 
@@ -264,7 +270,13 @@ export class AgentDock implements vscode.WebviewViewProvider {
 		void this.restoreOrRenderEmpty();
 	}
 
+	private cancelHistory() {
+		this.history?.controller.abort();
+		this.history = undefined;
+	}
+
 	detachLauncher() {
+		this.cancelHistory();
 		this.launcherListener?.dispose();
 		this.launcherListener = undefined;
 	}
@@ -338,6 +350,7 @@ export class AgentDock implements vscode.WebviewViewProvider {
 		if (!value || typeof value !== 'object' || !('type' in value)) return;
 		const message = value as Record<string, unknown>;
 		if (message.type === 'ready') {
+			this.cancelHistory();
 			this.refreshLauncher();
 			return;
 		}
@@ -347,11 +360,38 @@ export class AgentDock implements vscode.WebviewViewProvider {
 			}
 			return;
 		}
-		if (message.type === 'resumeHistory' && typeof message.agent === 'string' && typeof message.cwd === 'string') {
-			if (message.agent === 'codex' || message.agent === 'agy') {
-				await this.launcher?.openHistory(message.agent, message.cwd);
-			}
+		if (message.type === 'cancelHistory') {
+			this.cancelHistory();
 			return;
+		}
+		if (message.type === 'listHistory' && typeof message.request === 'number' && typeof message.cwd === 'string'
+			&& typeof message.search === 'string' && (message.agent === 'codex' || message.agent === 'agy' || message.agent === 'copilot')) {
+			if (this.history?.opening || this.history?.request === message.request) return;
+			this.cancelHistory();
+			this.history = {
+				agent: message.agent, cwd: message.cwd, request: message.request, search: message.search,
+				controller: new AbortController(), sessions: new Set(), loading: false, opening: false,
+			};
+			await this.loadHistory();
+			return;
+		}
+		const history = this.history;
+		if (history && message.request === history.request && !history.loading && !history.opening) {
+			if (message.type === 'moreHistory' && history.cursor) {
+				await this.loadHistory();
+				return;
+			}
+			if (message.type === 'resumeHistory' && typeof message.sessionId === 'string' && history.sessions.has(message.sessionId)) {
+				history.opening = true;
+				try {
+					await this.launcher?.resumeHistory(history.agent, history.cwd, message.sessionId);
+					if (this.history === history) throw new Error('The session did not open in the sidebar.');
+				} catch (error) {
+					history.opening = false;
+					this.historyError(history.request, error);
+				}
+				return;
+			}
 		}
 		if (message.type === 'dockPanel' && typeof message.index === 'number') {
 			const editors = this.editorPanels();
@@ -360,6 +400,28 @@ export class AgentDock implements vscode.WebviewViewProvider {
 				await this.show(panel);
 			}
 		}
+	}
+
+	private async loadHistory() {
+		const history = this.history;
+		if (!history || !this.launcher) return;
+		const { agent, cwd, request, search, cursor, controller } = history;
+		history.loading = true;
+		try {
+			const page = await this.launcher.listHistory(agent, cwd, search, cursor, controller.signal);
+			if (this.history !== history) return;
+			history.cursor = page.nextCursor;
+			for (const item of page.items) history.sessions.add(item.sessionId);
+			void this.view?.webview.postMessage({ type: 'historyPage', request, items: page.items, more: !!page.nextCursor });
+		} catch (error) {
+			if (this.history === history) this.historyError(request, error);
+		} finally {
+			history.loading = false;
+		}
+	}
+
+	private historyError(request: number, error: unknown) {
+		void this.view?.webview.postMessage({ type: 'historyError', request, error: String(error) });
 	}
 
 	private editorPanels(): AgentPanel[] {
@@ -732,11 +794,25 @@ button:disabled {
 	color: var(--vscode-descriptionForeground);
 	flex-shrink: 0;
 }
-.hidden { display: none; }
+#history-browser { gap: 10px; }
+.history-heading { display: flex; align-items: center; gap: 8px; }
+.history-heading button { padding: 5px; border: none; }
+#history-search {
+	width: 100%; padding: 7px 9px; font: inherit; border-radius: 4px;
+	background: var(--vscode-input-background); color: var(--vscode-input-foreground);
+	border: 1px solid var(--vscode-input-border, var(--line));
+}
+#history-search:focus { outline: 1px solid var(--vscode-focusBorder); }
+#history-results:empty, #history-status:empty, .hidden { display: none; }
+#history-results .secondary { display: grid; grid-template-columns: minmax(0, 1fr); gap: 3px; }
+#history-results .badge { margin: 0; font-variant-numeric: tabular-nums; }
+#history-status { overflow-wrap: anywhere; }
+#history-status.error { color: var(--vscode-errorForeground); }
+#history-more { justify-content: center; padding: 6px; }
 </style>
 </head>
 <body>
-<div class="shell">
+<div class="shell" id="launcher">
 	<div class="section">
 		<label class="label" for="worktree">Worktree</label>
 		<div class="picker">
@@ -762,6 +838,18 @@ button:disabled {
 		<div id="open-panels" class="stack"></div>
 	</div>
 </div>
+<div class="shell hidden" id="history-browser">
+	<div class="history-heading">
+		<button type="button" id="history-back" title="Back (Esc)" aria-label="Back">
+			<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M16 10H4m6-6-6 6 6 6"/></svg>
+		</button>
+		<strong class="panel-title" id="history-title"></strong>
+	</div>
+	<input type="search" id="history-search" aria-label="Search sessions" autocomplete="off">
+	<div id="history-results" class="stack"></div>
+	<div id="history-status" class="muted" role="status"></div>
+	<button type="button" class="hidden" id="history-more"></button>
+</div>
 <script nonce="${nonce}">
 const vscode = acquireVsCodeApi();
 const select = document.getElementById('worktree');
@@ -776,6 +864,123 @@ let selectedCwd = '';
 
 select.addEventListener('change', () => {
 	selectedCwd = select.value;
+});
+
+const launcher = document.getElementById('launcher');
+const browser = document.getElementById('history-browser');
+const back = document.getElementById('history-back');
+const search = document.getElementById('history-search');
+const results = document.getElementById('history-results');
+const statusEl = document.getElementById('history-status');
+const more = document.getElementById('history-more');
+let browsing;
+let revision = 0;
+let debounce;
+
+function showHistory(agent) {
+	if (!selectedCwd || browsing) return;
+	browsing = { agent: agent.id, cwd: selectedCwd, items: [] };
+	launcher.classList.add('hidden');
+	browser.classList.remove('hidden');
+	document.getElementById('history-title').textContent = agent.label + ' History · ' + select.selectedOptions[0].textContent;
+	search.placeholder = agent.id !== 'codex' ? 'Search by title or session ID' : 'Search session titles';
+	search.value = '';
+	search.focus();
+	loadHistory(false);
+}
+
+function closeHistory() {
+	if (!browsing || browsing.opening) return;
+	clearTimeout(debounce);
+	vscode.postMessage({ type: 'cancelHistory' });
+	browser.classList.add('hidden');
+	launcher.classList.remove('hidden');
+	results.replaceChildren();
+	historyEl.querySelector('[data-agent="' + browsing.agent + '"]')?.focus();
+	browsing = undefined;
+}
+
+function loadHistory(append, delay = 0) {
+	clearTimeout(debounce);
+	browsing.loading = true;
+	statusEl.classList.remove('error');
+	statusEl.textContent = 'Loading sessions…';
+	more.classList.add('hidden');
+	results.inert = true;
+	if (append) {
+		vscode.postMessage({ type: 'moreHistory', request: revision });
+		return;
+	}
+	browsing.more = false;
+	browsing.items = [];
+	results.replaceChildren();
+	const message = { type: 'listHistory', request: ++revision, agent: browsing.agent, cwd: browsing.cwd, search: search.value };
+	if (delay) debounce = setTimeout(() => vscode.postMessage(message), delay);
+	else vscode.postMessage(message);
+}
+
+function renderHistory() {
+	const term = search.value.trim().toLowerCase();
+	const fragment = document.createDocumentFragment();
+	for (const item of browsing.items) {
+		if (browsing.agent !== 'codex' && term && !(item.label + ' ' + item.sessionId).toLowerCase().includes(term)) continue;
+		const button = document.createElement('button');
+		button.className = 'secondary';
+		button.title = item.label + ' · ' + item.sessionId;
+		const label = document.createElement('span');
+		label.className = 'panel-title';
+		label.textContent = item.label;
+		button.append(label);
+		if (item.description) {
+			const time = document.createElement('span');
+			time.className = 'badge';
+			time.textContent = item.description;
+			button.append(time);
+		}
+		button.onclick = () => {
+			if (browsing.loading || browsing.opening) return;
+			browsing.opening = true;
+			search.disabled = back.disabled = results.inert = true;
+			more.classList.add('hidden');
+			label.textContent = 'Opening…';
+			vscode.postMessage({ type: 'resumeHistory', request: revision, sessionId: item.sessionId });
+		};
+		fragment.append(button);
+	}
+	results.replaceChildren(fragment);
+	statusEl.textContent = '';
+	if (!results.childElementCount && !browsing.more) {
+		statusEl.textContent = term ? 'No matching sessions.' : 'No sessions in this worktree.';
+	}
+	more.textContent = 'Load more sessions…';
+	more.classList.toggle('hidden', !browsing.more);
+}
+
+back.onclick = closeHistory;
+more.onclick = () => loadHistory(browsing.more);
+search.oninput = () => {
+	if (browsing.agent === 'codex') loadHistory(false, 250);
+	else if (!browsing.loading && (browsing.items.length || !statusEl.classList.contains('error'))) {
+		statusEl.classList.remove('error');
+		renderHistory();
+	}
+};
+document.addEventListener('keydown', event => {
+	if (!browsing || event.isComposing) return;
+	if (event.key === 'Escape') {
+		event.preventDefault();
+		closeHistory();
+	} else if (event.target === search && event.key === 'Enter') {
+		results.firstElementChild?.click();
+	} else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+		const down = event.key === 'ArrowDown';
+		if (event.target === search && down) results.firstElementChild?.focus();
+		else if (results.contains(event.target)) {
+			event.preventDefault();
+			if (down) event.target.nextElementSibling?.focus();
+			else (event.target.previousElementSibling || search).focus();
+		}
+	}
 });
 
 const icons = {
@@ -844,7 +1049,7 @@ function render(state) {
 		hint.textContent = 'Resume ›';
 		button.append(icon(agent.id), name, hint);
 		button.addEventListener('click', () => {
-			if (selectedCwd) vscode.postMessage({ type: 'resumeHistory', agent: agent.id, cwd: selectedCwd });
+			showHistory(agent);
 		});
 		historyEl.appendChild(button);
 	}
@@ -873,6 +1078,28 @@ function render(state) {
 window.addEventListener('message', event => {
 	if (event.data && event.data.type === 'launcherState') {
 		render(event.data);
+		if (browsing && browsing.cwd !== selectedCwd) closeHistory();
+		return;
+	}
+	const data = event.data;
+	if (!browsing || data?.request !== revision) return;
+	if (data.type === 'historyPage') {
+		results.inert = browsing.loading = false;
+		browsing.items = browsing.items.concat(data.items);
+		browsing.more = data.more;
+		renderHistory();
+	} else if (data.type === 'historyError') {
+		results.inert = browsing.loading = false;
+		if (browsing.opening) {
+			browsing.opening = false;
+			search.disabled = back.disabled = false;
+			renderHistory();
+		} else {
+			more.textContent = 'Retry';
+			more.classList.remove('hidden');
+		}
+		statusEl.classList.add('error');
+		statusEl.textContent = data.error;
 	}
 });
 vscode.postMessage({ type: 'ready' });

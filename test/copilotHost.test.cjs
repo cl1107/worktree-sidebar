@@ -2,9 +2,9 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const { pathToFileURL } = require('node:url');
 const { setImmediate } = require('node:timers/promises');
-const { CopilotHost } = require('../out/copilotHost');
+const { CopilotHost, copilotHistory } = require('../out/copilotHost');
 
-test('Copilot binds the worktree, streams responses, confirms a tool, cancels and releases the session', async () => {
+test('Copilot binds the worktree, streams responses, confirms a tool, cancels and retains the conversation', async () => {
 	const { InMemoryTransport } = await import('@microsoft/agent-host-protocol/client');
 	const [transport, server] = InMemoryTransport.pair();
 	const host = new CopilotHost(() => {}, assert.fail);
@@ -16,7 +16,18 @@ test('Copilot binds the worktree, streams responses, confirms a tool, cancels an
 	};
 	const reply = (id, result) => server.send({ jsonrpc: '2.0', id, result });
 	const init = await receive('initialize');
-	reply(init.id, { protocolVersion: init.params.protocolVersions[0], snapshots: [], serverSeq: 0 });
+	assert.deepEqual(init.params.initialSubscriptions, ['ahp-root://']);
+	const models = [
+		{ id: 'vision', name: 'Vision', supportsVision: true, configSchema: { properties: {
+			thinkingLevel: { type: 'string', title: 'Effort', default: 'low', enum: ['low', 'high'], enumLabels: ['Low', 'High'] },
+		} } },
+		{ id: 'text', name: 'Text' },
+		{ id: 'blocked', name: 'Blocked', policyState: 'disabled' },
+	];
+	const agents = [{ provider: 'copilotcli', models }];
+	reply(init.id, { protocolVersion: init.params.protocolVersions[0], snapshots: [
+		{ resource: 'ahp-root://', state: { agents }, fromSeq: 0 },
+	], serverSeq: 0 });
 	const create = await receive('createSession');
 	const { channel, workingDirectories } = create.params;
 	assert.equal(create.params.provider, 'copilotcli');
@@ -25,7 +36,10 @@ test('Copilot binds the worktree, streams responses, confirms a tool, cancels an
 	reply(create.id, null);
 	const chat = 'ahp-chat:/test';
 	for (const [resource, state] of [
-		[channel, { defaultChat: chat, workingDirectories }],
+		[channel, { provider: 'copilotcli', defaultChat: chat, workingDirectories, config: {
+			schema: { properties: { autoApprove: { sessionMutable: true, enum: ['default', 'assisted', 'autoApprove'] } } },
+			values: { autoApprove: 'default', availableApprovalModes: ['default', 'assisted'] },
+		} }],
 		[chat, { resource: chat, turns: [], status: 0, title: 'Chat', modifiedAt: new Date().toISOString() }],
 	]) {
 		const subscription = await receive('subscribe');
@@ -37,10 +51,27 @@ test('Copilot binds the worktree, streams responses, confirms a tool, cancels an
 	let serverSeq = 0;
 	const emit = action => server.send({ jsonrpc: '2.0', method: 'action',
 		params: { channel: chat, action: { turnId, ...action }, serverSeq: ++serverSeq } });
-	host.send('Check changes', turnId);
+	const options = host.options;
+	assert.deepEqual(options.picker(false).models.map(item => item.value), ['vision', 'text']);
+	assert.throws(() => options.selectModel('blocked'));
+	assert.throws(() => host.setPermission('autoApprove'));
+	host.setPermission('assisted');
+	const permission = await receive('dispatchAction');
+	assert.equal(permission.params.channel, channel);
+	assert.deepEqual(permission.params.action.config, { autoApprove: 'assisted' });
+	options.selectModel('vision');
+	assert.equal(options.picker(false).effort.label, 'Low');
+	options.selectEffort('high');
+	const image = { mimeType: 'image/png', data: 'AAAA' };
+	host.send('Check changes', turnId, [image]);
 	const start = await receive('dispatchAction');
 	assert.equal(start.params.channel, chat);
 	assert.equal(start.params.action.message.text, 'Check changes');
+	assert.deepEqual(start.params.action.message.model, { id: 'vision', config: { thinkingLevel: 'high' } });
+	const [attachment] = start.params.action.message.attachments;
+	assert.equal(attachment.type, 'embeddedResource');
+	assert.equal(attachment.contentType, image.mimeType);
+	assert.equal(attachment.data, image.data);
 	emit(start.params.action);
 	emit({ type: 'chat/responsePart', part: { id: 'text', kind: 'markdown', content: 'Checking' } });
 	emit({ type: 'chat/delta', partId: 'text', content: ' files' });
@@ -58,9 +89,55 @@ test('Copilot binds the worktree, streams responses, confirms a tool, cancels an
 	emit(stop);
 	await setImmediate();
 	assert.equal(host.state.activeTurn, undefined);
-	const disposing = host.dispose();
-	const close = await receive('disposeSession');
-	assert.equal(close.params.channel, channel);
-	reply(close.id, null);
-	await Promise.all([running, disposing]);
+	options.selectModel('text');
+	assert.equal(options.picker(false).efforts.length, 0);
+	assert.equal(options.selection.config, undefined);
+	assert.throws(() => host.send('Image', 'next', [image]), /supports images/);
+	await Promise.all([running, host.dispose()]);
+	assert.equal(await server.recv(), null);
+});
+
+test('Copilot history follows all pages and isolates worktrees and providers', async () => {
+	const { InMemoryTransport } = await import('@microsoft/agent-host-protocol/client');
+	const [transport, server] = InMemoryTransport.pair();
+	const history = copilotHistory(transport, process.cwd());
+	const reply = (id, result) => server.send({ jsonrpc: '2.0', id, result });
+	const init = JSON.parse((await server.recv()).text);
+	reply(init.id, { protocolVersion: init.params.protocolVersions[0], snapshots: [], serverSeq: 0 });
+	const item = {
+		resource: 'ahp-session:/old', provider: 'copilotcli', title: 'Earlier',
+		workingDirectories: [pathToFileURL(process.cwd()).href], modifiedAt: '2026-12-10T08:00:00Z',
+	};
+	const first = JSON.parse((await server.recv()).text);
+	assert.equal(first.method, 'listSessions');
+	reply(first.id, { items: [item, { ...item, provider: 'codex' }, { ...item, workingDirectories: ['file:///elsewhere'] }], nextCursor: 'next' });
+	const next = JSON.parse((await server.recv()).text);
+	assert.equal(next.params.cursor, 'next');
+	reply(next.id, { items: [{ ...item, resource: 'ahp-session:/new', title: 'Later', modifiedAt: '2026-12-11T08:00:00Z' }] });
+	assert.deepEqual((await history).items.map(entry => entry.sessionId), ['ahp-session:/new', 'ahp-session:/old']);
+});
+
+test('Copilot reopens a historical session without creating or deleting it', async () => {
+	const { InMemoryTransport } = await import('@microsoft/agent-host-protocol/client');
+	const [transport, server] = InMemoryTransport.pair();
+	const channel = 'ahp-session:/existing';
+	const chat = 'ahp-chat:/existing';
+	const host = new CopilotHost(() => {}, assert.fail);
+	const running = host.start(transport, process.cwd(), channel);
+	const reply = (id, result) => server.send({ jsonrpc: '2.0', id, result });
+	const init = JSON.parse((await server.recv()).text);
+	reply(init.id, { protocolVersion: init.params.protocolVersions[0], snapshots: [], serverSeq: 0 });
+	for (const [resource, state] of [
+		[channel, { provider: 'copilotcli', defaultChat: chat, workingDirectories: [pathToFileURL(process.cwd()).href] }],
+		[chat, { resource: chat, turns: [{ id: 'first' }, { id: 'last' }] }],
+	]) {
+		const frame = JSON.parse((await server.recv()).text);
+		assert.equal(frame.method, 'subscribe');
+		assert.equal(frame.params.channel, resource);
+		reply(frame.id, { snapshot: { resource, state, fromSeq: 0 } });
+	}
+	await setImmediate();
+	assert.equal(host.state.turns.length, 2);
+	await Promise.all([running, host.dispose()]);
+	assert.equal(await server.recv(), null);
 });

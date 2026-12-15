@@ -1,9 +1,8 @@
+import { HistoryEntry, HistoryPage, historyTime } from './sessionHistory';
 import { AgentDock, AgentPanel, Surface } from './agentPanel';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { realpath, stat } from 'node:fs/promises';
 import * as path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import * as vscode from 'vscode';
 import { agentEditorHtml, openTranscriptLink } from './agentEditor';
 import { agentIcon } from './agentIcons';
@@ -13,7 +12,7 @@ import {
 } from './chatComposer';
 import { ChatDiffs, ContextUsage, codexContextUsage, codexDeepLink, compactCodexChat, forkCodexChat, pickChatName, renameCodexChat, revertCodexChat } from './chatActions';
 import { ChatDrafts, ChatIdentity, ChatModel, readChatModel, DraftImage, newChatIdentity, readDraftImages } from './chatDrafts';
-import { WorktreeCompletion, filterChatCompletions, codexSkillCompletions, CodexSkillCompletion } from './chatCompletion';
+import { droppedWorktreeFile, WorktreeCompletion, filterChatCompletions, codexSkillCompletions, CodexSkillCompletion } from './chatCompletion';
 import { codexImageInput, readWorktreeChatImage } from './chatImages';
 import { ChatQueue, QueuedPrompt } from './chatQueue';
 import { CodexModelOption, codexModelPickerState, listCodexModels, pickCodexModel, resolveCodexSelection } from './codexModel';
@@ -113,11 +112,7 @@ export class CodexGui implements vscode.Disposable {
 	}
 
 	async droppedFile(uri: string, cwd: string): Promise<string> {
-		const file = await realpath(fileURLToPath(uri));
-		if (!contains(cwd, file) || this.worktreeForFile(file) !== cwd || !(await stat(file)).isFile()) {
-			throw new Error('Drop files from this Codex editor’s worktree.');
-		}
-		return file;
+		return droppedWorktreeFile(uri, cwd, this.worktreeForFile);
 	}
 
 	newChat(session: CodexSession): void {
@@ -248,6 +243,39 @@ export class CodexGui implements vscode.Disposable {
 		return server.modelsRequest;
 	}
 
+	async listHistory(cwd: string, preset: Preset, search: string, cursor?: string): Promise<HistoryPage> {
+		const name = process.platform === 'win32' && !path.extname(preset.executable) ? preset.executable + '.exe' : preset.executable;
+		const executable = await directExecutable(name);
+		const server = await this.server(executable);
+		try {
+			return await this.threadPage(server, cwd, search, cursor ?? null);
+		} finally {
+			this.idle(executable);
+		}
+	}
+
+	private async threadPage(server: Server, cwd: string, search: string, cursor: string | null): Promise<HistoryPage> {
+		const result = page(await server.rpc.request('thread/list', {
+			cwd, limit: 24, cursor, modelProviders: [], searchTerm: search.trim() || null,
+		}));
+		const items: HistoryEntry[] = [];
+		for (const value of result.data) {
+			const thread = record(value);
+			const sessionId = string(thread?.id);
+			if (!sessionId || !thread || !string(thread.cwd) || typeof thread.updatedAt !== 'number') {
+				throw new Error('Codex returned an invalid session ID, working directory or update time.');
+			}
+			if (thread.cwd === cwd) {
+				items.push({
+					sessionId,
+					label: string(thread.name)?.trim() || string(thread.preview)?.trim().slice(0, 100) || 'Untitled session',
+					description: historyTime(thread.updatedAt * 1000),
+				});
+			}
+		}
+		return { items, nextCursor: result.nextCursor ?? undefined };
+	}
+
 	async pickHistory(node: WorktreeNode, preset: Preset, target?: 'sidebar' | 'editor'): Promise<void> {
 		const name = process.platform === 'win32' && !path.extname(preset.executable) ? preset.executable + '.exe' : preset.executable;
 		const executable = await directExecutable(name);
@@ -255,27 +283,29 @@ export class CodexGui implements vscode.Disposable {
 		const branch = worktreeName(node.entry);
 		try {
 			const threadId = await this.pickThreadId(node.location, branch, server);
-			if (!threadId) {
-				return;
-			}
-			let existing = this.matchingByThread(node.location, threadId);
-			if (existing?.closed) {
-				await existing.released;
-				existing = this.matchingByThread(node.location, threadId);
-			}
-			if (existing) {
-				if (target === 'sidebar' && this.dock && !existing.panel.inSidebar) {
-					await this.dock.show(existing.panel);
-				} else {
-					existing.focus();
-				}
-			} else if (this.dock) {
-				await this.dock.open(() => this.create(node.location, branch, preset.executable, threadId), target);
-			} else {
-				this.create(node.location, branch, preset.executable, threadId);
-			}
+			if (threadId) await this.resumeHistory(node, preset, threadId, target);
 		} finally {
 			this.idle(executable);
+		}
+	}
+
+	async resumeHistory(node: WorktreeNode, preset: Preset, threadId: string, target?: 'sidebar' | 'editor'): Promise<void> {
+		const branch = worktreeName(node.entry);
+		let existing = this.matchingByThread(node.location, threadId);
+		if (existing?.closed) {
+			await existing.released;
+			existing = this.matchingByThread(node.location, threadId);
+		}
+		if (existing) {
+			if (target === 'sidebar' && this.dock && !existing.panel.inSidebar) {
+				await this.dock.show(existing.panel);
+			} else {
+				existing.focus();
+			}
+		} else if (this.dock) {
+			await this.dock.open(() => this.create(node.location, branch, preset.executable, threadId), target);
+		} else {
+			this.create(node.location, branch, preset.executable, threadId);
 		}
 	}
 
@@ -330,28 +360,13 @@ export class CodexGui implements vscode.Disposable {
 				const load = async (cursor: string | null) => {
 					const requestRevision = revision;
 					try {
-						const result = page(await server.rpc.request('thread/list', {
-							cwd, limit: 24, cursor, modelProviders: [], searchTerm: picker.value.trim() || null,
-						}));
+						const result = await this.threadPage(server, cwd, picker.value, cursor);
 						if (closed || requestRevision !== revision) {
 							return;
 						}
 						const items: HistoryItem[] = cursor ? picker.items.filter(item => item.action === 'resume') : [];
-						for (const value of result.data) {
-							const thread = record(value);
-							const id = string(thread?.id);
-							const threadCwd = string(thread?.cwd);
-							if (!id || !threadCwd) {
-								throw new Error('Codex returned a session without an ID or working directory.');
-							}
-							if (threadCwd === cwd) {
-								items.push({
-									action: 'resume',
-									threadId: id,
-									label: string(thread?.name)?.trim() || string(thread?.preview)?.trim().slice(0, 100) || 'Untitled session',
-									alwaysShow: true,
-								});
-							}
+						for (const item of result.items) {
+							items.push({ ...item, action: 'resume', threadId: item.sessionId, alwaysShow: true });
 						}
 						if (result.nextCursor) {
 							items.push({

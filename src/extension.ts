@@ -39,7 +39,8 @@ export async function activate(context: vscode.ExtensionContext) {
 	const codex: CodexGui = new CodexGui(context.extensionUri, version, log, () => tree.changed.fire(undefined),
 		location => tree.activeWorktree(location)?.location, context.globalState, drafts, chatDiffs, undefined, dock);
 	const agy: AgyGui = new AgyGui(context.extensionUri, version, log, () => tree.changed.fire(undefined), context.globalState, drafts, chatDiffs, undefined, dock);
-	const copilot = new CopilotGui(vscode.Uri.joinPath(context.extensionUri, 'media'), dock, () => tree.changed.fire(undefined), log);
+	const copilot = new CopilotGui(vscode.Uri.joinPath(context.extensionUri, 'media'), dock, () => tree.changed.fire(undefined), log,
+		context.globalState, location => tree.activeWorktree(location)?.location);
 	const freehand = new FreehandGui(context.extensionUri, log, () => tree.changed.fire(undefined), dock);
 	let gitApi: GitApi | undefined;
 	const tree = new WorktreeTree(log, node => terminals.count(node), () => gitApi?.repositories.map(repo => repo.rootUri) ?? [],
@@ -449,6 +450,10 @@ export async function activate(context: vscode.ExtensionContext) {
 		if (agyPreset && vscode.workspace.getConfiguration('worktreeSidebar').get('agyInterface') === 'gui') {
 			result.push({ id: 'agy', label: agyPreset.name });
 		}
+		const copilotPreset = tryGetPreset('copilot');
+		if (copilotPreset && vscode.workspace.getConfiguration('worktreeSidebar').get('copilotInterface') === 'gui') {
+			result.push({ id: 'copilot', label: copilotPreset.name });
+		}
 		return result;
 	}
 
@@ -460,6 +465,8 @@ export async function activate(context: vscode.ExtensionContext) {
 			const preset = terminals.get(agent);
 			if (agent === 'codex') {
 				await codex.pickHistory(checkout, preset, target);
+			} else if (agent === 'copilot') {
+				await copilot.pickHistory(location, worktreeName(entry), target);
 			} else {
 				await agy.pickHistory(checkout, preset, target);
 			}
@@ -529,12 +536,32 @@ export async function activate(context: vscode.ExtensionContext) {
 			}
 			await openSession(node, true, terminals.get(agent), undefined, 'sidebar');
 		},
-		async openHistory(agent: HistoryAgentId, cwd: string): Promise<void> {
+		async listHistory(agent, cwd, search, cursor, signal) {
 			const node = tree.activeWorktree(cwd);
-			if (!node || node.location !== cwd) {
-				throw new Error('This worktree is no longer available.');
+			if (!node || node.location !== cwd || !availableHistoryAgents().some(item => item.id === agent)) {
+				throw new Error('Session history is unavailable for this worktree.');
 			}
-			await openHistory(node, agent, 'sidebar');
+			const entry = await node.parent.repo.get(node.entry.path);
+			if (await node.parent.repo.verifyCheckout(entry) !== cwd) throw new Error('The worktree directory changed.');
+			signal.throwIfAborted();
+			if (agent === 'copilot') return copilot.listHistory(cwd, signal);
+			const preset = terminals.get(agent);
+			return agent === 'codex' ? codex.listHistory(cwd, preset, search, cursor) : agy.listHistory(cwd, preset, signal);
+		},
+		async resumeHistory(agent, cwd, sessionId) {
+			const node = tree.activeWorktree(cwd);
+			if (!node || node.location !== cwd) throw new Error('This worktree is no longer available.');
+			await queue.run(node.parent.repo.id, async () => {
+				const entry = await node.parent.repo.get(node.entry.path);
+				const location = await node.parent.repo.verifyCheckout(entry);
+				if (location !== cwd) throw new Error('The worktree directory changed.');
+				if (agent === 'copilot') {
+					await copilot.resumeHistory(cwd, worktreeName(entry), sessionId, 'sidebar');
+					return;
+				}
+				const gui = agent === 'codex' ? codex : agy;
+				await gui.resumeHistory({ ...node, entry, location }, terminals.get(agent), sessionId, 'sidebar');
+			});
 		},
 	});
 
