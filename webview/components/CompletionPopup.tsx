@@ -75,7 +75,7 @@ export function CompletionPopup(props: {
 	onReady: (controller: CompletionController) => void;
 }): JSX.Element {
 	const chat = useChat();
-	const dollarSkills = chat.boot.files;
+	const dollarSkills = () => chat.activeAgentId() === 'codex';
 
 	const [open, setOpen] = createSignal(false);
 	const [title, setTitle] = createSignal('');
@@ -135,7 +135,7 @@ export function CompletionPopup(props: {
 
 	function choose(item: CompletionItem): void {
 		const prompt = props.getPromptEl();
-		if (!prompt || !activeRequest || !isEnabled() || !sameToken(activeRequest.token, tokenAtCaret(prompt, dollarSkills))) {
+		if (!prompt || !activeRequest || !isEnabled() || !sameToken(activeRequest.token, tokenAtCaret(prompt, dollarSkills()))) {
 			close();
 			return;
 		}
@@ -151,7 +151,7 @@ export function CompletionPopup(props: {
 		if (!prompt) {
 			return;
 		}
-		const token = tokenAtCaret(prompt, dollarSkills);
+		const token = tokenAtCaret(prompt, dollarSkills());
 		if (pendingSelect || composing || document.activeElement !== prompt || !token || !isEnabled()) {
 			close();
 			return;
@@ -183,7 +183,7 @@ export function CompletionPopup(props: {
 		}
 		prompt.focus();
 		dismissed = undefined;
-		if (tokenAtCaret(prompt, dollarSkills)?.kind === kind) {
+		if (tokenAtCaret(prompt, dollarSkills())?.kind === kind) {
 			update();
 			return;
 		}
@@ -230,7 +230,7 @@ export function CompletionPopup(props: {
 					prompt
 					&& typeof message.inserted === 'string'
 					&& prompt.value === draft
-					&& sameToken(token, tokenAtCaret(prompt, dollarSkills))
+					&& sameToken(token, tokenAtCaret(prompt, dollarSkills()))
 				) {
 					const removeExtraSpace = !message.inserted && draft[token.start - 1] === ' ' && draft[token.end] === ' ';
 					replaceRange(token.start, token.end + Number(removeExtraSpace), message.inserted);

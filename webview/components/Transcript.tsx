@@ -224,7 +224,7 @@ export function Transcript(): JSX.Element {
 
 			<div id="empty" hidden={!chat.isEmptyVisible()}>
 				<div class="empty-card">
-					<div class="empty-agent">{chat.boot.agent}</div>
+					<div class="empty-agent">{chat.activeAgentLabel()}</div>
 					<p class="empty-title">
 						Start a conversation on <span>{chat.boot.branch}</span>
 					</p>

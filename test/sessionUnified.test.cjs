@@ -1,0 +1,448 @@
+const assert = require('node:assert/strict');
+const { readFile, unlink } = require('node:fs/promises');
+const Module = require('node:module');
+const os = require('node:os');
+const path = require('node:path');
+const test = require('node:test');
+
+function createEmitter() {
+	const listeners = new Set();
+	return {
+		event(listener) {
+			listeners.add(listener);
+			return { dispose: () => listeners.delete(listener) };
+		},
+		fire(value) {
+			for (const listener of [...listeners]) listener(value);
+		},
+		dispose() {
+			listeners.clear();
+		},
+	};
+}
+
+let modalChoice;
+const modalCalls = [];
+const createdPanels = [];
+
+function createFakePanel(type, title) {
+	const disposeEmitter = createEmitter();
+	const viewStateEmitter = createEmitter();
+	const receive = createEmitter();
+	const posted = [];
+	const panel = {
+		type,
+		title,
+		visible: true,
+		active: true,
+		viewColumn: 1,
+		disposed: false,
+		iconPath: undefined,
+		webview: {
+			options: {},
+			html: '',
+			posted,
+			asWebviewUri: uri => uri,
+			onDidReceiveMessage: receive.event,
+			postMessage: async msg => { posted.push(msg); return true; },
+			emit: msg => receive.fire(msg),
+		},
+		onDidDispose: disposeEmitter.event,
+		onDidChangeViewState: viewStateEmitter.event,
+		reveal() { this.visible = true; this.active = true; },
+		dispose() {
+			if (this.disposed) return;
+			this.disposed = true;
+			disposeEmitter.fire();
+		},
+	};
+	createdPanels.push(panel);
+	return panel;
+}
+
+const vscode = {
+	EventEmitter: class {
+		constructor() { return createEmitter(); }
+	},
+	ThemeIcon: class {
+		constructor(id) { this.id = id; }
+	},
+	Uri: {
+		joinPath: (base, ...parts) => ({ toString: () => [base?.toString?.() ?? 'ext', ...parts].join('/') }),
+	},
+	ViewColumn: { Active: 1 },
+	TreeItemCollapsibleState: { None: 0, Collapsed: 1, Expanded: 2 },
+	TreeItem: class {
+		constructor(label, collapsibleState) {
+			this.label = label;
+			this.collapsibleState = collapsibleState;
+		}
+	},
+	commands: { executeCommand: async () => undefined },
+	workspace: {
+		getConfiguration: () => ({ get: () => 'editor' }),
+	},
+	window: {
+		activeTextEditor: undefined,
+		registerWebviewViewProvider: () => ({ dispose() {} }),
+		onDidChangeActiveTextEditor: () => ({ dispose() {} }),
+		createWebviewPanel: (type, title) => createFakePanel(type, title),
+		showInformationMessage: async (message, options, ...items) => {
+			modalCalls.push({ message, options, items });
+			return typeof modalChoice === 'function' ? modalChoice(items) : modalChoice;
+		},
+		showErrorMessage: async () => undefined,
+		showWarningMessage: async () => undefined,
+		showQuickPick: async () => undefined,
+	},
+};
+
+const load = Module._load;
+let sessionHistory;
+let sessionManagerMod;
+let sessionTreeMod;
+let handoffMod;
+let agentPanelMod;
+let unifiedGuiMod;
+
+try {
+	Module._load = function (name, ...args) {
+		return name === 'vscode' ? vscode : load.call(this, name, ...args);
+	};
+	sessionHistory = require('../out/sessionHistory');
+	sessionManagerMod = require('../out/sessionManager');
+	sessionTreeMod = require('../out/sessionTree');
+	handoffMod = require('../out/handoff');
+	agentPanelMod = require('../out/agentPanel');
+	unifiedGuiMod = require('../out/unifiedGui');
+} finally {
+	Module._load = load;
+}
+
+function createContext() {
+	const store = new Map();
+	return {
+		subscriptions: [],
+		workspaceState: {
+			get: key => store.get(key),
+			update: async (key, value) => {
+				if (value === undefined) store.delete(key);
+				else store.set(key, value);
+			},
+		},
+	};
+}
+
+test('deduplicateAndSortHistory merges active sessions, isolates agent/worktree, and puts missing timestamps last', () => {
+	const activeKeys = new Set([sessionHistory.sessionDedupKey('codex', '/wt/main', 's1')]);
+	const entries = [
+		{ sessionId: 's1', label: 'Already open', updatedAt: 5000, agent: 'codex', cwd: '/wt/main' },
+		{ sessionId: 's1', label: 'Same ID different agent', updatedAt: 4000, agent: 'agy', cwd: '/wt/main' },
+		{ sessionId: 's1', label: 'Same ID different worktree', updatedAt: 3000, agent: 'codex', cwd: '/wt/feat' },
+		{ sessionId: 's2', label: 'No timestamp agy', updatedAt: undefined, agent: 'agy', cwd: '/wt/main' },
+		{ sessionId: 's3', label: 'Newest copilot', updatedAt: 6000, agent: 'copilot', cwd: '/wt/main' },
+		{ sessionId: 's3', label: 'Duplicate copilot', updatedAt: 6000, agent: 'copilot', cwd: '/wt/main' },
+	];
+	const result = sessionManagerMod.deduplicateAndSortHistory(entries, activeKeys, cwd => path.basename(cwd));
+	assert.deepEqual(
+		result.map(item => `${item.agent}:${item.worktreeLabel}:${item.nativeId}`),
+		['copilot:main:s3', 'agy:main:s1', 'codex:feat:s1', 'agy:main:s2'],
+	);
+});
+
+test('sortActiveSummaries prioritizes waiting approval, working, unread, then recent activity', () => {
+	const sorted = sessionManagerMod.sortActiveSummaries([
+		{ id: 'idle-old', waitingApproval: false, working: false, unread: false, updatedAt: 100 },
+		{ id: 'unread', waitingApproval: false, working: false, unread: true, updatedAt: 50 },
+		{ id: 'working', waitingApproval: false, working: true, unread: false, updatedAt: 10 },
+		{ id: 'approval', waitingApproval: true, working: true, unread: false, updatedAt: 5 },
+		{ id: 'idle-new', waitingApproval: false, working: false, unread: false, updatedAt: 500 },
+	]);
+	assert.deepEqual(sorted.map(item => item.id), ['approval', 'working', 'unread', 'idle-new', 'idle-old']);
+});
+
+test('SessionHistoryCache caches with TTL, coalesces inflight requests, limits agy concurrency, and paginates codex', async () => {
+	let clock = 1000;
+	let copilotCalls = 0;
+	let codexCalls = 0;
+	let activeAgy = 0;
+	let maxAgy = 0;
+
+	const cache = new sessionManagerMod.SessionHistoryCache({
+		listCodex: async (cwd, search, cursor) => {
+			codexCalls++;
+			if (!cursor) {
+				return {
+					items: [{ sessionId: 'c1', label: 'First', updatedAt: 200, agent: 'codex', cwd }],
+					nextCursor: 'page-2',
+				};
+			}
+			return {
+				items: [{ sessionId: 'c2', label: 'Second', updatedAt: 100, agent: 'codex', cwd }],
+			};
+		},
+		listAgy: async (cwd) => {
+			activeAgy++;
+			maxAgy = Math.max(maxAgy, activeAgy);
+			await new Promise(resolve => setTimeout(resolve, 15));
+			activeAgy--;
+			return { items: [{ sessionId: `a-${cwd}`, label: 'Agy', updatedAt: 150, agent: 'agy', cwd }] };
+		},
+		listCopilotAll: async () => {
+			copilotCalls++;
+			await new Promise(resolve => setTimeout(resolve, 5));
+			return {
+				items: [
+					{ sessionId: 'p1', label: 'Main copilot', updatedAt: 300, agent: 'copilot', cwd: '/wt/a' },
+					{ sessionId: 'p2', label: 'Feat copilot', updatedAt: 250, agent: 'copilot', cwd: '/wt/b' },
+				],
+			};
+		},
+	}, () => clock, 60_000);
+
+	// Copilot fetched once across two worktrees and concurrent callers coalesced
+	const [pA, pB] = await Promise.all([cache.getCopilot('/wt/a'), cache.getCopilot('/wt/b')]);
+	assert.equal(copilotCalls, 1);
+	assert.deepEqual(pA.map(x => x.sessionId), ['p1']);
+	assert.deepEqual(pB.map(x => x.sessionId), ['p2']);
+
+	// Agy concurrency capped at 2 across 4 simultaneous worktrees
+	await Promise.all(['/wt/1', '/wt/2', '/wt/3', '/wt/4'].map(cwd => cache.getAgy(cwd)));
+	assert.ok(maxAgy <= 2, `Expected max agy concurrency <= 2, got ${maxAgy}`);
+
+	// Codex caches within TTL and supports loadMore pagination
+	const firstPage = await cache.getCodex('/wt/a', '');
+	assert.equal(firstPage.hasMore, true);
+	await cache.getCodex('/wt/a', '');
+	assert.equal(codexCalls, 1);
+
+	const secondPage = await cache.getCodex('/wt/a', '', { loadMore: true });
+	assert.equal(codexCalls, 2);
+	assert.equal(secondPage.hasMore, false);
+	assert.deepEqual(secondPage.items.map(x => x.sessionId), ['c1', 'c2']);
+
+	// Advancing clock beyond TTL triggers fresh fetch
+	clock += 61_000;
+	await cache.getCodex('/wt/a', '');
+	assert.equal(codexCalls, 3);
+});
+
+test('SessionManager isolates per-agent errors and deduplicates concurrent resumeHistory calls', async () => {
+	const dock = new agentPanelMod.AgentDock(createContext());
+	const terminals = { openTerminals: () => [] };
+	const resumed = [];
+	const manager = new sessionManagerMod.SessionManager(
+		{ toString: () => 'ext' },
+		dock,
+		terminals,
+		{
+			listCodex: async cwd => ({ items: [{ sessionId: 'c1', label: 'Codex task', updatedAt: 500, agent: 'codex', cwd }] }),
+			listAgy: async () => { throw new Error('agy CLI not found'); },
+			listCopilotAll: async () => ({ items: [{ sessionId: 'p1', label: 'Copilot task', updatedAt: 600, agent: 'copilot', cwd: '/wt/main' }] }),
+		},
+		{
+			worktrees: () => [{ location: '/wt/main', available: true, entry: { path: '/wt/main', branch: 'refs/heads/main' } }],
+			resume: async (agent, cwd, sessionId) => {
+				resumed.push([agent, cwd, sessionId]);
+				await new Promise(resolve => setTimeout(resolve, 15));
+			},
+		},
+		{ warn() {}, error() {} },
+	);
+
+	const batch = await manager.listHistory('/wt/main');
+	assert.deepEqual(batch.items.map(i => i.nativeId), ['p1', 'c1']);
+	assert.match(batch.errors.agy, /agy CLI not found/);
+
+	// Concurrent resume calls coalesce into a single resume action
+	await Promise.all([
+		manager.resumeHistory('codex', '/wt/main', 'c1'),
+		manager.resumeHistory('codex', '/wt/main', 'c1'),
+	]);
+	assert.equal(resumed.length, 1);
+
+	// If an active panel already owns that nativeId, resumeHistory focuses it instead of reopening
+	const panel = new agentPanelMod.AgentPanel('/wt/main', 'worktreeSidebar.agentGui', 'Codex · main #1', { enableScripts: true }, undefined, dock);
+	panel.updateSession('Codex task', false, { agentId: 'codex', nativeId: 'c1', isBlank: false });
+	await manager.resumeHistory('codex', '/wt/main', 'c1');
+	assert.equal(resumed.length, 1);
+	panel.dispose();
+	manager.dispose();
+});
+
+test('SessionTree folds active items at 5 per worktree and filters by state and agent', () => {
+	const items = Array.from({ length: 8 }, (_, i) => ({ id: `s-${i}` }));
+	const folded = sessionTreeMod.foldActiveItems(items, false);
+	assert.equal(folded.visible.length, 5);
+	assert.equal(folded.hiddenCount, 3);
+
+	const expanded = sessionTreeMod.foldActiveItems(items, true);
+	assert.equal(expanded.visible.length, 8);
+	assert.equal(expanded.hiddenCount, 0);
+
+	const filter = sessionTreeMod.normalizeSessionFilter({
+		showActive: true,
+		showHistory: false,
+		agents: { codex: true, agy: false, copilot: true, freehand: false, terminal: true },
+	});
+	const filtered = sessionTreeMod.filterSessionSummaries([
+		{ state: 'active', agent: 'codex' },
+		{ state: 'active', agent: 'agy' },
+		{ state: 'history', agent: 'codex' },
+		{ state: 'active', agent: 'terminal' },
+	], filter);
+	assert.deepEqual(filtered, [
+		{ state: 'active', agent: 'codex' },
+		{ state: 'active', agent: 'terminal' },
+	]);
+});
+
+test('handoff redacts secrets, writes to temp directory, and formats /handoff prompt', async () => {
+	const ctx = {
+		sourceAgent: 'codex',
+		targetAgent: 'agy',
+		cwd: '/wt/main',
+		branch: 'feat/auth',
+		title: 'Fix OAuth token refresh',
+		nativeId: 'thread-42',
+		files: ['src/auth.ts'],
+		draft: 'Continue with unit tests',
+		messages: [
+			{ role: 'user', text: 'Use key sk-1234567890abcdef123456 to test' },
+			{ role: 'assistant', label: 'Codex', text: 'Updated refresh handler in src/auth.ts.' },
+			{ role: 'tool', label: 'Edit', text: 'Modified src/auth.ts' },
+		],
+	};
+
+	const filePath = await handoffMod.writeHandoffDocument(ctx);
+	try {
+		assert.ok(filePath.startsWith(os.tmpdir()));
+		const content = await readFile(filePath, 'utf8');
+		assert.ok(content.includes('# Session Handoff (Codex → Antigravity)'));
+		assert.ok(content.includes('`src/auth.ts`'));
+		assert.ok(!content.includes('sk-1234567890abcdef123456'));
+		assert.ok(content.includes('[REDACTED_API_KEY]'));
+
+		const prompt = handoffMod.buildHandoffPrompt(ctx, filePath);
+		assert.ok(prompt.startsWith('/handoff '));
+		assert.ok(prompt.includes(filePath));
+		assert.ok(prompt.includes('Continue with unit tests'));
+	} finally {
+		await unlink(filePath).catch(() => {});
+	}
+});
+
+test('UnifiedGui switches in-place before first send, drops stale messages, and confirms /handoff mid-conversation', async () => {
+	createdPanels.length = 0;
+	modalCalls.length = 0;
+	const dock = new agentPanelMod.AgentDock(createContext());
+	const attachedDrivers = [];
+
+	function makeFakeBackend(agent) {
+		return {
+			attachSurface(proxy, cwd, branch, ...rest) {
+				const options = rest.at(-1) && typeof rest.at(-1) === 'object' ? rest.at(-1) : {};
+				let draft = options.initialDraft ?? '';
+				let files = [...(options.initialFiles ?? [])];
+				let messages = [];
+				let disposed = false;
+				const chat = options.chat ?? { cwd, key: `key-${agent}-${attachedDrivers.length}` };
+				const driver = {
+					agent,
+					proxy,
+					chat,
+					get draft() { return draft; },
+					get files() { return files; },
+					get disposed() { return disposed; },
+					addTurn(userText, replyText) {
+						messages.push({ role: 'user', text: userText }, { role: 'assistant', label: agent, text: replyText });
+						chat.nativeId = `native-${agent}-1`;
+					},
+					nativeId: () => chat.nativeId,
+					hasConversation: () => messages.length > 0 || Boolean(chat.nativeId),
+					handoffSnapshot: () => ({ title: 'Auth refactor', nativeId: chat.nativeId, files: [...files], draft, messages: [...messages] }),
+					setInitialDraft: (text, f) => { draft = text; if (f) files = [...f]; },
+					addFiles: f => files.push(...f),
+				};
+				proxy.onDidDispose(() => { disposed = true; });
+				proxy.onMessage(msg => {
+					if (msg.type === 'ready') {
+						void proxy.webview.postMessage({ type: 'update', reset: true, chat, draft, state: { busy: false, status: 'Ready' } });
+					}
+					if (msg.type === 'draft') draft = msg.text;
+				});
+				attachedDrivers.push(driver);
+				return driver;
+			},
+		};
+	}
+
+	const unified = new unifiedGuiMod.UnifiedGui(
+		{ toString: () => 'ext' },
+		dock,
+		makeFakeBackend('codex'),
+		makeFakeBackend('agy'),
+		makeFakeBackend('copilot'),
+		agent => agent,
+		async () => {},
+		() => {},
+		{ error: assert.fail },
+	);
+
+	// 1. Open new unified session (defaults to Codex)
+	const session = await unified.open('/wt/main', 'main', { agent: 'codex', reuseBlank: true });
+	assert.equal(createdPanels.length, 1);
+	const panel1 = createdPanels[0];
+	panel1.webview.emit({ type: 'ready' });
+	panel1.webview.emit({ type: 'draft', text: 'Draft before switch' });
+
+	// Reuse blank session when opening again with reuseBlank: true
+	const reused = await unified.open('/wt/main', 'main', { agent: 'codex', reuseBlank: true });
+	assert.equal(reused, session);
+	assert.equal(createdPanels.length, 1);
+
+	// 2. Switch from Codex to Antigravity BEFORE sending -> in-place switch, preserves draft, drops stale messages
+	const oldCodexDriver = attachedDrivers[0];
+	panel1.webview.emit({ type: 'selectAgent', agent: 'agy' });
+	await new Promise(resolve => setImmediate(resolve));
+
+	assert.equal(createdPanels.length, 1);
+	assert.equal(oldCodexDriver.disposed, true);
+	assert.equal(session.activeAgent, 'agy');
+	const agyDriver = attachedDrivers[1];
+	assert.equal(agyDriver.draft, 'Draft before switch');
+	assert.match(panel1.title, /^Antigravity · main/);
+
+	// Delayed message from detached Codex proxy must be ignored
+	const postedCountBefore = panel1.webview.posted.length;
+	await oldCodexDriver.proxy.webview.postMessage({ type: 'update', state: { status: 'Stale codex' } });
+	assert.equal(panel1.webview.posted.length, postedCountBefore);
+
+	// 3. Mid-conversation switch: simulate messages, then switch to Copilot
+	agyDriver.addTurn('Refactor login', 'Updated src/login.ts');
+	modalChoice = undefined; // User cancels
+	panel1.webview.emit({ type: 'selectAgent', agent: 'copilot' });
+	await new Promise(resolve => setImmediate(resolve));
+	assert.equal(modalCalls.length, 1);
+	assert.equal(createdPanels.length, 1);
+	assert.equal(session.activeAgent, 'agy');
+
+	// User confirms Handoff to Copilot
+	modalChoice = items => items[0]; // 'Handoff to Copilot'
+	panel1.webview.emit({ type: 'selectAgent', agent: 'copilot' });
+	await new Promise(resolve => setTimeout(resolve, 30));
+
+	assert.equal(modalCalls.length, 2);
+	assert.equal(createdPanels.length, 2);
+	assert.equal(session.activeAgent, 'agy');
+	const copilotDriver = attachedDrivers[2];
+	assert.equal(copilotDriver.agent, 'copilot');
+	assert.ok(copilotDriver.draft.startsWith('/handoff Continue from Antigravity session'));
+
+	// Clean up temp handoff file referenced in prompt
+	const match = /Read the handoff document at: (.+)/.exec(copilotDriver.draft);
+	assert.ok(match && match[1]);
+	await unlink(match[1].trim()).catch(() => {});
+
+	unified.dispose();
+});

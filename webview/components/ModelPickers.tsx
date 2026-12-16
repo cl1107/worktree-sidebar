@@ -84,7 +84,9 @@ export function ModelPickers(props: { disabled: boolean }): JSX.Element {
 
 	function closePickers(restoreFocus = false): void {
 		const previous = chat.openMenu();
-		chat.setOpenMenu(null);
+		if (previous === 'model' || previous === 'effort') {
+			chat.setOpenMenu(null);
+		}
 		setActiveIndex(-1);
 		modelMenuEl?.style.removeProperty('--menu-shift');
 		effortMenuEl?.style.removeProperty('--menu-shift');
@@ -197,7 +199,7 @@ export function ModelPickers(props: { disabled: boolean }): JSX.Element {
 	createEffect(
 		() => ({ disabled: pickerDisabled(), open: chat.openMenu() }),
 		({ disabled, open }) => {
-			if (disabled && open) {
+			if (disabled && (open === 'model' || open === 'effort')) {
 				closePickers(false);
 			}
 		},
@@ -217,7 +219,8 @@ export function ModelPickers(props: { disabled: boolean }): JSX.Element {
 
 	onSettled(() => {
 		const onPointerDown = (event: PointerEvent) => {
-			if (!chat.openMenu()) {
+			const open = chat.openMenu();
+			if (open !== 'model' && open !== 'effort') {
 				return;
 			}
 			const target = event.target as Node | null;
@@ -227,7 +230,8 @@ export function ModelPickers(props: { disabled: boolean }): JSX.Element {
 			closePickers(false);
 		};
 		const onKeyDown = (event: KeyboardEvent) => {
-			if (chat.openMenu() && event.key === 'Escape') {
+			const open = chat.openMenu();
+			if ((open === 'model' || open === 'effort') && event.key === 'Escape') {
 				event.preventDefault();
 				closePickers(true);
 			}
@@ -250,7 +254,7 @@ export function ModelPickers(props: { disabled: boolean }): JSX.Element {
 	});
 
 	return (
-		<div class="picker-group">
+		<>
 			<div class="picker" id="model-picker" ref={(el) => { modelPickerEl = el; }}>
 				<button
 					id="model"
@@ -430,6 +434,6 @@ export function ModelPickers(props: { disabled: boolean }): JSX.Element {
 					</div>
 				</div>
 			</div>
-		</div>
+		</>
 	);
 }

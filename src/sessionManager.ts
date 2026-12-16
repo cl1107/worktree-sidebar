@@ -1,0 +1,858 @@
+import * as vscode from 'vscode';
+import { agentIcon } from './agentIcons';
+import { AgentDock, AgentPanel } from './agentPanel';
+import {
+	agentDisplayName,
+	CHAT_AGENTS,
+	ChatAgent,
+	HistoryEntry,
+	HistoryPage,
+	relativeHistoryTime,
+	SessionAgent,
+	sessionDedupKey,
+} from './sessionHistory';
+import { message } from './stdioRpc';
+import { Terminals } from './terminals';
+import { WorktreeNode, worktreeName } from './tree';
+
+export const HISTORY_CACHE_TTL_MS = 60_000;
+const AGY_CONCURRENCY_LIMIT = 2;
+
+export interface SessionSummary {
+	id: string;
+	cwd: string;
+	worktreeLabel: string;
+	agent: SessionAgent;
+	nativeId?: string;
+	title: string;
+	updatedAt?: number;
+	state: 'active' | 'history';
+	location?: 'editor' | 'sidebar';
+	working: boolean;
+	waitingApproval: boolean;
+	unread: boolean;
+	modelLabel?: string;
+	hasNativeName?: boolean;
+	rawPreview?: string;
+	panel?: AgentPanel;
+	terminal?: vscode.Terminal;
+}
+
+export interface HistoryBatchResult {
+	items: SessionSummary[];
+	hasMore: boolean;
+	errors: Partial<Record<ChatAgent, string>>;
+}
+
+export interface HistoryProviders {
+	listCodex(cwd: string, search: string, cursor?: string, signal?: AbortSignal): Promise<HistoryPage>;
+	listAgy(cwd: string, signal?: AbortSignal): Promise<HistoryPage>;
+	listCopilotAll(signal?: AbortSignal): Promise<HistoryPage>;
+}
+
+export interface SessionActions {
+	worktrees(): WorktreeNode[];
+	resume(agent: ChatAgent, cwd: string, sessionId: string, target?: 'sidebar' | 'editor'): Promise<void>;
+	openNew?(agent: ChatAgent, cwd: string, target?: 'sidebar' | 'editor'): Promise<void>;
+	generateTitle?(summary: SessionSummary): Promise<string | undefined>;
+	backfillCodexTitles?(cwd?: string): Promise<void>;
+}
+
+export class ConcurrencyLimiter {
+	private active = 0;
+	private readonly waiters: (() => void)[] = [];
+
+	constructor(private readonly max: number) {}
+
+	async run<T>(task: () => Promise<T>): Promise<T> {
+		if (this.active >= this.max) {
+			await new Promise<void>(resolve => this.waiters.push(resolve));
+		}
+		this.active++;
+		try {
+			return await task();
+		} finally {
+			this.active--;
+			this.waiters.shift()?.();
+		}
+	}
+}
+
+export function activePriorityRank(item: Pick<SessionSummary, 'waitingApproval' | 'working' | 'unread'>): number {
+	if (item.waitingApproval) return 0;
+	if (item.working) return 1;
+	if (item.unread) return 2;
+	return 3;
+}
+
+export function sortActiveSummaries<T extends Pick<SessionSummary, 'waitingApproval' | 'working' | 'unread' | 'updatedAt'>>(items: readonly T[]): T[] {
+	return [...items].sort((a, b) => {
+		const rankDiff = activePriorityRank(a) - activePriorityRank(b);
+		if (rankDiff !== 0) return rankDiff;
+		return (b.updatedAt ?? 0) - (a.updatedAt ?? 0);
+	});
+}
+
+export function deduplicateAndSortHistory(
+	entries: readonly HistoryEntry[],
+	activeKeys: ReadonlySet<string>,
+	worktreeLabelForCwd: (cwd: string) => string,
+): SessionSummary[] {
+	const seen = new Set<string>();
+	const result: SessionSummary[] = [];
+	for (const entry of entries) {
+		const agent = entry.agent;
+		const cwd = entry.cwd;
+		if (!agent || !cwd) continue;
+		const key = sessionDedupKey(agent, cwd, entry.sessionId);
+		if (activeKeys.has(key) || seen.has(key)) {
+			continue;
+		}
+		seen.add(key);
+		result.push({
+			id: key,
+			cwd,
+			worktreeLabel: worktreeLabelForCwd(cwd),
+			agent,
+			nativeId: entry.sessionId,
+			title: entry.label,
+			updatedAt: entry.updatedAt,
+			state: 'history',
+			working: false,
+			waitingApproval: false,
+			unread: false,
+			hasNativeName: entry.hasNativeName,
+			rawPreview: entry.rawPreview,
+		});
+	}
+	return result.sort((a, b) => {
+		const aTime = a.updatedAt;
+		const bTime = b.updatedAt;
+		if (aTime !== undefined && bTime !== undefined && aTime !== bTime) {
+			return bTime - aTime;
+		}
+		if (aTime !== undefined && bTime === undefined) return -1;
+		if (aTime === undefined && bTime !== undefined) return 1;
+		return a.title.localeCompare(b.title);
+	});
+}
+
+export function matchesSessionSearch(item: Pick<SessionSummary, 'title' | 'agent' | 'worktreeLabel' | 'nativeId'>, query: string): boolean {
+	const term = query.trim().toLowerCase();
+	if (!term) return true;
+	const tokens = term.split(/\s+/).filter(Boolean);
+	const haystack = [
+		item.title,
+		agentDisplayName(item.agent),
+		item.agent,
+		item.worktreeLabel,
+		item.nativeId ?? '',
+	].join(' ').toLowerCase();
+	return tokens.every(token => haystack.includes(token));
+}
+
+type CacheEntry<T> = {
+	value: T;
+	expiresAt: number;
+};
+
+type CodexCacheState = {
+	items: HistoryEntry[];
+	nextCursor?: string;
+	expiresAt: number;
+};
+
+export class SessionHistoryCache {
+	private readonly codexCache = new Map<string, CodexCacheState>();
+	private readonly agyCache = new Map<string, CacheEntry<HistoryEntry[]>>();
+	private copilotCache?: CacheEntry<Map<string, HistoryEntry[]>>;
+	private readonly inflight = new Map<string, Promise<unknown>>();
+	private readonly agyLimiter = new ConcurrencyLimiter(AGY_CONCURRENCY_LIMIT);
+
+	constructor(
+		private readonly providers: HistoryProviders,
+		private readonly now: () => number = () => Date.now(),
+		private readonly ttlMs: number = HISTORY_CACHE_TTL_MS,
+	) {}
+
+	private codexKey(cwd: string, search: string): string {
+		return JSON.stringify([cwd, search.trim()]);
+	}
+
+	invalidate(cwd?: string, agent?: ChatAgent): void {
+		if (!agent || agent === 'codex') {
+			if (!cwd) {
+				this.codexCache.clear();
+			} else {
+				for (const key of this.codexCache.keys()) {
+					if (key.startsWith(JSON.stringify([cwd, '']).slice(0, -3))) {
+						this.codexCache.delete(key);
+					}
+				}
+			}
+		}
+		if (!agent || agent === 'agy') {
+			if (!cwd) this.agyCache.clear();
+			else this.agyCache.delete(cwd);
+		}
+		if (!agent || agent === 'copilot') {
+			this.copilotCache = undefined;
+		}
+	}
+
+	private coalesce<T>(key: string, loader: () => Promise<T>): Promise<T> {
+		const existing = this.inflight.get(key) as Promise<T> | undefined;
+		if (existing) {
+			return existing;
+		}
+		const promise = loader().finally(() => {
+			if (this.inflight.get(key) === promise) {
+				this.inflight.delete(key);
+			}
+		});
+		this.inflight.set(key, promise);
+		return promise;
+	}
+
+	async getCodex(cwd: string, search = '', options?: { force?: boolean; loadMore?: boolean; signal?: AbortSignal }): Promise<{ items: HistoryEntry[]; hasMore: boolean }> {
+		const key = this.codexKey(cwd, search);
+		const cached = this.codexCache.get(key);
+		const now = this.now();
+
+		if (options?.loadMore && cached && cached.nextCursor) {
+			const cursor = cached.nextCursor;
+			return this.coalesce(`codex:more:${key}:${cursor}`, async () => {
+				const page = await this.providers.listCodex(cwd, search, cursor, options?.signal);
+				const seen = new Set(cached.items.map(item => item.sessionId));
+				const merged = [...cached.items];
+				for (const item of page.items) {
+					if (!seen.has(item.sessionId)) {
+						seen.add(item.sessionId);
+						merged.push({ ...item, agent: 'codex', cwd: item.cwd ?? cwd });
+					}
+				}
+				const next: CodexCacheState = {
+					items: merged,
+					nextCursor: page.nextCursor,
+					expiresAt: this.now() + this.ttlMs,
+				};
+				this.codexCache.set(key, next);
+				return { items: next.items, hasMore: Boolean(next.nextCursor) };
+			});
+		}
+
+		if (!options?.force && cached && cached.expiresAt > now) {
+			return { items: cached.items, hasMore: Boolean(cached.nextCursor) };
+		}
+
+		return this.coalesce(`codex:${key}`, async () => {
+			const page = await this.providers.listCodex(cwd, search, undefined, options?.signal);
+			const items = page.items.map(item => ({ ...item, agent: 'codex' as const, cwd: item.cwd ?? cwd }));
+			const next: CodexCacheState = {
+				items,
+				nextCursor: page.nextCursor,
+				expiresAt: this.now() + this.ttlMs,
+			};
+			this.codexCache.set(key, next);
+			return { items: next.items, hasMore: Boolean(next.nextCursor) };
+		});
+	}
+
+	async getAgy(cwd: string, options?: { force?: boolean; signal?: AbortSignal }): Promise<HistoryEntry[]> {
+		const cached = this.agyCache.get(cwd);
+		const now = this.now();
+		if (!options?.force && cached && cached.expiresAt > now) {
+			return cached.value;
+		}
+		return this.coalesce(`agy:${cwd}`, () => this.agyLimiter.run(async () => {
+			options?.signal?.throwIfAborted();
+			const page = await this.providers.listAgy(cwd, options?.signal);
+			const items = page.items.map(item => ({ ...item, agent: 'agy' as const, cwd: item.cwd ?? cwd }));
+			this.agyCache.set(cwd, { value: items, expiresAt: this.now() + this.ttlMs });
+			return items;
+		}));
+	}
+
+	async getCopilot(cwd: string, options?: { force?: boolean; signal?: AbortSignal }): Promise<HistoryEntry[]> {
+		const grouped = await this.getCopilotGrouped(options);
+		return grouped.get(cwd) ?? [];
+	}
+
+	async getCopilotGrouped(options?: { force?: boolean; signal?: AbortSignal }): Promise<Map<string, HistoryEntry[]>> {
+		const now = this.now();
+		if (!options?.force && this.copilotCache && this.copilotCache.expiresAt > now) {
+			return this.copilotCache.value;
+		}
+		return this.coalesce('copilot:all', async () => {
+			const page = await this.providers.listCopilotAll(options?.signal);
+			const grouped = new Map<string, HistoryEntry[]>();
+			for (const item of page.items) {
+				const itemCwd = item.cwd;
+				if (!itemCwd) continue;
+				const bucket = grouped.get(itemCwd) ?? [];
+				bucket.push({ ...item, agent: 'copilot', cwd: itemCwd });
+				grouped.set(itemCwd, bucket);
+			}
+			this.copilotCache = { value: grouped, expiresAt: this.now() + this.ttlMs };
+			return grouped;
+		});
+	}
+
+	hasMoreCodex(cwd: string, search = ''): boolean {
+		const cached = this.codexCache.get(this.codexKey(cwd, search));
+		return Boolean(cached?.nextCursor);
+	}
+}
+
+export class SessionManager implements vscode.Disposable {
+	readonly changed = new vscode.EventEmitter<void>();
+	readonly onDidChange = this.changed.event;
+	readonly historyCache: SessionHistoryCache;
+	private readonly resuming = new Map<string, Promise<void>>();
+	private readonly listeners: vscode.Disposable[] = [];
+
+	constructor(
+		private readonly extension: vscode.Uri,
+		private readonly dock: AgentDock,
+		private readonly terminals: Terminals,
+		providers: HistoryProviders,
+		private readonly actions: SessionActions,
+		private readonly log: vscode.LogOutputChannel,
+	) {
+		this.historyCache = new SessionHistoryCache(providers);
+		this.listeners.push(
+			this.changed,
+			dock.sessionChanged.event(() => this.changed.fire()),
+		);
+	}
+
+	worktreeLabel(cwd: string): string {
+		const node = this.actions.worktrees().find(item => item.location === cwd);
+		return node ? worktreeName(node.entry) : cwd;
+	}
+
+	iconForAgent(agent: SessionAgent): vscode.ThemeIcon | { light: vscode.Uri; dark: vscode.Uri } {
+		if (agent === 'codex' || agent === 'agy' || agent === 'freehand') {
+			return agentIcon(this.extension, agent);
+		}
+		if (agent === 'copilot') {
+			return new vscode.ThemeIcon('copilot');
+		}
+		return new vscode.ThemeIcon('terminal');
+	}
+
+	panelAgent(panel: AgentPanel): ChatAgent | 'freehand' {
+		if (panel.agentId) return panel.agentId;
+		if (panel.type === 'worktreeSidebar.codexGui') return 'codex';
+		if (panel.type === 'worktreeSidebar.agyGui') return 'agy';
+		if (panel.type === 'worktreeSidebar.copilotGui') return 'copilot';
+		if (panel.type === 'worktreeSidebar.freehandGui') return 'freehand';
+		return 'codex';
+	}
+
+	activeSessions(cwd?: string): SessionSummary[] {
+		const worktrees = this.actions.worktrees();
+		const worktreeMap = new Map(worktrees.map(node => [node.location, node]));
+		const items: SessionSummary[] = [];
+
+		const panels = cwd ? this.dock.sessions(cwd) : this.dock.allSessions();
+		for (const panel of panels) {
+			const agent = this.panelAgent(panel);
+			items.push({
+				id: panel.nativeId && agent !== 'freehand'
+					? sessionDedupKey(agent, panel.cwd, panel.nativeId)
+					: `panel:${panel.cwd}:${panel.title}:${panel.lastFocus}`,
+				cwd: panel.cwd,
+				worktreeLabel: this.worktreeLabel(panel.cwd),
+				agent,
+				nativeId: panel.nativeId,
+				title: panel.chatName || panel.title,
+				updatedAt: panel.lastActivityAt,
+				state: 'active',
+				location: panel.inSidebar ? 'sidebar' : 'editor',
+				working: panel.working,
+				waitingApproval: panel.waitingApproval,
+				unread: panel.unread,
+				modelLabel: panel.modelLabel,
+				panel,
+			});
+		}
+
+		const targetWorktrees = cwd
+			? (worktreeMap.has(cwd) ? [worktreeMap.get(cwd)!] : [])
+			: worktrees;
+		for (const node of targetWorktrees) {
+			for (const terminal of this.terminals.openTerminals(node)) {
+				items.push({
+					id: `terminal:${node.location}:${terminal.name}`,
+					cwd: node.location,
+					worktreeLabel: worktreeName(node.entry),
+					agent: 'terminal',
+					title: terminal.name,
+					updatedAt: 0,
+					state: 'active',
+					working: false,
+					waitingApproval: false,
+					unread: false,
+					terminal,
+				});
+			}
+		}
+
+		return sortActiveSummaries(items);
+	}
+
+	activeNativeKeys(cwd?: string): Set<string> {
+		const keys = new Set<string>();
+		const panels = cwd ? this.dock.sessions(cwd) : this.dock.allSessions();
+		for (const panel of panels) {
+			const agent = this.panelAgent(panel);
+			if (agent !== 'freehand' && panel.nativeId) {
+				keys.add(sessionDedupKey(agent, panel.cwd, panel.nativeId));
+			}
+		}
+		return keys;
+	}
+
+	findActivePanel(agent: ChatAgent, cwd: string, nativeId: string): AgentPanel | undefined {
+		for (const panel of this.dock.sessions(cwd)) {
+			if (this.panelAgent(panel) === agent && panel.nativeId === nativeId) {
+				return panel;
+			}
+		}
+		return undefined;
+	}
+
+	findBlankUnifiedPanel(cwd: string): AgentPanel | undefined {
+		return this.dock.sessions(cwd)
+			.filter(panel => panel.isBlank && this.panelAgent(panel) !== 'freehand')
+			.sort((a, b) => b.lastFocus - a.lastFocus)[0];
+	}
+
+	async listHistory(
+		cwd: string,
+		options?: {
+			agents?: readonly ChatAgent[];
+			search?: string;
+			force?: boolean;
+			loadMoreCodex?: boolean;
+			signal?: AbortSignal;
+		},
+	): Promise<HistoryBatchResult> {
+		const agents = options?.agents ?? CHAT_AGENTS;
+		const search = options?.search ?? '';
+		const entries: HistoryEntry[] = [];
+		const errors: Partial<Record<ChatAgent, string>> = {};
+		let hasMore = false;
+
+		await Promise.all(agents.map(async agent => {
+			try {
+				if (agent === 'codex') {
+					const result = await this.historyCache.getCodex(cwd, search, {
+						force: options?.force,
+						loadMore: options?.loadMoreCodex,
+						signal: options?.signal,
+					});
+					entries.push(...result.items);
+					hasMore = result.hasMore;
+				} else if (agent === 'agy') {
+					const items = await this.historyCache.getAgy(cwd, {
+						force: options?.force,
+						signal: options?.signal,
+					});
+					entries.push(...items);
+				} else if (agent === 'copilot') {
+					const items = await this.historyCache.getCopilot(cwd, {
+						force: options?.force,
+						signal: options?.signal,
+					});
+					entries.push(...items);
+				}
+			} catch (error) {
+				if (options?.signal?.aborted) {
+					return;
+				}
+				const text = message(error);
+				errors[agent] = text;
+				this.log.warn(`History query failed (${agent} @ ${cwd}): ${text}`);
+			}
+		}));
+
+		const activeKeys = this.activeNativeKeys(cwd);
+		let items = deduplicateAndSortHistory(entries, activeKeys, c => this.worktreeLabel(c));
+		if (search.trim()) {
+			items = items.filter(item => matchesSessionSearch(item, search));
+		}
+		return { items, hasMore, errors };
+	}
+
+	async recentSessions(cwd: string, limit = 5, signal?: AbortSignal): Promise<{ items: SessionSummary[]; errors: Partial<Record<ChatAgent, string>> }> {
+		const active = this.activeSessions(cwd).filter(item => item.agent !== 'terminal');
+		const history = await this.listHistory(cwd, { signal });
+		const merged: SessionSummary[] = [...active, ...history.items].slice(0, limit);
+		return { items: merged, errors: history.errors };
+	}
+
+	invalidateHistory(cwd?: string, agent?: ChatAgent): void {
+		this.historyCache.invalidate(cwd, agent);
+		this.changed.fire();
+	}
+
+	async focusSession(summary: SessionSummary, target?: 'sidebar' | 'editor'): Promise<void> {
+		if (summary.panel) {
+			if (target === 'sidebar' && !summary.panel.inSidebar) {
+				await this.dock.show(summary.panel);
+			} else if (target === 'editor' && summary.panel.inSidebar) {
+				summary.panel.move();
+			} else {
+				summary.panel.reveal();
+			}
+			return;
+		}
+		if (summary.terminal) {
+			summary.terminal.show();
+			return;
+		}
+		if (summary.state === 'history' && summary.nativeId && summary.agent !== 'freehand' && summary.agent !== 'terminal') {
+			await this.resumeHistory(summary.agent, summary.cwd, summary.nativeId, target);
+		}
+	}
+
+	async resumeHistory(agent: ChatAgent, cwd: string, sessionId: string, target?: 'sidebar' | 'editor'): Promise<void> {
+		const existing = this.findActivePanel(agent, cwd, sessionId);
+		if (existing) {
+			if (target === 'sidebar' && !existing.inSidebar) {
+				await this.dock.show(existing);
+			} else {
+				existing.reveal();
+			}
+			return;
+		}
+		const key = sessionDedupKey(agent, cwd, sessionId);
+		const inflight = this.resuming.get(key);
+		if (inflight) {
+			return inflight;
+		}
+		const run = this.actions.resume(agent, cwd, sessionId, target).finally(() => {
+			if (this.resuming.get(key) === run) {
+				this.resuming.delete(key);
+			}
+		});
+		this.resuming.set(key, run);
+		return run;
+	}
+
+	async pickSessionSearch(options?: {
+		cwd?: string;
+		target?: 'sidebar' | 'editor';
+		title?: string;
+		includeActive?: boolean;
+		agents?: readonly ChatAgent[];
+	}): Promise<void> {
+		const dockButton: vscode.QuickInputButton = {
+			iconPath: new vscode.ThemeIcon('layout-sidebar-right'),
+			tooltip: 'Open in Secondary Side Bar',
+		};
+		const nameButton: vscode.QuickInputButton = {
+			iconPath: new vscode.ThemeIcon('sparkle'),
+			tooltip: 'Generate Title with AI',
+		};
+		const backfillButton: vscode.QuickInputButton = {
+			iconPath: new vscode.ThemeIcon('sparkle'),
+			tooltip: 'Generate Titles for Unnamed Codex History',
+		};
+		const refreshButton: vscode.QuickInputButton = {
+			iconPath: new vscode.ThemeIcon('refresh'),
+			tooltip: 'Refresh History',
+		};
+
+		type SearchPickItem = vscode.QuickPickItem & (
+			| { kindType: 'session'; summary: SessionSummary }
+			| { kindType: 'retry'; agent: ChatAgent; cwds: string[] }
+		);
+
+		const picker = vscode.window.createQuickPick<SearchPickItem>();
+		picker.title = options?.title ?? (options?.cwd ? `Sessions · ${this.worktreeLabel(options.cwd)}` : 'Search All Sessions');
+		picker.placeholder = 'Search by title, agent, or worktree…';
+		picker.matchOnDescription = true;
+		picker.matchOnDetail = true;
+		picker.buttons = this.actions.backfillCodexTitles ? [backfillButton, refreshButton] : [refreshButton];
+
+		const includeActive = options?.includeActive !== false;
+		const agents = options?.agents ?? CHAT_AGENTS;
+		const targetWorktrees = options?.cwd
+			? [options.cwd]
+			: this.actions.worktrees().filter(node => node.available).map(node => node.location);
+
+		let revision = 0;
+		let debounce: NodeJS.Timeout | undefined;
+		let controller: AbortController | undefined;
+		let closed = false;
+		let historyItems: SessionSummary[] = [];
+		let failedAgents = new Map<ChatAgent, string>();
+
+		const toPickItem = (summary: SessionSummary): SearchPickItem => {
+			const statusParts: string[] = [agentDisplayName(summary.agent), summary.worktreeLabel];
+			if (summary.state === 'active') {
+				if (summary.waitingApproval) statusParts.push('Waiting approval');
+				else if (summary.working) statusParts.push('Working');
+				else if (summary.unread) statusParts.push('Unread');
+				else statusParts.push('Active');
+				if (summary.location === 'sidebar') statusParts.push('Side Bar');
+			} else {
+				const time = relativeHistoryTime(summary.updatedAt);
+				if (time) statusParts.push(time);
+			}
+			const canDock = summary.agent !== 'terminal';
+			const canName = Boolean(this.actions.generateTitle && summary.agent !== 'terminal' && summary.agent !== 'freehand');
+			const buttons: vscode.QuickInputButton[] = [];
+			if (canName) buttons.push(nameButton);
+			if (canDock) buttons.push(dockButton);
+			return {
+				kindType: 'session',
+				summary,
+				label: summary.title,
+				description: statusParts.join(' · '),
+				iconPath: this.iconForAgent(summary.agent),
+				buttons: buttons.length ? buttons : undefined,
+				alwaysShow: true,
+			};
+		};
+
+		const renderItems = (query: string) => {
+			if (closed) return;
+			const items: SearchPickItem[] = [];
+			const active = includeActive
+				? this.activeSessions(options?.cwd).filter(item => matchesSessionSearch(item, query))
+				: [];
+			if (active.length) {
+				items.push({ kindType: 'session', summary: active[0], label: 'Active Sessions', kind: vscode.QuickPickItemKind.Separator });
+				for (const item of active) {
+					items.push(toPickItem(item));
+				}
+			}
+
+			const activeKeys = this.activeNativeKeys(options?.cwd);
+			const filteredHistory = historyItems.filter(item => {
+				if (item.nativeId && item.agent !== 'freehand' && item.agent !== 'terminal') {
+					if (activeKeys.has(sessionDedupKey(item.agent, item.cwd, item.nativeId))) {
+						return false;
+					}
+				}
+				return matchesSessionSearch(item, query);
+			});
+
+			if (filteredHistory.length) {
+				items.push({ kindType: 'session', summary: filteredHistory[0], label: 'History', kind: vscode.QuickPickItemKind.Separator });
+				for (const item of filteredHistory) {
+					items.push(toPickItem(item));
+				}
+			}
+
+			if (failedAgents.size) {
+				for (const [agent, err] of failedAgents) {
+					items.push({
+						kindType: 'retry',
+						agent,
+						cwds: targetWorktrees,
+						label: `$(warning) Retry ${agentDisplayName(agent)} history`,
+						description: err.slice(0, 100),
+						alwaysShow: true,
+					});
+				}
+			}
+
+			picker.items = items;
+		};
+
+		const runQuery = (query: string, force = false, onlyAgent?: ChatAgent) => {
+			const myRevision = ++revision;
+			controller?.abort();
+			controller = new AbortController();
+			const signal = controller.signal;
+
+			if (!onlyAgent) {
+				failedAgents = new Map();
+			} else {
+				failedAgents.delete(onlyAgent);
+			}
+
+			const currentMap = new Map<string, SessionSummary>();
+			if (onlyAgent) {
+				for (const existing of historyItems) {
+					currentMap.set(existing.id, existing);
+				}
+			} else {
+				historyItems = [];
+			}
+
+			renderItems(query);
+			if (!targetWorktrees.length) {
+				picker.busy = false;
+				return;
+			}
+			picker.busy = true;
+
+			const activeKeys = this.activeNativeKeys(options?.cwd);
+			const queryAgents = onlyAgent ? [onlyAgent] : agents;
+			const tasks: Promise<void>[] = [];
+
+			const publishIncremental = () => {
+				if (closed || myRevision !== revision) return;
+				historyItems = [...currentMap.values()].sort((a, b) => {
+					if (a.updatedAt !== undefined && b.updatedAt !== undefined && a.updatedAt !== b.updatedAt) {
+						return b.updatedAt - a.updatedAt;
+					}
+					if (a.updatedAt !== undefined && b.updatedAt === undefined) return -1;
+					if (a.updatedAt === undefined && b.updatedAt !== undefined) return 1;
+					return a.title.localeCompare(b.title);
+				});
+				renderItems(picker.value);
+			};
+
+			const addEntries = (entries: readonly HistoryEntry[]) => {
+				const deduped = deduplicateAndSortHistory(entries, activeKeys, c => this.worktreeLabel(c));
+				for (const entry of deduped) {
+					currentMap.set(entry.id, entry);
+				}
+				publishIncremental();
+			};
+
+			if (queryAgents.includes('copilot')) {
+				tasks.push((async () => {
+					try {
+						const grouped = await this.historyCache.getCopilotGrouped({ force, signal });
+						if (closed || myRevision !== revision) return;
+						const entries: HistoryEntry[] = [];
+						for (const cwd of targetWorktrees) {
+							entries.push(...(grouped.get(cwd) ?? []));
+						}
+						addEntries(entries);
+					} catch (error) {
+						if (!signal.aborted && myRevision === revision) {
+							failedAgents.set('copilot', message(error));
+							publishIncremental();
+						}
+					}
+				})());
+			}
+
+			for (const cwd of targetWorktrees) {
+				if (queryAgents.includes('codex')) {
+					tasks.push((async () => {
+						try {
+							const page = await this.historyCache.getCodex(cwd, query, { force, signal });
+							if (closed || myRevision !== revision) return;
+							addEntries(page.items);
+						} catch (error) {
+							if (!signal.aborted && myRevision === revision) {
+								failedAgents.set('codex', message(error));
+								publishIncremental();
+							}
+						}
+					})());
+				}
+				if (queryAgents.includes('agy')) {
+					tasks.push((async () => {
+						try {
+							const items = await this.historyCache.getAgy(cwd, { force, signal });
+							if (closed || myRevision !== revision) return;
+							addEntries(items);
+						} catch (error) {
+							if (!signal.aborted && myRevision === revision) {
+								failedAgents.set('agy', message(error));
+								publishIncremental();
+							}
+						}
+					})());
+				}
+			}
+
+			void Promise.allSettled(tasks).then(() => {
+				if (!closed && myRevision === revision) {
+					picker.busy = false;
+					renderItems(picker.value);
+				}
+			});
+		};
+
+		let shouldBackfill = false;
+		const chosen = await new Promise<{ item: SearchPickItem; sidebar: boolean } | undefined>(resolve => {
+			let settled = false;
+			const finish = (value?: { item: SearchPickItem; sidebar: boolean }) => {
+				if (settled) return;
+				settled = true;
+				resolve(value);
+				picker.hide();
+			};
+			picker.onDidTriggerButton(button => {
+				if (button === refreshButton) {
+					this.invalidateHistory(options?.cwd);
+					runQuery(picker.value, true);
+				} else if (button === backfillButton && this.actions.backfillCodexTitles) {
+					shouldBackfill = true;
+					finish(undefined);
+				}
+			});
+			picker.onDidChangeValue(value => {
+				renderItems(value);
+				clearTimeout(debounce);
+				debounce = setTimeout(() => runQuery(value), 250);
+			});
+			picker.onDidAccept(() => {
+				const selected = picker.selectedItems[0];
+				if (!selected) return;
+				if (selected.kindType === 'retry') {
+					this.invalidateHistory(options?.cwd, selected.agent);
+					runQuery(picker.value, true, selected.agent);
+					return;
+				}
+				finish({ item: selected, sidebar: options?.target === 'sidebar' });
+			});
+			picker.onDidTriggerItemButton(event => {
+				if (event.item.kindType !== 'session') return;
+				if (event.button === nameButton && this.actions.generateTitle) {
+					const targetSummary = event.item.summary;
+					picker.busy = true;
+					void this.actions.generateTitle(targetSummary).then(title => {
+						if (title && !closed) {
+							targetSummary.title = title;
+							renderItems(picker.value);
+						}
+					}).catch(error => {
+						this.log.error(message(error));
+						void vscode.window.showErrorMessage(`Could not generate title: ${message(error)}`);
+					}).finally(() => {
+						if (!closed) {
+							picker.busy = false;
+						}
+					});
+					return;
+				}
+				finish({ item: event.item, sidebar: true });
+			});
+			picker.onDidHide(() => finish(undefined));
+			picker.show();
+			runQuery('');
+		});
+
+		closed = true;
+		clearTimeout(debounce);
+		controller?.abort();
+		picker.dispose();
+
+		if (shouldBackfill && this.actions.backfillCodexTitles) {
+			await this.actions.backfillCodexTitles(options?.cwd);
+			return;
+		}
+		if (chosen?.item.kindType === 'session') {
+			await this.focusSession(chosen.item.summary, chosen.sidebar ? 'sidebar' : options?.target);
+		}
+	}
+
+	dispose(): void {
+		for (const listener of this.listeners.splice(0)) {
+			listener.dispose();
+		}
+	}
+}

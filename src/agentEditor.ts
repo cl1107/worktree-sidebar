@@ -52,13 +52,15 @@ function escapeHtml(text: string): string {
 
 export function agentEditorHtml(
 	webview: vscode.Webview, media: vscode.Uri, branch: string, cwd: string,
-	options: { key: string; agent: string; files?: boolean; model?: boolean },
+	options: { key: string; agent: string; agentId?: string; files?: boolean; model?: boolean; mode?: 'chat' | 'home' },
 ): string {
 	const nonce = randomUUID();
 	const asset = (file: string) => webview.asWebviewUri(vscode.Uri.joinPath(media, file)).toString();
 	const agentName = escapeHtml(options.agent);
+	const agentId = escapeHtml(options.agentId ?? (options.agent === 'Antigravity' ? 'agy' : options.agent.toLowerCase()));
 	const branchName = escapeHtml(branch);
 	const cwdAttr = escapeHtml(cwd);
+	const mode = options.mode ?? 'chat';
 	return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -66,10 +68,10 @@ export function agentEditorHtml(
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource}; img-src data: blob:; script-src 'nonce-${nonce}'">
 <link rel="stylesheet" href="${asset('webview.css')}">
-<title>${agentName} · ${branchName}</title>
+<title>${mode === 'home' ? 'Agent' : `${agentName} · ${branchName}`}</title>
 </head>
-<body${options.files ? ' data-files="enabled"' : ''}>
-<div id="app" data-key="${escapeHtml(options.key)}" data-agent="${agentName}" data-branch="${branchName}" data-cwd="${cwdAttr}" data-files="${options.files ? 'enabled' : 'disabled'}" data-model="${options.model === false ? 'disabled' : 'enabled'}"></div>
+<body${options.files ? ' data-files="enabled"' : ''} data-mode="${mode}">
+<div id="app" data-mode="${mode}" data-key="${escapeHtml(options.key)}" data-agent="${agentName}" data-agent-id="${agentId}" data-branch="${branchName}" data-cwd="${cwdAttr}" data-files="${options.files ? 'enabled' : 'disabled'}" data-model="${options.model === false ? 'disabled' : 'enabled'}"></div>
 <script nonce="${nonce}" src="${asset('webview.js')}"></script>
 </body>
 </html>`;

@@ -4,12 +4,15 @@ import * as vscode from 'vscode';
 import type { ChatState, StringOrMarkdown } from '@microsoft/agent-host-protocol' with { 'resolution-mode': 'import' };
 import { AgentDock, AgentPanel, Surface } from './agentPanel';
 import { agentEditorHtml, openTranscriptLink } from './agentEditor';
+import { pickChatName } from './chatActions';
 import { copyResponse, withFileReferences } from './chatComposer';
 import { parseChatImages } from './chatImages';
 import { droppedWorktreeFile, WorktreeForFile, WorktreeCompletion, filterChatCompletions } from './chatCompletion';
-import { ChatIdentity, newChatIdentity, readChatModel } from './chatDrafts';
-import { CopilotHost, copilotHistory, localTransport } from './copilotHost';
+import { ChatDrafts, ChatIdentity, ChatModel, DraftImage, newChatIdentity, readChatModel } from './chatDrafts';
+import { CopilotHost, copilotAllHistory, copilotHistory, localTransport } from './copilotHost';
 import { available, canonical, contains } from './git';
+import { ChatDriver, HandoffMessage, HandoffSnapshot } from './handoff';
+import { needsAutoTitle, sanitizeSessionTitle, SessionNamer } from './sessionNaming';
 import { message, record } from './stdioRpc';
 import { WorktreeNode, worktreeName } from './tree';
 
@@ -82,8 +85,35 @@ export const copilotWebviewType = 'worktreeSidebar.copilotGui';
 
 export class CopilotGui {
 	private readonly panels = new Set<AgentPanel>();
+	private readonly sessionPanels = new Map<AgentPanel, CopilotSession>();
+	drafts?: ChatDrafts;
+	namer?: SessionNamer;
+	private onTitleChanged?: (cwd: string) => void;
 	constructor(private readonly media: vscode.Uri, private readonly dock: AgentDock, private readonly changed: () => void, private readonly log: vscode.LogOutputChannel,
 		private readonly preferences: vscode.Memento, private readonly worktreeForFile: WorktreeForFile) {}
+
+	setNaming(drafts: ChatDrafts, namer: SessionNamer, onTitleChanged?: (cwd: string) => void): void {
+		this.drafts = drafts;
+		this.namer = namer;
+		this.onTitleChanged = onTitleChanged;
+	}
+
+	notifyTitleChanged(cwd: string): void {
+		this.onTitleChanged?.(cwd);
+	}
+
+	async renameSessionTitle(cwd: string, sessionId: string, title: string): Promise<void> {
+		const trimmed = title.trim();
+		if (!trimmed) return;
+		await this.drafts?.rename('copilot', { key: sessionId, cwd, nativeId: sessionId }, trimmed);
+		for (const [panel, session] of this.sessionPanels) {
+			if (panel.cwd === cwd && (session.chat.nativeId === sessionId || session.nativeId() === sessionId)) {
+				session.applyExternalTitle(trimmed);
+				await this.drafts?.rename('copilot', session.chat, trimmed);
+			}
+		}
+		this.notifyTitleChanged(cwd);
+	}
 
 	choices(node: WorktreeNode) {
 		return [...this.panels].filter(panel => panel.cwd === node.location).sort((a, b) => b.lastFocus - a.lastFocus)
@@ -101,11 +131,56 @@ export class CopilotGui {
 	}
 
 	restore(surface: Surface, chat: ChatIdentity, branch: string) {
+		const existing = chat.nativeId ? this.matchingBySession(chat.cwd, chat.nativeId) : undefined;
+		if (existing) {
+			if ('onDidChangeViewState' in surface) {
+				surface.dispose();
+				existing.reveal();
+			} else {
+				void this.dock.show(existing);
+			}
+			return;
+		}
 		this.create(chat.cwd, branch, chat, surface);
 	}
 
 	async listHistory(cwd: string, signal?: AbortSignal) {
-		return copilotHistory(await connectCopilot(), cwd, signal);
+		const result = await copilotHistory(await connectCopilot(), cwd, signal);
+		return {
+			items: result.items.map(item => {
+				const localName = this.drafts?.name('copilot', { key: item.sessionId, cwd: item.cwd ?? cwd, nativeId: item.sessionId })?.trim();
+				return localName ? { ...item, label: localName } : item;
+			}),
+		};
+	}
+
+	async listAllHistory(signal?: AbortSignal) {
+		const result = await copilotAllHistory(await connectCopilot(), signal);
+		return {
+			items: result.items.map(item => {
+				const localName = item.cwd
+					? this.drafts?.name('copilot', { key: item.sessionId, cwd: item.cwd, nativeId: item.sessionId })?.trim()
+					: undefined;
+				return localName ? { ...item, label: localName } : item;
+			}),
+		};
+	}
+
+	defaultModelPreference(): ChatModel | undefined {
+		return readChatModel(this.preferences.get(modelPreference));
+	}
+
+	async rememberModel(model: ChatModel) {
+		await this.preferences.update(modelPreference, model);
+	}
+
+	matchingBySession(cwd: string, sessionId: string): AgentPanel | undefined {
+		for (const [panel, session] of this.sessionPanels) {
+			if (panel.cwd === cwd && (session.chat.nativeId === sessionId || session.nativeId() === sessionId)) {
+				return panel;
+			}
+		}
+		return undefined;
 	}
 
 	async pickHistory(cwd: string, branch: string, target?: 'sidebar' | 'editor', current?: string) {
@@ -121,8 +196,64 @@ export class CopilotGui {
 		if (choice) await this.resumeHistory(cwd, branch, choice.sessionId, target);
 	}
 
-	resumeHistory(cwd: string, branch: string, sessionId: string, target?: 'sidebar' | 'editor') {
+	async resumeHistory(cwd: string, branch: string, sessionId: string, target?: 'sidebar' | 'editor') {
+		const existing = this.matchingBySession(cwd, sessionId);
+		if (existing) {
+			if (target === 'sidebar' && !existing.inSidebar) {
+				await this.dock.show(existing);
+			} else {
+				existing.reveal();
+			}
+			return;
+		}
 		return this.dock.open(() => this.create(cwd, branch, newChatIdentity(cwd, sessionId)), target);
+	}
+
+	attachSurface(
+		panel: AgentPanel,
+		cwd: string,
+		branch: string,
+		options?: {
+			sessionId?: string;
+			chat?: ChatIdentity;
+			initialDraft?: string;
+			initialFiles?: readonly string[];
+			initialModel?: ChatModel;
+			onNewChat?: () => void;
+			onHistory?: (current?: string) => Promise<void>;
+		},
+	): ChatDriver {
+		const chat = options?.chat ?? newChatIdentity(cwd, options?.sessionId);
+		const session = new CopilotSession(
+			this,
+			panel,
+			branch,
+			chat,
+			this.preferences,
+			this.worktreeForFile,
+			options?.onNewChat ?? (() => this.create(cwd, branch)),
+			options?.onHistory ?? (current => this.pickHistory(cwd, branch, panel.inSidebar ? 'sidebar' : 'editor', current)),
+			options?.initialModel,
+		);
+		if (options?.initialDraft !== undefined || options?.initialFiles?.length) {
+			session.setInitialDraft(options.initialDraft ?? '', options.initialFiles);
+		}
+		this.panels.add(panel);
+		this.sessionPanels.set(panel, session);
+		panel.onDidDispose(() => {
+			this.panels.delete(panel);
+			this.sessionPanels.delete(panel);
+			void session.dispose().catch(error => this.log.error(message(error)));
+			this.changed();
+		});
+		panel.updateSession(undefined, false, {
+			agentId: 'copilot',
+			nativeId: session.nativeId(),
+			isBlank: !session.hasConversation(),
+			waitingApproval: false,
+		});
+		this.changed();
+		return session;
 	}
 
 	private create(cwd: string, branch: string, chat = newChatIdentity(cwd), restored?: Surface) {
@@ -132,7 +263,7 @@ export class CopilotGui {
 		const panel = new AgentPanel(cwd, copilotWebviewType, `Copilot · ${branch} #${number}`,
 			{ enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [this.media] }, restored, this.dock);
 		this.panels.add(panel);
-		const session = new CopilotSession(panel, chat, this.preferences, this.worktreeForFile, () => {
+		const session = new CopilotSession(this, panel, branch, chat, this.preferences, this.worktreeForFile, () => {
 			const start = () => this.create(cwd, branch);
 			if (panel.inSidebar) {
 				void this.dock.open(start, 'sidebar');
@@ -140,12 +271,15 @@ export class CopilotGui {
 				start();
 			}
 		}, current => this.pickHistory(cwd, branch, panel.inSidebar ? 'sidebar' : 'editor', current));
+		this.sessionPanels.set(panel, session);
 		panel.serialize = () => ({ agent: 'copilot', chat: { ...session.chat } });
 		panel.onDidDispose(() => {
 			this.panels.delete(panel);
+			this.sessionPanels.delete(panel);
 			void session.dispose().catch(error => this.log.error(message(error)));
 			this.changed();
 		});
+		panel.updateSession(undefined, false, { agentId: 'copilot', nativeId: chat.nativeId, isBlank: !chat.nativeId });
 		panel.webview.html = agentEditorHtml(panel.webview, this.media, branch, cwd, { key: session.chat.key, agent: 'Copilot', model: true, files: true });
 		panel.stateChanged();
 		this.changed();
@@ -165,16 +299,20 @@ class CopilotSession {
 	private loaded = false;
 	private firstTurn?: string;
 	private draft = '';
+	private chatName?: string;
+	private autoNamed = false;
+	private autoNaming = false;
 	private pending?: { turn: string; submission: string; timer: NodeJS.Timeout };
 	private error?: string;
 	private started = false;
 	private closed = false;
 	private timer?: NodeJS.Timeout;
 
-	constructor(private readonly panel: AgentPanel, readonly chat: ChatIdentity, private readonly preferences: vscode.Memento,
+	constructor(private readonly gui: CopilotGui, private readonly panel: AgentPanel, private readonly branch: string, readonly chat: ChatIdentity, private readonly preferences: vscode.Memento,
 		private readonly worktreeForFile: WorktreeForFile, private readonly newChat: () => void,
-		private readonly history: (current?: string) => Promise<void>) {
+		private readonly history: (current?: string) => Promise<void>, private readonly initialModel?: ChatModel) {
 		this.completion = new WorktreeCompletion(panel.cwd);
+		this.chatName = gui.drafts?.name('copilot', chat);
 		panel.onFile = file => {
 			this.files.add(path.relative(panel.cwd, file));
 			this.publish();
@@ -183,6 +321,188 @@ class CopilotSession {
 		panel.onDidChangeViewState(() => {
 			if (panel.visible) this.publish(true);
 		});
+	}
+
+	nativeId(): string | undefined {
+		return this.hasConversation() ? (this.chat.nativeId ?? this.host.sessionId) : undefined;
+	}
+
+	hasConversation(): boolean {
+		return Boolean(this.chat.nativeId || this.pending || this.host.state?.activeTurn || (this.host.state?.turns.length ?? 0) > 0);
+	}
+
+	setInitialDraft(text: string, files?: readonly string[], _images?: DraftImage[]): void {
+		this.draft = text;
+		if (files?.length) {
+			for (const file of files) {
+				const relative = path.isAbsolute(file) ? path.relative(this.panel.cwd, file) : file;
+				if (relative) {
+					this.files.add(relative);
+				}
+			}
+		}
+		this.publish(true);
+	}
+
+	addFiles(files: readonly string[]): void {
+		for (const file of files) {
+			const relative = path.isAbsolute(file) ? path.relative(this.panel.cwd, file) : file;
+			if (relative) {
+				this.files.add(relative);
+			}
+		}
+		this.publish();
+	}
+
+	private effectiveChatName(): string | undefined {
+		if (this.chatName) {
+			return this.chatName;
+		}
+		if (!this.chat.nativeId) {
+			return undefined;
+		}
+		const native = this.host.options.session?.title?.trim();
+		if (!native) {
+			return undefined;
+		}
+		return needsAutoTitle(native) ? sanitizeSessionTitle(native) : native;
+	}
+
+	applyExternalTitle(name: string): void {
+		this.chatName = name;
+		this.autoNamed = true;
+		this.publish();
+	}
+
+	private firstTurnTexts(): { userMessage?: string; assistantReply?: string } {
+		const turn = this.host.state?.turns[0] ?? this.host.state?.activeTurn;
+		if (!turn) return {};
+		const userMessage = turn.message.text.trim() || undefined;
+		const assistantReply = turn.responseParts
+			.filter(part => part.kind === 'markdown' && part.content.trim())
+			.map(part => (part.kind === 'markdown' ? part.content.trim() : ''))
+			.join('\n') || undefined;
+		return { userMessage, assistantReply };
+	}
+
+	private async persistTitle(name: string): Promise<void> {
+		const trimmed = name.trim();
+		if (!trimmed || this.closed) return;
+		this.chatName = trimmed;
+		this.autoNamed = true;
+		await this.gui.drafts?.rename('copilot', this.chat, trimmed);
+		this.gui.notifyTitleChanged(this.panel.cwd);
+		this.publish();
+	}
+
+	private triggerAutoName(): void {
+		if (this.closed || this.autoNamed || this.autoNaming || this.chatName || !this.chat.nativeId || !this.gui.namer) {
+			return;
+		}
+		if (!needsAutoTitle(this.host.options.session?.title)) {
+			this.autoNamed = true;
+			return;
+		}
+		const { userMessage, assistantReply } = this.firstTurnTexts();
+		if (!userMessage && !assistantReply) {
+			return;
+		}
+		this.autoNaming = true;
+		void this.gui.namer.generateAutoTitle({
+			userMessage,
+			assistantReply,
+			branch: this.branch,
+			files: [...this.files],
+		}).then(async result => {
+			if (!result?.title || this.closed || this.chatName || !this.chat.nativeId) {
+				return;
+			}
+			this.autoNamed = true;
+			await this.persistTitle(result.title);
+		}).catch(() => {
+			// Logged inside SessionNamer.
+		}).finally(() => {
+			this.autoNaming = false;
+		});
+	}
+
+	async generateTitleNow(): Promise<string | undefined> {
+		if (this.closed || !this.gui.namer) {
+			return undefined;
+		}
+		const { userMessage, assistantReply } = this.firstTurnTexts();
+		if (!userMessage && !assistantReply) {
+			void vscode.window.showInformationMessage('Send a message first to generate a session title.');
+			return undefined;
+		}
+		const result = await vscode.window.withProgress(
+			{ location: vscode.ProgressLocation.Notification, title: 'Generating session title…', cancellable: true },
+			async (_progress, token) => {
+				const controller = new AbortController();
+				const sub = token.onCancellationRequested(() => controller.abort());
+				try {
+					return await this.gui.namer!.generateTitle({
+						userMessage,
+						assistantReply,
+						branch: this.branch,
+						files: [...this.files],
+					}, { signal: controller.signal });
+				} finally {
+					sub.dispose();
+				}
+			},
+		);
+		if (result.title && !this.closed) {
+			await this.persistTitle(result.title);
+			return result.title;
+		}
+		return undefined;
+	}
+
+	async renameInteractive(): Promise<string | undefined> {
+		const cts = new vscode.CancellationTokenSource();
+		try {
+			const name = await pickChatName(this.effectiveChatName() ?? '', cts.token);
+			if (name && !this.closed) {
+				await this.persistTitle(name);
+				return name;
+			}
+			return undefined;
+		} finally {
+			cts.dispose();
+		}
+	}
+
+	async applyTitle(name: string): Promise<void> {
+		await this.persistTitle(name);
+	}
+
+	handoffSnapshot(): HandoffSnapshot {
+		const messages: HandoffMessage[] = [];
+		const state = this.host.state;
+		if (state) {
+			const turns = state.activeTurn ? [...state.turns, state.activeTurn] : state.turns;
+			for (const turn of turns) {
+				if (turn.message.text.trim()) {
+					messages.push({ role: 'user', text: turn.message.text });
+				}
+				for (const part of turn.responseParts) {
+					if (part.kind === 'markdown' && part.content.trim()) {
+						messages.push({ role: 'assistant', label: 'Copilot', text: part.content });
+					} else if (part.kind === 'toolCall') {
+						const text = part.toolCall.invocationMessage ? plain(part.toolCall.invocationMessage) : part.toolCall.displayName;
+						messages.push({ role: 'tool', label: part.toolCall.displayName, text });
+					}
+				}
+			}
+		}
+		return {
+			title: this.effectiveChatName(),
+			nativeId: this.nativeId(),
+			files: [...this.files],
+			draft: this.draft,
+			messages,
+		};
 	}
 
 	private async verify() {
@@ -249,6 +569,16 @@ class CopilotSession {
 				break;
 			}
 			case 'newChat': this.newChat(); break;
+			case 'chatActions': {
+				const choice = await vscode.window.showQuickPick(['Rename chat', 'Generate title with AI'], { title: 'Copilot Chat' });
+				if (this.closed || !choice) break;
+				if (choice === 'Rename chat') {
+					await this.renameInteractive();
+				} else if (choice === 'Generate title with AI') {
+					await this.generateTitleNow();
+				}
+				break;
+			}
 			case 'openLink': await openTranscriptLink(input.href, this.panel.cwd); break;
 			case 'copyResponse': copyResponse(input.text); break;
 			case 'draft':
@@ -317,12 +647,16 @@ class CopilotSession {
 		if (this.closed) return;
 		if (!this.chat.nativeId && (state.activeTurn || state.turns.length)) {
 			this.chat.nativeId = this.host.sessionId;
+			this.chatName = this.chatName ?? this.gui.drafts?.name('copilot', this.chat);
 			this.panel.stateChanged();
+		}
+		if (!state.activeTurn && state.turns.length > 0 && this.chat.nativeId) {
+			this.triggerAutoName();
 		}
 		if (!this.restored && this.host.options.hasModels) {
 			this.restored = true;
 			const last = state.activeTurn?.message.model ?? state.turns.at(-1)?.message.model;
-			const saved = readChatModel(this.preferences.get(modelPreference));
+			const saved = this.initialModel ?? readChatModel(this.preferences.get(modelPreference));
 			if (last) {
 				const effort = last.config?.thinkingLevel;
 				this.host.options.restore(last.id, typeof effort === 'string' ? effort : undefined);
@@ -358,8 +692,16 @@ class CopilotSession {
 		if (this.closed) return;
 		const state = this.host.state;
 		const turn = state?.activeTurn;
-		const chatName = this.chat.nativeId ? this.host.options.session?.title : undefined;
-		this.panel.updateSession(chatName, !!turn);
+		const chatName = this.effectiveChatName();
+		const waitingApproval = Boolean(turn?.responseParts.some(part => part.kind === 'toolCall'
+			&& (part.toolCall.status === 'pending-confirmation' || part.toolCall.status === 'pending-result-confirmation')));
+		this.panel.updateSession(chatName, !!turn, {
+			waitingApproval,
+			nativeId: this.nativeId(),
+			isBlank: !this.hasConversation(),
+			agentId: 'copilot',
+			modelLabel: this.host.options.picker(false).model?.label,
+		});
 		if (!this.panel.visible) return;
 		const loading = !state && !this.error;
 		if (state) {

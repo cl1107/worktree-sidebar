@@ -2,7 +2,7 @@
 	"name": "worktree-sidebar",
 	"displayName": "Worktrees",
 	"description": "Browse and manage local Git worktrees in one VS Code window.",
-	"version": "1.3.0",
+	"version": "2.1.2",
 	"publisher": "cl1107",
 	"icon": "assets/icons/extension-icon.png",
 	"license": "MIT",
@@ -18,6 +18,7 @@
 	],
 	"main": "./out/extension.js",
 	"activationEvents": [
+		"onWebviewPanel:worktreeSidebar.agentGui",
 		"onWebviewPanel:worktreeSidebar.codexGui",
 		"onWebviewPanel:worktreeSidebar.agyGui",
 		"onWebviewPanel:worktreeSidebar.freehandGui",
@@ -101,7 +102,7 @@
 			},
 			{
 				"view": "worktreeSidebar.sessions",
-				"contents": "No open sessions.\n[Start New Agent Session](command:worktreeSidebar.newAgent)"
+				"contents": "No active sessions.\n[Start New Agent Session](command:worktreeSidebar.newAgent)\n[Search All Sessions](command:worktreeSidebar.searchSessions)"
 			}
 		],
 		"commands": [
@@ -130,9 +131,33 @@
 			},
 			{
 				"command": "worktreeSidebar.agent",
-				"title": "Open or Focus Agent",
+				"title": "Open Agent Session",
 				"category": "Worktrees",
 				"icon": "$(hubot)"
+			},
+			{
+				"command": "worktreeSidebar.tui",
+				"title": "Start Agent TUI",
+				"category": "Worktrees",
+				"icon": "$(console)"
+			},
+			{
+				"command": "worktreeSidebar.searchSessions",
+				"title": "Search Sessions",
+				"category": "Worktrees",
+				"icon": "$(search)"
+			},
+			{
+				"command": "worktreeSidebar.filterSessions",
+				"title": "Filter Sessions",
+				"category": "Worktrees",
+				"icon": "$(filter)"
+			},
+			{
+				"command": "worktreeSidebar.refreshSessions",
+				"title": "Refresh Sessions",
+				"category": "Worktrees",
+				"icon": "$(refresh)"
 			},
 			{
 				"command": "worktreeSidebar.newTerminal",
@@ -357,10 +382,45 @@
 				"icon": "$(open-preview)"
 			},
 			{
+				"command": "worktreeSidebar.dockHistorySession",
+				"title": "Open Session in Secondary Side Bar",
+				"category": "Worktrees",
+				"icon": "$(layout-sidebar-right)"
+			},
+			{
 				"command": "worktreeSidebar.closeSession",
 				"title": "Close Session",
 				"category": "Worktrees",
 				"icon": "$(close)"
+			},
+			{
+				"command": "worktreeSidebar.generateSessionTitle",
+				"title": "Generate Session Title with AI",
+				"category": "Worktrees",
+				"icon": "$(sparkle)"
+			},
+			{
+				"command": "worktreeSidebar.renameSession",
+				"title": "Rename Session",
+				"category": "Worktrees",
+				"icon": "$(edit)"
+			},
+			{
+				"command": "worktreeSidebar.backfillSessionTitles",
+				"title": "Generate Titles for Unnamed Codex History",
+				"category": "Worktrees",
+				"icon": "$(sparkle)"
+			},
+			{
+				"command": "worktreeSidebar.configureSessionNaming",
+				"title": "Configure Session Naming Model",
+				"category": "Worktrees",
+				"icon": "$(settings-gear)"
+			},
+			{
+				"command": "worktreeSidebar.setSessionNamingApiKey",
+				"title": "Set Session Naming API Key",
+				"category": "Worktrees"
 			}
 		],
 		"menus": {
@@ -401,7 +461,7 @@
 				},
 				{
 					"command": "worktreeSidebar.moveAgentToSidebar",
-					"when": "resourceScheme == webview-panel && (editorTitleContextEditorId =~ /^mainThreadWebview-worktreeSidebar\\.(codex|agy|freehand|copilot)Gui$/ || resourceFilename =~ /^webview-worktreeSidebar\\.(codex|agy|freehand|copilot)Gui-/ || (!editorTitleContextEditorId && activeWebviewPanelId =~ /^worktreeSidebar\\.(codex|agy|freehand|copilot)Gui$/))",
+					"when": "resourceScheme == webview-panel && (editorTitleContextEditorId =~ /^mainThreadWebview-worktreeSidebar\\.(agent|codex|agy|freehand|copilot)Gui$/ || resourceFilename =~ /^webview-worktreeSidebar\\.(agent|codex|agy|freehand|copilot)Gui-/ || (!editorTitleContextEditorId && activeWebviewPanelId =~ /^worktreeSidebar\\.(agent|codex|agy|freehand|copilot)Gui$/))",
 					"group": "7_new_window@30"
 				}
 			],
@@ -410,6 +470,31 @@
 					"command": "worktreeSidebar.newAgent",
 					"when": "view == worktreeSidebar.sessions",
 					"group": "navigation@1"
+				},
+				{
+					"command": "worktreeSidebar.searchSessions",
+					"when": "view == worktreeSidebar.sessions",
+					"group": "navigation@2"
+				},
+				{
+					"command": "worktreeSidebar.filterSessions",
+					"when": "view == worktreeSidebar.sessions",
+					"group": "navigation@3"
+				},
+				{
+					"command": "worktreeSidebar.refreshSessions",
+					"when": "view == worktreeSidebar.sessions",
+					"group": "1_refresh"
+				},
+				{
+					"command": "worktreeSidebar.backfillSessionTitles",
+					"when": "view == worktreeSidebar.sessions",
+					"group": "2_naming@1"
+				},
+				{
+					"command": "worktreeSidebar.configureSessionNaming",
+					"when": "view == worktreeSidebar.sessions",
+					"group": "2_naming@2"
 				},
 				{
 					"command": "worktreeSidebar.create",
@@ -427,12 +512,7 @@
 					"group": "diagnostics"
 				},
 				{
-					"command": "worktreeSidebar.newSidebarAgent",
-					"when": "view == worktreeSidebar.agentView && !worktreeSidebar.hasDockedAgent",
-					"group": "navigation@0"
-				},
-				{
-					"command": "worktreeSidebar.resumeSidebarHistory",
+					"command": "worktreeSidebar.searchSessions",
 					"when": "view == worktreeSidebar.agentView && !worktreeSidebar.hasDockedAgent",
 					"group": "navigation@1"
 				},
@@ -514,22 +594,22 @@
 					"group": "inline@1"
 				},
 				{
-					"command": "worktreeSidebar.codex",
+					"command": "worktreeSidebar.runTask",
 					"when": "view == worktreeSidebar.tree && viewItem =~ /^worktreeAvailable/",
 					"group": "inline@2"
 				},
 				{
-					"command": "worktreeSidebar.freehand",
+					"command": "worktreeSidebar.agent",
 					"when": "view == worktreeSidebar.tree && viewItem =~ /^worktreeAvailable/",
 					"group": "inline@3"
 				},
 				{
-					"command": "worktreeSidebar.agy",
+					"command": "worktreeSidebar.tui",
 					"when": "view == worktreeSidebar.tree && viewItem =~ /^worktreeAvailable/",
 					"group": "inline@4"
 				},
 				{
-					"command": "worktreeSidebar.copilot",
+					"command": "worktreeSidebar.freehand",
 					"when": "view == worktreeSidebar.tree && viewItem =~ /^worktreeAvailable/",
 					"group": "inline@5"
 				},
@@ -624,9 +704,29 @@
 					"group": "inline@1"
 				},
 				{
+					"command": "worktreeSidebar.dockHistorySession",
+					"when": "view == worktreeSidebar.sessions && viewItem == historySession",
+					"group": "inline@1"
+				},
+				{
 					"command": "worktreeSidebar.closeSession",
 					"when": "view == worktreeSidebar.sessions && viewItem =~ /^(editor|sidebar|terminal)Session$/",
 					"group": "inline@2"
+				},
+				{
+					"command": "worktreeSidebar.backfillSessionTitles",
+					"when": "view == worktreeSidebar.sessions && viewItem == historyGroup",
+					"group": "inline@1"
+				},
+				{
+					"command": "worktreeSidebar.generateSessionTitle",
+					"when": "view == worktreeSidebar.sessions && viewItem =~ /^(editor|sidebar|history)Session$/",
+					"group": "1_naming@1"
+				},
+				{
+					"command": "worktreeSidebar.renameSession",
+					"when": "view == worktreeSidebar.sessions && viewItem =~ /^(editor|sidebar|history)Session$/",
+					"group": "1_naming@2"
 				}
 			],
 			"commandPalette": [
@@ -667,14 +767,26 @@
 					"when": "false"
 				},
 				{
+					"command": "worktreeSidebar.dockHistorySession",
+					"when": "false"
+				},
+				{
 					"command": "worktreeSidebar.closeSession",
+					"when": "false"
+				},
+				{
+					"command": "worktreeSidebar.generateSessionTitle",
+					"when": "false"
+				},
+				{
+					"command": "worktreeSidebar.renameSession",
 					"when": "false"
 				}
 			],
 			"editor/title": [
 				{
 					"command": "worktreeSidebar.moveAgentToSidebar",
-					"when": "activeWebviewPanelId =~ /^worktreeSidebar\\.(codex|agy|freehand|copilot)Gui$/",
+					"when": "activeWebviewPanelId =~ /^worktreeSidebar\\.(agent|codex|agy|freehand|copilot)Gui$/",
 					"group": "navigation"
 				}
 			]
@@ -858,6 +970,54 @@
 					"default": "gui",
 					"scope": "application",
 					"description": "Use the local VS Code Agent Host or Copilot CLI in a terminal."
+				},
+				"worktreeSidebar.sessionNaming.enabled": {
+					"type": "boolean",
+					"default": true,
+					"scope": "application",
+					"description": "Automatically generate a short recognizable title for new sessions after the first turn completes."
+				},
+				"worktreeSidebar.sessionNaming.provider": {
+					"type": "string",
+					"enum": [
+						"auto",
+						"custom",
+						"vscodeLm",
+						"rule"
+					],
+					"enumDescriptions": [
+						"Prefer custom OpenAI-compatible model if configured, fall back to VS Code built-in language models (vscode.lm), then rule-based cleaning.",
+						"Use only the configured custom OpenAI-compatible model (with rule-based cleaning fallback).",
+						"Use VS Code built-in language models (vscode.lm) with zero configuration (with rule-based cleaning fallback).",
+						"Use local rule-based title cleaning only without calling any LLM."
+					],
+					"default": "auto",
+					"scope": "application",
+					"description": "Model source used to generate concise session titles."
+				},
+				"worktreeSidebar.sessionNaming.baseUrl": {
+					"type": "string",
+					"default": "",
+					"scope": "application",
+					"description": "Base URL for a custom OpenAI-compatible naming model (e.g. https://api.openai.com/v1 or http://localhost:11434/v1). Set the API key securely via the 'Worktrees: Set Session Naming API Key' command."
+				},
+				"worktreeSidebar.sessionNaming.model": {
+					"type": "string",
+					"default": "",
+					"scope": "application",
+					"description": "Model ID for the custom OpenAI-compatible naming model (e.g. gpt-4o-mini, gemini-2.5-flash-lite, qwen-turbo)."
+				},
+				"worktreeSidebar.sessionNaming.vscodeLmFamily": {
+					"type": "string",
+					"default": "",
+					"scope": "application",
+					"description": "Optional preferred VS Code language model family for session naming (e.g. gpt-4o-mini). Leave empty to automatically prefer a lightweight model."
+				},
+				"worktreeSidebar.sessionNaming.prompt": {
+					"type": "string",
+					"default": "",
+					"scope": "application",
+					"description": "Optional custom system prompt override for session title generation."
 				}
 			}
 		},

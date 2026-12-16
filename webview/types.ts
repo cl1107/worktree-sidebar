@@ -1,3 +1,33 @@
+export type ChatAgentId = 'codex' | 'agy' | 'copilot';
+export type SessionAgentId = ChatAgentId | 'freehand' | 'terminal';
+
+export type AgentOption = {
+	id: ChatAgentId;
+	label: string;
+};
+
+export type HomeWorktreeOption = {
+	cwd: string;
+	label: string;
+	description?: string;
+	selected?: boolean;
+};
+
+export type HomeRecentItem = {
+	id: string;
+	cwd: string;
+	worktreeLabel: string;
+	agent: SessionAgentId;
+	nativeId?: string;
+	title: string;
+	timeLabel?: string;
+	state: 'active' | 'history';
+	location?: 'editor' | 'sidebar';
+	working: boolean;
+	waitingApproval: boolean;
+	unread: boolean;
+};
+
 export type ChatIdentity = {
 	cwd: string;
 	nativeId?: string;
@@ -77,6 +107,11 @@ export type ChatState = {
 	canFork?: boolean;
 	hasOlder?: boolean;
 	error?: string;
+	agentId?: ChatAgentId;
+	agentLabel?: string;
+	availableAgents?: AgentOption[];
+	hasConversation?: boolean;
+	canDropFiles?: boolean;
 };
 
 export type QueuedItem = {
@@ -145,8 +180,31 @@ export type HostMessage =
 		type: 'permissionsDone';
 	}
 	| {
+		type: 'historyDone';
+	}
+	| {
+		type: 'agentSwitchDone';
+	}
+	| {
+		type: 'autoSend';
+		text: string;
+	}
+	| {
 		type: 'sendRejected';
 		submission: string;
+	}
+	| {
+		type: 'homeState';
+		worktrees: HomeWorktreeOption[];
+		selectedCwd: string;
+		selectedAgent: ChatAgentId;
+		agents: AgentOption[];
+		modelPicker?: ModelPickerState;
+		recent: HomeRecentItem[];
+		recentExpanded?: boolean;
+		recentLoading?: boolean;
+		recentErrors?: Partial<Record<ChatAgentId, string>>;
+		error?: string;
 	};
 
 export type WebviewMessage =
@@ -161,8 +219,19 @@ export type WebviewMessage =
 	| { type: 'chatActions' }
 	| { type: 'permissions' }
 	| { type: 'loadModels' }
+	| { type: 'selectAgent'; agent: ChatAgentId }
 	| { type: 'selectModel'; model: string }
 	| { type: 'selectEffort'; effort: string }
+	| { type: 'selectWorktree'; cwd: string }
+	| { type: 'toggleRecent'; expanded: boolean }
+	| { type: 'refreshRecent' }
+	| { type: 'startTask'; cwd: string; agent: ChatAgentId; text: string; model?: string; effort?: string }
+	| { type: 'openRecent'; id: string; state: 'active' | 'history'; agent: SessionAgentId; cwd: string; nativeId?: string }
+	| { type: 'searchSessions'; cwd?: string }
+	| { type: 'viewAllSessions' }
+	| { type: 'openTui'; cwd: string }
+	| { type: 'openFreehand'; cwd: string }
+	| { type: 'retryHomeHistory'; cwd: string; agent: ChatAgentId }
 	| { type: 'approve'; key: string; decision: string }
 	| { type: 'queue'; action: 'editStart' | 'editCancel' | 'edit' | 'up' | 'down' | 'remove' | 'retry'; id: string; text?: string }
 	| { type: 'removeFile'; relative: string }
@@ -193,8 +262,10 @@ export type VsCodeApi = {
 };
 
 export type BootConfig = {
+	mode: 'chat' | 'home';
 	key: string;
 	agent: string;
+	agentId: ChatAgentId;
 	branch: string;
 	cwd: string;
 	files: boolean;

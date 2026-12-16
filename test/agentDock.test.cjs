@@ -202,10 +202,6 @@ test('AgentDock persists docked session across reload and clears on user close o
 		},
 		worktrees: () => [{ cwd: '/repo/a', label: 'feat-a', selected: true }],
 		agents: () => [{ id: 'codex', label: 'Codex' }],
-		historyAgents: () => [{ id: 'codex', label: 'Codex' }],
-		openNew: async () => {},
-		listHistory: async () => ({ items: [] }),
-		resumeHistory: async () => {},
 	});
 	const view2 = createFakeView();
 	dock2.resolveWebviewView(view2);
@@ -216,30 +212,42 @@ test('AgentDock persists docked session across reload and clears on user close o
 	assert.equal(dock2.current?.inSidebar, true);
 	assert.equal(contextKeys.get('worktreeSidebar.hasDockedAgent'), true);
 
-	// User explicitly closes docked session -> clears persistence & shows launcher
+	// User explicitly closes docked session -> clears persistence & shows SessionHome
 	dock2.closeCurrent();
 	assert.equal(dock2.current, undefined);
 	assert.equal(context.workspaceState.get('worktreeSidebar.dockedSession'), undefined);
 	assert.equal(contextKeys.get('worktreeSidebar.hasDockedAgent'), false);
-	assert.ok(view2.webview.html.includes('New Session'));
+	assert.ok(view2.webview.html.includes('data-mode="home"'));
 });
 
-test('AgentDock launcher only resumes a listed session once, ignoring stale results', async () => {
+test('AgentDock home keeps recent sessions collapsed until expanded, skips refresh on refocus, and ignores stale results', async () => {
 	const context = createContext();
 	const dock = new AgentDock(context);
 	const events = [];
+	const resolvers = new Map();
 	dock.setLauncher({
 		restore: async () => false,
-		worktrees: () => [{ cwd: '/repo/a', label: 'feat-a', selected: true }],
-		agents: () => [{ id: 'codex', label: 'Codex' }, { id: 'copilot', label: 'Copilot CLI' }],
-		historyAgents: () => [{ id: 'codex', label: 'Codex' }],
-		openNew: async (agent, cwd) => { events.push(['new', agent, cwd]); },
-		listHistory: async (agent, cwd, search) => {
-			events.push(['list', agent, cwd, search]);
-			return { items: [{ sessionId: search, label: 'Example' }] };
+		worktrees: () => [
+			{ cwd: '/repo/a', label: 'feat-a', selected: true },
+			{ cwd: '/repo/b', label: 'feat-b', selected: false },
+		],
+		agents: () => [
+			{ id: 'codex', label: 'Codex' },
+			{ id: 'agy', label: 'Antigravity' },
+			{ id: 'copilot', label: 'Copilot' },
+		],
+		activeRecent: () => [],
+		recentSessions: async (cwd) => {
+			events.push(['recent', cwd]);
+			return new Promise(resolve => {
+				resolvers.set(cwd, resolve);
+			});
 		},
-		resumeHistory: async (agent, cwd, id) => {
-			events.push(['resume', agent, cwd, id]);
+		startTask: async (cwd, agent, text) => {
+			events.push(['startTask', cwd, agent, text]);
+		},
+		openRecent: async (item) => {
+			events.push(['openRecent', item.cwd, item.agent, item.nativeId]);
 			await Promise.resolve();
 			dock.detachLauncher();
 		},
@@ -248,26 +256,58 @@ test('AgentDock launcher only resumes a listed session once, ignoring stale resu
 	dock.resolveWebviewView(view);
 	await new Promise(resolve => setImmediate(resolve));
 
+	// Ready and window-focus refreshLauncher must NOT query recent sessions while collapsed
 	view.webview.emit({ type: 'ready' });
-	assert.ok(view.webview.posted.some(msg => msg.type === 'launcherState' && msg.worktrees.length === 1));
+	dock.refreshLauncher();
+	assert.ok(view.webview.posted.some(msg => msg.type === 'homeState' && msg.worktrees.length === 2 && msg.recentExpanded === false));
+	assert.deepEqual(events, []);
 
-	view.webview.emit({ type: 'newSession', agent: 'copilot', cwd: '/repo/a' });
-	const query = { type: 'listHistory', agent: 'codex', cwd: '/repo/a', request: 1, search: 'first' };
-	view.webview.emit(query);
-	view.webview.emit({ ...query, request: 2, search: 'second' });
+	// Expanding recent sessions triggers the first query for /repo/a
+	view.webview.emit({ type: 'toggleRecent', expanded: true });
+	assert.deepEqual(events, [['recent', '/repo/a']]);
+
+	// Switch to /repo/b before /repo/a finishes -> stale /repo/a result must be ignored
+	view.webview.emit({ type: 'selectWorktree', cwd: '/repo/b' });
+	resolvers.get('/repo/a')?.({
+		items: [{ id: 'stale', cwd: '/repo/a', worktreeLabel: 'feat-a', agent: 'codex', nativeId: 'old', title: 'Stale', state: 'history', working: false, waitingApproval: false, unread: false }],
+		errors: {},
+	});
+	resolvers.get('/repo/b')?.({
+		items: [{ id: 'fresh', cwd: '/repo/b', worktreeLabel: 'feat-b', agent: 'codex', nativeId: 'new', title: 'Fresh', state: 'history', working: false, waitingApproval: false, unread: false }],
+		errors: {},
+	});
 	await new Promise(resolve => setImmediate(resolve));
-	const pages = view.webview.posted.filter(msg => msg.type === 'historyPage');
-	assert.deepEqual(pages.map(page => page.request), [2]);
-	const selection = { type: 'resumeHistory', request: 2, sessionId: 'second' };
-	view.webview.emit({ ...selection, sessionId: 'first' });
-	view.webview.emit(selection);
-	view.webview.emit(selection);
+	const lastHome = [...view.webview.posted].reverse().find(msg => msg.type === 'homeState');
+	assert.equal(lastHome.recentExpanded, true);
+	assert.deepEqual(lastHome.recent.map(item => item.nativeId), ['new']);
+
+	// Subsequent refreshLauncher (e.g. switching back to VS Code) must NOT re-query recent sessions
+	dock.refreshLauncher();
+	assert.deepEqual(events, [
+		['recent', '/repo/a'],
+		['recent', '/repo/b'],
+	]);
+
+	// Explicit refreshRecent re-queries when expanded
+	view.webview.emit({ type: 'refreshRecent' });
+	resolvers.get('/repo/b')?.({
+		items: [{ id: 'fresh', cwd: '/repo/b', worktreeLabel: 'feat-b', agent: 'codex', nativeId: 'new', title: 'Fresh', state: 'history', working: false, waitingApproval: false, unread: false }],
+		errors: {},
+	});
+	await new Promise(resolve => setImmediate(resolve));
+
+	view.webview.emit({ type: 'startTask', cwd: '/repo/b', agent: 'copilot', text: 'Check tests' });
+	// Double click on openRecent should only invoke openRecent once
+	const openMsg = { type: 'openRecent', id: 'fresh', state: 'history', agent: 'codex', cwd: '/repo/b', nativeId: 'new' };
+	view.webview.emit(openMsg);
+	view.webview.emit(openMsg);
 	await new Promise(resolve => setImmediate(resolve));
 	assert.deepEqual(events, [
-		['new', 'copilot', '/repo/a'],
-		['list', 'codex', '/repo/a', 'first'],
-		['list', 'codex', '/repo/a', 'second'],
-		['resume', 'codex', '/repo/a', 'second'],
+		['recent', '/repo/a'],
+		['recent', '/repo/b'],
+		['recent', '/repo/b'],
+		['startTask', '/repo/b', 'copilot', 'Check tests'],
+		['openRecent', '/repo/b', 'codex', 'new'],
 	]);
 });
 

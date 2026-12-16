@@ -1,7 +1,9 @@
 import { createContext, createMemo, createSignal, createStore, flush, onSettled, snapshot, useContext } from 'solid-js';
 import type {
+	AgentOption,
 	ApprovalRequest,
 	BootConfig,
+	ChatAgentId,
 	ChatIdentity,
 	ChatState,
 	CompletionItem,
@@ -130,7 +132,9 @@ export function createChatStore(boot: BootConfig) {
 	const [completionPending, setCompletionPending] = createSignal(false);
 	const [fileDragging, setFileDragging] = createSignal(false);
 
-	const [openMenu, setOpenMenu] = createSignal<'model' | 'effort' | null>(null);
+	const [openMenu, setOpenMenu] = createSignal<'agent' | 'model' | 'effort' | null>(null);
+	const [switchingAgent, setSwitchingAgent] = createSignal(false);
+	const [pendingAutoSend, setPendingAutoSend] = createSignal<string | undefined>(undefined);
 	const [optimisticModel, setOptimisticModel] = createSignal<{ value: string; label: string } | null>(null);
 	const [optimisticEffort, setOptimisticEffort] = createSignal<{ value: string; label: string } | null>(null);
 	const [disabledApprovals, setDisabledApprovals] = createSignal<Record<string, boolean>>({});
@@ -301,6 +305,13 @@ export function createChatStore(boot: BootConfig) {
 	});
 
 	const chatTitle = createMemo(() => store.serverState?.chatName || boot.branch);
+	const activeAgentId = createMemo<ChatAgentId>(() => store.serverState?.agentId ?? boot.agentId);
+	const activeAgentLabel = createMemo(() => store.serverState?.agentLabel ?? boot.agent);
+	const availableAgents = createMemo<AgentOption[]>(() => store.serverState?.availableAgents ?? []);
+	const hasConversation = createMemo(() => Boolean(
+		store.serverState?.hasConversation || hasAnyEntries() || pendingSubmission() || store.queue.length > 0,
+	));
+	const canDropFiles = createMemo(() => store.serverState?.canDropFiles ?? boot.files);
 
 	// Manage shared 1s elapsed timer cleanly without polling when idle or hidden.
 	function syncElapsedTimer(active: boolean): void {
@@ -506,6 +517,24 @@ export function createChatStore(boot: BootConfig) {
 			setChoosingPermission(false);
 			return;
 		}
+		if (update.type === 'historyDone') {
+			setLoadingHistory(false);
+			return;
+		}
+		if (update.type === 'agentSwitchDone') {
+			setSwitchingAgent(false);
+			return;
+		}
+		if (update.type === 'autoSend') {
+			setPromptText(update.text);
+			lastPersistedDraft = update.text;
+			setPendingAutoSend(update.text);
+			if (store.serverState && !store.serverState.busy && !store.serverState.error) {
+				setPendingAutoSend(undefined);
+				submit(false);
+			}
+			return;
+		}
 		if (update.type === 'sendRejected') {
 			const pending = pendingSubmission();
 			if (pending && pending.id === update.submission) {
@@ -521,15 +550,19 @@ export function createChatStore(boot: BootConfig) {
 		}
 
 		if (update.chat) {
+			const identityChanged = Boolean(chatIdentity && chatIdentity.key !== update.chat.key);
 			chatIdentity = update.chat;
-			if (!receivedDraft) {
+			if (!receivedDraft || (identityChanged && update.reset)) {
 				const currentPending = pendingSubmission();
-				if (typeof update.draft === 'string' && (!promptText() || currentPending)) {
+				if (typeof update.draft === 'string' && (!promptText() || currentPending || identityChanged)) {
 					setPromptText(update.draft);
 					lastPersistedDraft = update.draft;
 				}
 				if (update.draftImages !== undefined) {
 					setDraftImages(restoreValidImages(update.draftImages));
+				} else if (identityChanged && update.reset && update.state?.canImages === false && draftImages().length) {
+					setDraftImages([]);
+					setImageError('Image attachments were cleared because the selected agent does not support images.');
 				}
 			}
 			receivedDraft = true;
@@ -780,6 +813,19 @@ export function createChatStore(boot: BootConfig) {
 		}
 
 		syncElapsedTimer(Boolean(update.activeTurn || (pending?.mode === 'send' && pending.optimisticTurnId)));
+
+		const queuedAutoSend = pendingAutoSend();
+		if (queuedAutoSend && update.state) {
+			if (update.state.error) {
+				setPendingAutoSend(undefined);
+			} else if (!update.state.busy) {
+				setPendingAutoSend(undefined);
+				if (promptText() !== queuedAutoSend) {
+					setPromptText(queuedAutoSend);
+				}
+				submit(false);
+			}
+		}
 	}
 
 	function submit(steering: boolean): void {
@@ -958,6 +1004,17 @@ export function createChatStore(boot: BootConfig) {
 		postMessage({ type: 'approve', key, decision });
 	}
 
+	function chooseAgent(agent: ChatAgentId): void {
+		setOpenMenu(null);
+		onFocusPrompt?.();
+		if (agent === activeAgentId() || switchingAgent()) {
+			return;
+		}
+		flushDraftPersist(true);
+		setSwitchingAgent(true);
+		postMessage({ type: 'selectAgent', agent });
+	}
+
 	function chooseModel(item: PickerOption): void {
 		const picker = pickerState();
 		setOpenMenu(null);
@@ -1122,6 +1179,12 @@ export function createChatStore(boot: BootConfig) {
 		setFileDragging,
 		openMenu,
 		setOpenMenu,
+		switchingAgent,
+		activeAgentId,
+		activeAgentLabel,
+		availableAgents,
+		hasConversation,
+		canDropFiles,
 		displayedModel,
 		displayedEffort,
 		pickerState,
@@ -1144,6 +1207,7 @@ export function createChatStore(boot: BootConfig) {
 		removeAttachment,
 		queueAction,
 		decideApproval,
+		chooseAgent,
 		chooseModel,
 		chooseEffort,
 		openPermissions,

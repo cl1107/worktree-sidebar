@@ -1,5 +1,7 @@
 import { HistoryEntry, HistoryPage, historyTime } from './sessionHistory';
+import { sanitizeSessionTitle, SessionNamer } from './sessionNaming';
 import { AgentDock, AgentPanel, Surface } from './agentPanel';
+import { ChatDriver, HandoffMessage, HandoffSnapshot } from './handoff';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import * as path from 'node:path';
@@ -19,7 +21,7 @@ import { CodexModelOption, codexModelPickerState, listCodexModels, pickCodexMode
 import { available, canonical, contains } from './git';
 import { NotificationSoundEvent, NotificationSoundNotifier, playNotificationSound } from './notificationSound';
 import { StdioRpc, message, record, RpcError, RpcId, ServerEvent } from './stdioRpc';
-import { CodexTranscript, Row, string } from './codexTranscript';
+import { CodexTranscript, Row, string, toRow } from './codexTranscript';
 import { directExecutable, Preset, SessionFocus } from './terminals';
 import { WorktreeNode, worktreeName } from './tree';
 
@@ -54,11 +56,38 @@ type Server = {
 	modelsRequest?: Promise<CodexModelOption[]>;
 };
 
+export function extractCodexTurnPair(turns: readonly unknown[]): { userMessage?: string; assistantReply?: string } {
+	let userMessage: string | undefined;
+	let assistantReply: string | undefined;
+	for (const value of turns) {
+		const turn = record(value);
+		const turnId = string(turn?.id) ?? 'turn';
+		const items = Array.isArray(turn?.items) ? turn.items : [];
+		for (const item of items) {
+			const row = toRow(turnId, item);
+			if (!row || !row.text.trim()) {
+				continue;
+			}
+			if (!userMessage && row.label === 'You') {
+				userMessage = row.text.trim();
+			} else if (!assistantReply && !row.folded && row.label !== 'You') {
+				assistantReply = row.text.trim();
+			}
+			if (userMessage && assistantReply) {
+				return { userMessage, assistantReply };
+			}
+		}
+	}
+	return { userMessage, assistantReply };
+}
+
 export class CodexGui implements vscode.Disposable {
 	private readonly sessions = new Set<CodexSession>();
 	private readonly servers = new Map<string, Server>();
 	private readonly icon: ReturnType<typeof agentIcon>;
 	private readonly media: vscode.Uri;
+	namer?: SessionNamer;
+	private onTitleChanged?: (cwd: string) => void;
 
 	constructor(
 		extension: vscode.Uri,
@@ -78,6 +107,28 @@ export class CodexGui implements vscode.Disposable {
 
 	notify(event: NotificationSoundEvent): void {
 		this.notifySound(event);
+	}
+
+	setNamer(namer: SessionNamer, onTitleChanged?: (cwd: string) => void): void {
+		this.namer = namer;
+		this.onTitleChanged = onTitleChanged;
+	}
+
+	notifyTitleChanged(cwd: string): void {
+		this.onTitleChanged?.(cwd);
+	}
+
+	findSessionByPanel(panel: AgentPanel): CodexSession | undefined {
+		for (const session of this.sessions) {
+			if (!session.closed && session.panel === panel) {
+				return session;
+			}
+		}
+		return undefined;
+	}
+
+	findSessionByThread(cwd: string, threadId: string): CodexSession | undefined {
+		return this.matchingByThread(cwd, threadId);
 	}
 
 	private matching(node: WorktreeNode): CodexSession[] {
@@ -170,10 +221,106 @@ export class CodexGui implements vscode.Disposable {
 		}
 		this.drafts.savePanelPermission('codex', chat, permission);
 		this.sessions.add(session);
+		panel.updateSession(undefined, false, { agentId: 'codex', nativeId: threadId, isBlank: !threadId });
 		panel.webview.html = agentEditorHtml(panel.webview, this.media, branch, cwd, { key: chat.key, agent: 'Codex', files: true, model: true });
 		panel.stateChanged();
 		this.onChange();
 		return session;
+	}
+
+	attachSurface(
+		panel: AgentPanel,
+		cwd: string,
+		branch: string,
+		executable: string,
+		options?: {
+			threadId?: string;
+			chat?: ChatIdentity;
+			restored?: boolean;
+			initialDraft?: string;
+			initialFiles?: readonly string[];
+			initialImages?: DraftImage[];
+			initialModel?: ChatModel;
+		},
+	): ChatDriver {
+		const threadId = options?.threadId;
+		const chat = options?.chat ?? newChatIdentity(cwd, threadId);
+		const number = 1 + Math.max(0, ...[...this.sessions].filter(session => session.cwd === cwd).map(session => session.number));
+		const saved = options?.restored
+			? this.drafts.panelPermission('codex', chat)
+			: threadId ? undefined : this.globalState.get(permissionPreference);
+		const permission = saved === 'auto' || saved === 'full' ? saved : 'manual';
+		const model = options?.initialModel
+			?? this.drafts.model('codex', chat)
+			?? (threadId ? undefined : readChatModel(this.globalState.get(modelPreference)));
+		const session = new CodexSession(this, panel, cwd, branch, executable, number, permission, chat, model, threadId);
+		if (model && !threadId) {
+			this.drafts.saveModel('codex', chat, model);
+		}
+		this.drafts.savePanelPermission('codex', chat, permission);
+		if (options?.initialDraft !== undefined || options?.initialFiles?.length || options?.initialImages?.length) {
+			session.setInitialDraft(options.initialDraft ?? '', options.initialFiles, options.initialImages);
+		}
+		this.sessions.add(session);
+		panel.updateSession(session.currentChatName(), false, {
+			agentId: 'codex',
+			nativeId: threadId,
+			isBlank: !session.hasConversation(),
+			waitingApproval: false,
+		});
+		this.onChange();
+		return session;
+	}
+
+	defaultModelPreference(): ChatModel | undefined {
+		return readChatModel(this.globalState.get(modelPreference));
+	}
+
+	async homeModelPicker(preset: Preset, override?: ChatModel): Promise<ReturnType<typeof codexModelPickerState>> {
+		const name = process.platform === 'win32' && !path.extname(preset.executable) ? preset.executable + '.exe' : preset.executable;
+		const executable = await directExecutable(name);
+		const server = await this.server(executable);
+		try {
+			const catalog = await this.models(server);
+			const saved = override ?? this.defaultModelPreference();
+			return codexModelPickerState(catalog, saved, false);
+		} finally {
+			this.idle(executable);
+		}
+	}
+
+	async selectHomeModel(preset: Preset, model: string, effort?: string): Promise<ReturnType<typeof codexModelPickerState>> {
+		const name = process.platform === 'win32' && !path.extname(preset.executable) ? preset.executable + '.exe' : preset.executable;
+		const executable = await directExecutable(name);
+		const server = await this.server(executable);
+		try {
+			const catalog = await this.models(server);
+			const preferredEffort = effort ?? this.defaultModelPreference()?.effort;
+			const selection = resolveCodexSelection(catalog, model, preferredEffort);
+			await this.rememberModel(selection);
+			return codexModelPickerState(catalog, selection, false);
+		} finally {
+			this.idle(executable);
+		}
+	}
+
+	async selectHomeEffort(preset: Preset, effort: string): Promise<ReturnType<typeof codexModelPickerState>> {
+		const name = process.platform === 'win32' && !path.extname(preset.executable) ? preset.executable + '.exe' : preset.executable;
+		const executable = await directExecutable(name);
+		const server = await this.server(executable);
+		try {
+			const catalog = await this.models(server);
+			const current = this.defaultModelPreference();
+			const model = current?.model ?? catalog.find(item => item.isDefault)?.value ?? catalog[0]?.value;
+			if (!model) {
+				return codexModelPickerState(catalog, current, false);
+			}
+			const selection = resolveCodexSelection(catalog, model, effort);
+			await this.rememberModel(selection);
+			return codexModelPickerState(catalog, selection, false);
+		} finally {
+			this.idle(executable);
+		}
 	}
 
 	rememberPermission(mode: CodexPermission): Thenable<void> {
@@ -254,6 +401,97 @@ export class CodexGui implements vscode.Disposable {
 		}
 	}
 
+	async listAllHistory(cwd: string, preset: Preset, maxPages = 10, signal?: AbortSignal): Promise<HistoryEntry[]> {
+		const name = process.platform === 'win32' && !path.extname(preset.executable) ? preset.executable + '.exe' : preset.executable;
+		const executable = await directExecutable(name);
+		const server = await this.server(executable);
+		const seen = new Set<string>();
+		const all: HistoryEntry[] = [];
+		let cursor: string | null = null;
+		let pages = 0;
+		try {
+			do {
+				signal?.throwIfAborted();
+				const pageResult = await this.threadPage(server, cwd, '', cursor);
+				for (const item of pageResult.items) {
+					if (!seen.has(item.sessionId)) {
+						seen.add(item.sessionId);
+						all.push(item);
+					}
+				}
+				cursor = pageResult.nextCursor ?? null;
+				pages++;
+			} while (cursor && pages < maxPages);
+			return all;
+		} finally {
+			this.idle(executable);
+		}
+	}
+
+	async readThreadSample(
+		cwd: string,
+		preset: Preset,
+		threadId: string,
+	): Promise<{ userMessage?: string; assistantReply?: string; name?: string; preview?: string }> {
+		const open = this.matchingByThread(cwd, threadId);
+		if (open) {
+			const pair = open.firstTurnTexts();
+			if (pair.userMessage || pair.assistantReply) {
+				return { ...pair, name: open.currentChatName() };
+			}
+		}
+		const name = process.platform === 'win32' && !path.extname(preset.executable) ? preset.executable + '.exe' : preset.executable;
+		const executable = await directExecutable(name);
+		const server = await this.server(executable);
+		try {
+			const read = record(record(await server.rpc.request('thread/read', { threadId, includeTurns: true }, 30000))?.thread);
+			const threadName = string(read?.name)?.trim() || undefined;
+			const threadPreview = string(read?.preview)?.trim() || undefined;
+			let turns = Array.isArray(read?.turns) ? read.turns : [];
+			if (!turns.length) {
+				try {
+					const list = page(await server.rpc.request('thread/turns/list', {
+						threadId, limit: 6, itemsView: 'full', sortDirection: 'asc',
+					}, 30000));
+					turns = list.data;
+				} catch {
+					// Keep empty turns and rely on preview.
+				}
+			}
+			const pair = extractCodexTurnPair(turns);
+			return {
+				userMessage: pair.userMessage || threadPreview,
+				assistantReply: pair.assistantReply,
+				name: threadName,
+				preview: threadPreview,
+			};
+		} finally {
+			this.idle(executable);
+		}
+	}
+
+	async renameThread(cwd: string, preset: Preset, threadId: string, title: string): Promise<void> {
+		const trimmed = title.trim();
+		if (!trimmed) {
+			return;
+		}
+		const name = process.platform === 'win32' && !path.extname(preset.executable) ? preset.executable + '.exe' : preset.executable;
+		const executable = await directExecutable(name);
+		const server = await this.server(executable);
+		try {
+			await renameCodexChat(server.rpc, threadId, trimmed);
+			await this.drafts.rename('codex', { key: threadId, cwd, nativeId: threadId }, trimmed);
+			const open = this.matchingByThread(cwd, threadId);
+			if (open && !open.closed) {
+				open.applyExternalTitle(trimmed);
+				await this.drafts.rename('codex', open.chat, trimmed);
+			}
+			this.notifyTitleChanged(cwd);
+		} finally {
+			this.idle(executable);
+		}
+	}
+
 	private async threadPage(server: Server, cwd: string, search: string, cursor: string | null): Promise<HistoryPage> {
 		const result = page(await server.rpc.request('thread/list', {
 			cwd, limit: 24, cursor, modelProviders: [], searchTerm: search.trim() || null,
@@ -266,10 +504,20 @@ export class CodexGui implements vscode.Disposable {
 				throw new Error('Codex returned an invalid session ID, working directory or update time.');
 			}
 			if (thread.cwd === cwd) {
+				const updatedAt = thread.updatedAt * 1000;
+				const nativeName = string(thread.name)?.trim() || undefined;
+				const rawPreview = string(thread.preview)?.trim() || undefined;
+				const localName = this.drafts.name('codex', { key: sessionId, cwd, nativeId: sessionId })?.trim() || undefined;
+				const label = nativeName || localName || sanitizeSessionTitle(rawPreview) || 'Untitled session';
 				items.push({
 					sessionId,
-					label: string(thread.name)?.trim() || string(thread.preview)?.trim().slice(0, 100) || 'Untitled session',
-					description: historyTime(thread.updatedAt * 1000),
+					label,
+					description: historyTime(updatedAt),
+					updatedAt,
+					agent: 'codex',
+					cwd,
+					hasNativeName: Boolean(nativeName),
+					rawPreview,
 				});
 			}
 		}
@@ -478,6 +726,8 @@ class CodexSession {
 	private sent?: string;
 	private draftText = '';
 	private chatName?: string;
+	private autoNamed = false;
+	private autoNaming = false;
 	private usage?: ContextUsage;
 	private draftImages: DraftImage[];
 	private draftImageKey?: string;
@@ -499,7 +749,7 @@ class CodexSession {
 		readonly executable: string,
 		readonly number: number,
 		private permissionMode: CodexPermission,
-		private readonly chat: ChatIdentity,
+		readonly chat: ChatIdentity,
 		private selectedModel: ChatModel | undefined,
 		public threadId?: string,
 	) {
@@ -524,6 +774,167 @@ class CodexSession {
 		});
 		panel.onFile = file => this.addFiles([file]);
 		panel.onMessage((value: unknown) => this.receive(value));
+	}
+
+	nativeId(): string | undefined {
+		return this.threadId ?? this.chat.nativeId;
+	}
+
+	currentChatName(): string | undefined {
+		return this.chatName;
+	}
+
+	applyExternalTitle(name: string): void {
+		this.chatName = name;
+		this.autoNamed = true;
+		this.flushNow();
+	}
+
+	firstTurnTexts(): { userMessage?: string; assistantReply?: string } {
+		let userMessage: string | undefined;
+		let assistantReply: string | undefined;
+		for (const row of this.transcript.all()) {
+			if (!row.text.trim()) continue;
+			if (!userMessage && row.label === 'You') {
+				userMessage = row.text.trim();
+			} else if (!assistantReply && !row.folded && row.label !== 'You') {
+				assistantReply = row.text.trim();
+			}
+			if (userMessage && assistantReply) break;
+		}
+		return { userMessage, assistantReply };
+	}
+
+	private async persistTitle(name: string): Promise<void> {
+		const trimmed = name.trim();
+		if (!trimmed || this.closed) return;
+		const server = await this.attach();
+		if (this.threadId && !this.closed) {
+			await renameCodexChat(server.rpc, this.threadId, trimmed);
+			this.chatName = trimmed;
+			this.autoNamed = true;
+			await this.gui.drafts.rename('codex', this.chat, trimmed);
+			this.gui.notifyTitleChanged(this.cwd);
+			this.flushNow();
+		}
+	}
+
+	private triggerAutoName(): void {
+		if (this.closed || this.autoNamed || this.autoNaming || this.chatName || !this.threadId || !this.gui.namer) {
+			return;
+		}
+		const { userMessage, assistantReply } = this.firstTurnTexts();
+		if (!userMessage && !assistantReply) {
+			return;
+		}
+		this.autoNaming = true;
+		void this.gui.namer.generateAutoTitle({
+			userMessage,
+			assistantReply,
+			branch: this.branch,
+			files: [...this.attachments.keys()],
+		}).then(async result => {
+			if (!result?.title || this.closed || this.chatName || !this.threadId) {
+				return;
+			}
+			this.autoNamed = true;
+			await this.persistTitle(result.title);
+		}).catch(error => {
+			this.gui.report(error);
+		}).finally(() => {
+			this.autoNaming = false;
+		});
+	}
+
+	async generateTitleNow(): Promise<string | undefined> {
+		if (this.closed || !this.gui.namer) {
+			return undefined;
+		}
+		const { userMessage, assistantReply } = this.firstTurnTexts();
+		if (!userMessage && !assistantReply) {
+			void vscode.window.showInformationMessage('Send a message first to generate a session title.');
+			return undefined;
+		}
+		const result = await vscode.window.withProgress(
+			{ location: vscode.ProgressLocation.Notification, title: 'Generating session title…', cancellable: true },
+			async (_progress, token) => {
+				const controller = new AbortController();
+				const sub = token.onCancellationRequested(() => controller.abort());
+				try {
+					return await this.gui.namer!.generateTitle({
+						userMessage,
+						assistantReply,
+						branch: this.branch,
+						files: [...this.attachments.keys()],
+					}, { signal: controller.signal });
+				} finally {
+					sub.dispose();
+				}
+			},
+		);
+		if (result.title && !this.closed) {
+			await this.persistTitle(result.title);
+			return result.title;
+		}
+		return undefined;
+	}
+
+	async renameInteractive(): Promise<string | undefined> {
+		const name = await pickChatName(this.chatName ?? '', this.cancellation.token);
+		if (name && !this.closed) {
+			await this.persistTitle(name);
+			return name;
+		}
+		return undefined;
+	}
+
+	async applyTitle(name: string): Promise<void> {
+		await this.persistTitle(name);
+	}
+
+	hasConversation(): boolean {
+		return Boolean(this.threadId || this.chat.nativeId || this.turn || this.transcript.all().length > 0 || this.queue.view().length > 0);
+	}
+
+	setInitialDraft(text: string, files?: readonly string[], images?: DraftImage[]): void {
+		this.draftText = text;
+		if (files?.length) {
+			for (const file of files) {
+				const relative = path.isAbsolute(file) ? path.relative(this.cwd, file) : file;
+				if (relative && !this.attachments.has(relative)) {
+					this.attachments.set(relative, { relative });
+					this.attachmentsChanged = true;
+				}
+			}
+		}
+		if (images?.length) {
+			this.draftImages = [...images];
+			this.gui.drafts.saveImages('codex', this.chat, this.draftImages);
+		}
+		this.saveDraft();
+		this.reset = true;
+	}
+
+	handoffSnapshot(): HandoffSnapshot {
+		const messages: HandoffMessage[] = [];
+		for (const row of this.transcript.all()) {
+			if (row.label === 'You') {
+				messages.push({ role: 'user', text: row.text });
+			} else if (row.folded) {
+				if (row.label !== 'Reasoning' && row.text.trim()) {
+					messages.push({ role: 'tool', label: row.label, text: row.text });
+				}
+			} else if (row.text.trim()) {
+				messages.push({ role: 'assistant', label: row.label, text: row.text });
+			}
+		}
+		return {
+			title: this.chatName,
+			nativeId: this.nativeId(),
+			files: [...this.attachments.keys()],
+			draft: this.draftText,
+			messages,
+		};
 	}
 
 	focus(): void {
@@ -1061,7 +1472,7 @@ class CodexSession {
 		if (this.turn) {
 			return;
 		}
-		const choices = ['Rename chat', 'Compact context', 'Fork chat', 'Copy deep link', 'View worktree diff'];
+		const choices = ['Rename chat', 'Generate title with AI', 'Compact context', 'Fork chat', 'Copy deep link', 'View worktree diff'];
 		const choice = await vscode.window.showQuickPick(choices, { title: 'Codex Chat' }, this.cancellation.token);
 		if (!choice || this.closed) {
 			return;
@@ -1084,13 +1495,12 @@ class CodexSession {
 		if (choice === 'Rename chat') {
 			const name = await pickChatName(this.chatName ?? '', this.cancellation.token);
 			if (name && !this.closed) {
-				const server = await this.attach();
-				if (this.threadId && !this.closed) {
-					await renameCodexChat(server.rpc, this.threadId, name);
-					this.chatName = name;
-					await this.gui.drafts.rename('codex', this.chat, name);
-				}
+				await this.persistTitle(name);
 			}
+			return;
+		}
+		if (choice === 'Generate title with AI') {
+			await this.generateTitleNow();
 			return;
 		}
 		if (choice === 'Fork chat') {
@@ -1292,6 +1702,9 @@ class CodexSession {
 				if (!this.closed && !interrupted && !this.queue.hasReady()) {
 					this.gui.notify('completed');
 				}
+				if (!this.closed && !interrupted && !error) {
+					this.triggerAutoName();
+				}
 				break;
 			}
 			case 'serverRequest/resolved':
@@ -1421,8 +1834,19 @@ class CodexSession {
 		this.schedule();
 	}
 
+	private syncPanelMeta(): void {
+		const model = this.selectedModel ?? this.effectiveModel;
+		this.panel.updateSession(this.chatName, Boolean(this.turn), {
+			waitingApproval: this.pending.size > 0,
+			nativeId: this.nativeId(),
+			isBlank: !this.hasConversation(),
+			agentId: 'codex',
+			modelLabel: model?.model,
+		});
+	}
+
 	private flushNow(): void {
-		this.panel.updateSession(this.chatName, Boolean(this.turn));
+		this.syncPanelMeta();
 		if (!this.ready || this.closed) {
 			return;
 		}
@@ -1439,7 +1863,7 @@ class CodexSession {
 	}
 
 	private schedule(): void {
-		this.panel.updateSession(this.chatName, Boolean(this.turn));
+		this.syncPanelMeta();
 		if (!this.ready || this.closed) {
 			return;
 		}

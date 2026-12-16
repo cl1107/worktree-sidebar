@@ -188,3 +188,37 @@ export function AlertIcon(props: IconProps): JSX.Element {
 		</svg>
 	);
 }
+
+export function BranchIcon(props: IconProps): JSX.Element {
+	return (
+		<svg class={props.class ?? 'icon'} viewBox="0 0 20 20" aria-hidden="true">
+			<path d="M5 3v11m0 0c0-6 10-2 10-8" />
+			<circle cx="5" cy="16" r="2" />
+			<circle cx="15" cy="4" r="2" />
+		</svg>
+	);
+}
+
+export function TerminalIcon(props: IconProps): JSX.Element {
+	return (
+		<svg class={props.class ?? 'icon'} viewBox="0 0 16 16" aria-hidden="true">
+			<rect x="2" y="3" width="12" height="10" rx="1.5" />
+			<path d="M5 6.25 7.25 8 5 9.75M8.5 10h2.5" />
+		</svg>
+	);
+}
+
+export function AgentBrandIcon(props: { agent: 'codex' | 'agy' | 'copilot' | 'freehand' | 'terminal'; class?: string }): JSX.Element {
+	const paths: Record<string, string> = {
+		codex: 'M3 5h14v11H3z M6 8l2.5 2.5L6 13m5 0h3',
+		agy: 'M2 15C6 15 7 4 10 4s4 11 8 11M7 15l3-3 3 3',
+		freehand: 'M3 17l1-4L14 3a2.1 2.1 0 0 1 3 3L7 16z M12 5l3 3M11 17h6',
+		copilot: 'M10 3v3M5 6h10q2 0 2 2v6q0 2-2 2H5q-2 0-2-2V8q0-2 2-2M7 10v2m6-2v2M1 10v2m18-2v2',
+		terminal: 'M3 4h14v12H3z M6 8l2.5 2.5L6 13m4.5 0h3.5',
+	};
+	return (
+		<svg class={props.class ?? 'icon agent-brand-icon'} data-agent={props.agent} viewBox="0 0 20 20" aria-hidden="true">
+			<path d={paths[props.agent] ?? paths.codex} />
+		</svg>
+	);
+}

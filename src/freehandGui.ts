@@ -201,6 +201,7 @@ export class FreehandGui implements vscode.Disposable {
 			retainContextWhenHidden: true,
 		}, restored, this.dock);
 		panel.iconPath = this.icon;
+		panel.updateSession(undefined, false, { agentId: 'freehand', isBlank: false });
 		const session = new FreehandSession(this, this.bridge, panel, cwd, branch, executable, number, hash);
 		this.sessions.add(session);
 		panel.stateChanged();

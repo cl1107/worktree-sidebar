@@ -8,7 +8,7 @@ export function Header(): JSX.Element {
 	return (
 		<header>
 			<div class="worktree" title={chat.boot.cwd}>
-				<span class="agent-name">{chat.boot.agent}</span>
+				<span class="agent-name">{chat.activeAgentLabel()}</span>
 				<span class="worktree-sep" aria-hidden="true">·</span>
 				<strong id="chat-title" data-branch={chat.boot.branch}>{chat.chatTitle()}</strong>
 			</div>
@@ -28,7 +28,7 @@ export function Header(): JSX.Element {
 					class="ghost"
 					type="button"
 					title="Browse session history"
-					disabled={chat.isWaiting() || chat.isActionInProgress()}
+					disabled={chat.isActionInProgress()}
 					onClick={() => chat.openHistory()}
 				>
 					<HistoryIcon />
@@ -36,7 +36,6 @@ export function Header(): JSX.Element {
 				</button>
 				<button
 					id="chat-actions"
-					hidden={chat.boot.agent === 'Copilot'}
 					class="ghost icon-btn"
 					type="button"
 					aria-label="Chat actions"

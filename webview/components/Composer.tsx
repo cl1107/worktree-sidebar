@@ -14,6 +14,7 @@ import {
 import { useChat } from '../store/chatStore';
 import { IMAGE_ACCEPT, RING_CIRCUMFERENCE, imageDataUrl, isImageFile } from '../utils';
 import { type CompletionController, CompletionPopup } from './CompletionPopup';
+import { AgentPicker } from './AgentPicker';
 import { ModelPickers } from './ModelPickers';
 import { QueuedList } from './QueuedList';
 
@@ -88,7 +89,7 @@ export function Composer(): JSX.Element {
 				Boolean(transfer?.types.some(type => type === 'Files' || type === 'resourceurls' || uriListTypes.includes(type)));
 
 			const onDragEnterOver = (event: DragEvent) => {
-				if (isFileDrag(event.dataTransfer)) {
+				if (chat.canDropFiles() && isFileDrag(event.dataTransfer)) {
 					event.preventDefault();
 					if (event.dataTransfer) {
 						event.dataTransfer.dropEffect = 'copy';
@@ -104,7 +105,7 @@ export function Composer(): JSX.Element {
 			const onFileDrop = (event: DragEvent) => {
 				chat.setFileDragging(false);
 				const transfer = event.dataTransfer;
-				if (!isFileDrag(transfer) || !transfer) {
+				if (!chat.canDropFiles() || !isFileDrag(transfer) || !transfer) {
 					return;
 				}
 				event.preventDefault();
@@ -256,10 +257,10 @@ export function Composer(): JSX.Element {
 					ref={(el) => {
 						promptEl = el;
 					}}
-					aria-label={`Message ${chat.boot.agent}`}
+					aria-label={`Message ${chat.activeAgentLabel()}`}
 					aria-autocomplete="list"
 					aria-controls="chat-completion-list"
-					placeholder={`Message ${chat.boot.agent}…`}
+					placeholder={`Message ${chat.activeAgentLabel()}…`}
 					rows={2}
 					onInput={(event) => {
 						chat.updatePromptText(event.currentTarget.value, true);
@@ -344,7 +345,7 @@ export function Composer(): JSX.Element {
 						</button>
 						<button
 							id="permissions"
-							hidden={chat.boot.agent === 'Copilot' && !chat.store.serverState?.permission}
+							hidden={chat.activeAgentId() === 'copilot' && !chat.store.serverState?.permission}
 							class="ghost tool-btn"
 							type="button"
 							aria-label="Choose chat permissions"
@@ -358,9 +359,12 @@ export function Composer(): JSX.Element {
 					</div>
 
 					<div class="composer-right">
-						<Show when={chat.boot.model}>
-							<ModelPickers disabled={toolsDisabled()} />
-						</Show>
+						<div class="picker-group">
+							<AgentPicker />
+							<Show when={chat.boot.model}>
+								<ModelPickers disabled={toolsDisabled()} />
+							</Show>
+						</div>
 						<div class="submit-actions">
 							<button
 								id="steer"

@@ -1,10 +1,11 @@
-import { HistoryPage } from './sessionHistory';
-import { randomUUID } from 'node:crypto';
 import * as path from 'node:path';
 import { realpath } from 'node:fs/promises';
 import * as vscode from 'vscode';
+import { agentEditorHtml } from './agentEditor';
 import { ChatIdentity, readChatIdentity } from './chatDrafts';
+import type { ModelPickerState } from './codexModel';
 import { contains } from './git';
+import { ChatAgent, SessionAgent } from './sessionHistory';
 
 const viewId = 'worktreeSidebar.agentView';
 const dockedSessionKey = 'worktreeSidebar.dockedSession';
@@ -28,14 +29,36 @@ export type SidebarWorktreeOption = {
 	selected?: boolean;
 };
 
+export type SidebarRecentItem = {
+	id: string;
+	cwd: string;
+	worktreeLabel: string;
+	agent: SessionAgent;
+	nativeId?: string;
+	title: string;
+	timeLabel?: string;
+	state: 'active' | 'history';
+	location?: 'editor' | 'sidebar';
+	working: boolean;
+	waitingApproval: boolean;
+	unread: boolean;
+};
+
 export type SidebarLauncher = {
 	restore(view: vscode.WebviewView, state: DockedSessionState): Promise<boolean>;
 	worktrees(activeFile?: string): SidebarWorktreeOption[];
-	agents(): { id: DockedAgentId; label: string }[];
-	historyAgents(): { id: HistoryAgentId; label: string }[];
-	openNew(agent: DockedAgentId, cwd: string): Promise<void>;
-	listHistory(agent: HistoryAgentId, cwd: string, search: string, cursor: string | undefined, signal: AbortSignal): Promise<HistoryPage>;
-	resumeHistory(agent: HistoryAgentId, cwd: string, sessionId: string): Promise<void>;
+	agents(): { id: ChatAgent; label: string }[];
+	modelPicker?(agent: ChatAgent, cwd: string, signal: AbortSignal): Promise<ModelPickerState | undefined>;
+	selectModel?(agent: ChatAgent, model: string, effort?: string): Promise<ModelPickerState | undefined>;
+	selectEffort?(agent: ChatAgent, effort: string): Promise<ModelPickerState | undefined>;
+	activeRecent?(cwd: string): SidebarRecentItem[];
+	recentSessions?(cwd: string, signal: AbortSignal): Promise<{ items: SidebarRecentItem[]; errors: Partial<Record<ChatAgent, string>> }>;
+	startTask?(cwd: string, agent: ChatAgent, text: string, model?: string, effort?: string): Promise<void>;
+	openRecent?(item: { id: string; state: 'active' | 'history'; agent: SessionAgent; cwd: string; nativeId?: string }): Promise<void>;
+	searchSessions?(cwd?: string): Promise<void>;
+	openTui?(cwd: string): Promise<void>;
+	openFreehand?(cwd: string): Promise<void>;
+	retryHistory?(cwd: string, agent: ChatAgent): void;
 };
 
 export function readDockedSessionState(value: unknown): DockedSessionState | undefined {
@@ -54,6 +77,14 @@ export function readDockedSessionState(value: unknown): DockedSessionState | und
 	return undefined;
 }
 
+export type AgentPanelMeta = {
+	waitingApproval?: boolean;
+	nativeId?: string;
+	isBlank?: boolean;
+	agentId?: ChatAgent | 'freehand';
+	modelLabel?: string;
+};
+
 export class AgentPanel {
 	private surface: Surface;
 	private listeners: vscode.Disposable[] = [];
@@ -68,15 +99,57 @@ export class AgentPanel {
 	private pendingReferences: string[] = [];
 	onFile?: (file: string) => void;
 	lastFocus = performance.now();
+	lastActivityAt = Date.now();
 	chatName?: string;
 	working = false;
+	waitingApproval = false;
 	unread = false;
+	nativeId?: string;
+	isBlank = false;
+	agentId?: ChatAgent | 'freehand';
+	modelLabel?: string;
 
-	updateSession(name: string | undefined, working: boolean) {
-		if (this.closed || (this.chatName === name && this.working === working)) return;
+	updateSession(name: string | undefined, working: boolean, meta?: AgentPanelMeta) {
+		if (this.closed) return;
+		const nextWaiting = meta?.waitingApproval ?? this.waitingApproval;
+		const nextNativeId = meta && 'nativeId' in meta ? meta.nativeId : this.nativeId;
+		const nextBlank = meta && 'isBlank' in meta ? Boolean(meta.isBlank) : this.isBlank;
+		const nextAgent = meta?.agentId ?? this.agentId;
+		const nextModel = meta && 'modelLabel' in meta ? meta.modelLabel : this.modelLabel;
+		const unchanged = this.chatName === name
+			&& this.working === working
+			&& this.waitingApproval === nextWaiting
+			&& this.nativeId === nextNativeId
+			&& this.isBlank === nextBlank
+			&& this.agentId === nextAgent
+			&& this.modelLabel === nextModel;
+		if (unchanged) return;
 		if (this.working && !working && !this.visible) this.unread = true;
+		if (this.working !== working || this.waitingApproval !== nextWaiting || this.chatName !== name) {
+			this.lastActivityAt = Date.now();
+		}
 		this.chatName = name;
 		this.working = working;
+		this.waitingApproval = nextWaiting;
+		this.nativeId = nextNativeId;
+		this.isBlank = nextBlank;
+		this.agentId = nextAgent;
+		this.modelLabel = nextModel;
+		if (!this.inSidebar) {
+			this.surface.title = name || this.title;
+		} else if (name) {
+			this.surface.title = name;
+		}
+		this.dock?.sessionChanged.fire();
+	}
+
+	setPresentation(title: string, icon?: vscode.WebviewPanel['iconPath']) {
+		if (this.closed) return;
+		this.title = title;
+		this.surface.title = this.chatName || title;
+		if (icon !== undefined) {
+			this.iconPath = icon;
+		}
 		this.dock?.sessionChanged.fire();
 	}
 
@@ -89,7 +162,7 @@ export class AgentPanel {
 	get sessionIcon() { return this.icon; }
 
 	constructor(
-		readonly cwd: string, readonly type: string, readonly title: string,
+		readonly cwd: string, readonly type: string, public title: string,
 		private readonly options: Options, restored?: Surface,
 		private readonly dock?: AgentDock,
 	) {
@@ -161,7 +234,7 @@ export class AgentPanel {
 		if (view) {
 			this.dock?.detachLauncher();
 		}
-		next.title = this.title;
+		next.title = this.chatName || this.title;
 		next.webview.options = previous.webview.options;
 		this.unbind();
 		this.surface = next;
@@ -218,6 +291,10 @@ export class AgentDock implements vscode.WebviewViewProvider {
 		return [...this.panels].filter(panel => panel.cwd === cwd);
 	}
 
+	allSessions(): AgentPanel[] {
+		return [...this.panels];
+	}
+
 	private view?: vscode.WebviewView;
 	private readonly resolved = new vscode.EventEmitter<void>();
 	private readonly panels = new Set<AgentPanel>();
@@ -225,14 +302,25 @@ export class AgentDock implements vscode.WebviewViewProvider {
 	private lastEditor = vscode.window.activeTextEditor;
 	private launcher?: SidebarLauncher;
 	private launcherListener?: vscode.Disposable;
-	private history?: {
-		agent: HistoryAgentId; cwd: string; request: number; search: string; cursor?: string;
-		controller: AbortController; sessions: Set<string>; loading: boolean; opening: boolean;
-	};
+	private homeReady = false;
+	private homeSelectedCwd = '';
+	private homeSelectedAgent: ChatAgent = 'codex';
+	private homeModelPicker?: ModelPickerState;
+	private homeRecent: SidebarRecentItem[] = [];
+	private homeRecentExpanded = false;
+	private homeRecentLoadedCwd = '';
+	private homeRecentLoading = false;
+	private homeRecentErrors: Partial<Record<ChatAgent, string>> = {};
+	private homeError = '';
+	private recentRequest = 0;
+	private recentController?: AbortController;
+	private modelsRequest = 0;
+	private modelsController?: AbortController;
+	private openingRecent = false;
 	private targetOverride?: 'sidebar' | 'editor';
 	private restoring = false;
 
-	constructor(private readonly context: vscode.ExtensionContext) {
+	constructor(private readonly context: vscode.ExtensionContext, private readonly media?: vscode.Uri) {
 		context.subscriptions.push(
 			this.resolved, this.sessionChanged,
 			vscode.window.registerWebviewViewProvider(viewId, this, { webviewOptions: { retainContextWhenHidden: true } }),
@@ -259,7 +347,7 @@ export class AgentDock implements vscode.WebviewViewProvider {
 
 	resolveWebviewView(view: vscode.WebviewView) {
 		this.view = view;
-		view.webview.options = { enableScripts: true };
+		view.webview.options = this.homeWebviewOptions();
 		this.resolved.fire();
 		view.onDidDispose(() => {
 			this.detachLauncher();
@@ -270,13 +358,30 @@ export class AgentDock implements vscode.WebviewViewProvider {
 		void this.restoreOrRenderEmpty();
 	}
 
-	private cancelHistory() {
-		this.history?.controller.abort();
-		this.history = undefined;
+	private homeWebviewOptions(): vscode.WebviewOptions {
+		return this.media
+			? { enableScripts: true, localResourceRoots: [this.media] }
+			: { enableScripts: true };
+	}
+
+	private cancelHomeRequests() {
+		this.recentRequest++;
+		this.recentController?.abort();
+		this.recentController = undefined;
+		this.modelsRequest++;
+		this.modelsController?.abort();
+		this.modelsController = undefined;
+		this.openingRecent = false;
 	}
 
 	detachLauncher() {
-		this.cancelHistory();
+		this.homeReady = false;
+		this.homeRecentExpanded = false;
+		this.homeRecentLoadedCwd = '';
+		this.homeRecent = [];
+		this.homeRecentLoading = false;
+		this.homeRecentErrors = {};
+		this.cancelHomeRequests();
 		this.launcherListener?.dispose();
 		this.launcherListener = undefined;
 	}
@@ -335,113 +440,301 @@ export class AgentDock implements vscode.WebviewViewProvider {
 		if (!this.view || this.current) return;
 		this.detachLauncher();
 		this.view.title = 'Agent';
-		this.view.webview.options = { enableScripts: true };
+		this.view.webview.options = this.homeWebviewOptions();
 		this.launcherListener = this.view.webview.onDidReceiveMessage(value => {
 			void this.handleLauncherMessage(value).catch(error => {
-				void vscode.window.showErrorMessage(String(error));
+				this.homeError = error instanceof Error ? error.message : String(error);
+				this.postHomeState();
 			});
 		});
-		this.view.webview.html = launcherHtml();
+		this.view.webview.html = this.media
+			? agentEditorHtml(this.view.webview, this.media, '', '', {
+				key: 'home', agent: 'Agent', agentId: this.homeSelectedAgent, mode: 'home',
+			})
+			: fallbackHomeHtml();
 		this.syncContext();
-		this.refreshLauncher();
+	}
+
+	private activeFile(): string | undefined {
+		const editor = vscode.window.activeTextEditor ?? this.lastEditor;
+		return editor?.document.uri.scheme === 'file' ? editor.document.uri.fsPath : undefined;
+	}
+
+	private resolveSelectedWorktree(): { worktrees: SidebarWorktreeOption[]; cwd: string; changed: boolean } {
+		const worktrees = this.launcher?.worktrees(this.activeFile()) ?? [];
+		const stillValid = worktrees.some(item => item.cwd === this.homeSelectedCwd);
+		if (stillValid) {
+			return { worktrees, cwd: this.homeSelectedCwd, changed: false };
+		}
+		const preferred = worktrees.find(item => item.selected) ?? worktrees[0];
+		const next = preferred?.cwd ?? '';
+		const changed = next !== this.homeSelectedCwd;
+		this.homeSelectedCwd = next;
+		return { worktrees, cwd: next, changed };
+	}
+
+	private postHomeState(worktrees?: SidebarWorktreeOption[]) {
+		if (!this.view || this.current || !this.launcher) return;
+		const list = worktrees ?? this.launcher.worktrees(this.activeFile());
+		void this.view.webview.postMessage({
+			type: 'homeState',
+			worktrees: list,
+			selectedCwd: this.homeSelectedCwd,
+			selectedAgent: this.homeSelectedAgent,
+			agents: this.launcher.agents(),
+			modelPicker: this.homeModelPicker,
+			recent: this.homeRecent,
+			recentExpanded: this.homeRecentExpanded,
+			recentLoading: this.homeRecentLoading,
+			recentErrors: this.homeRecentErrors,
+			error: this.homeError || undefined,
+		});
+	}
+
+	private loadHomeRecent(cwd: string) {
+		if (!this.launcher || !cwd || this.current || !this.homeRecentExpanded) {
+			this.homeRecent = [];
+			this.homeRecentLoadedCwd = '';
+			this.homeRecentLoading = false;
+			this.homeRecentErrors = {};
+			this.postHomeState();
+			return;
+		}
+		this.recentController?.abort();
+		const controller = new AbortController();
+		this.recentController = controller;
+		const request = ++this.recentRequest;
+		this.homeRecentLoadedCwd = cwd;
+
+		// Show active sessions immediately while history loads asynchronously.
+		if (this.launcher.activeRecent) {
+			this.homeRecent = this.launcher.activeRecent(cwd).slice(0, 5);
+		}
+		if (!this.launcher.recentSessions) {
+			this.homeRecentLoading = false;
+			this.postHomeState();
+			return;
+		}
+		this.homeRecentLoading = true;
+		this.postHomeState();
+
+		void this.launcher.recentSessions(cwd, controller.signal).then(result => {
+			if (this.recentRequest !== request || this.current || !this.homeRecentExpanded || controller.signal.aborted) return;
+			this.homeRecent = result.items.slice(0, 5);
+			this.homeRecentErrors = result.errors;
+			this.homeRecentLoading = false;
+			this.postHomeState();
+		}).catch(() => {
+			if (this.recentRequest !== request || this.current || !this.homeRecentExpanded || controller.signal.aborted) return;
+			this.homeRecentLoading = false;
+			this.postHomeState();
+		});
+	}
+
+	private loadHomeModels(agent: ChatAgent, cwd: string) {
+		if (!this.launcher?.modelPicker || !cwd || this.current) {
+			this.homeModelPicker = undefined;
+			this.postHomeState();
+			return;
+		}
+		this.modelsController?.abort();
+		const controller = new AbortController();
+		this.modelsController = controller;
+		const request = ++this.modelsRequest;
+
+		this.homeModelPicker = {
+			loading: true,
+			busy: false,
+			models: [],
+			efforts: [],
+		};
+		this.postHomeState();
+
+		void this.launcher.modelPicker(agent, cwd, controller.signal).then(picker => {
+			if (this.modelsRequest !== request || this.current || controller.signal.aborted) return;
+			this.homeModelPicker = picker;
+			this.postHomeState();
+		}).catch(() => {
+			if (this.modelsRequest !== request || this.current || controller.signal.aborted) return;
+			this.homeModelPicker = undefined;
+			this.postHomeState();
+		});
 	}
 
 	private async handleLauncherMessage(value: unknown) {
-		if (!value || typeof value !== 'object' || !('type' in value)) return;
-		const message = value as Record<string, unknown>;
-		if (message.type === 'ready') {
-			this.cancelHistory();
-			this.refreshLauncher();
-			return;
-		}
-		if (message.type === 'newSession' && typeof message.agent === 'string' && typeof message.cwd === 'string') {
-			if (message.agent === 'codex' || message.agent === 'agy' || message.agent === 'freehand' || message.agent === 'copilot') {
-				await this.launcher?.openNew(message.agent, message.cwd);
-			}
-			return;
-		}
-		if (message.type === 'cancelHistory') {
-			this.cancelHistory();
-			return;
-		}
-		if (message.type === 'listHistory' && typeof message.request === 'number' && typeof message.cwd === 'string'
-			&& typeof message.search === 'string' && (message.agent === 'codex' || message.agent === 'agy' || message.agent === 'copilot')) {
-			if (this.history?.opening || this.history?.request === message.request) return;
-			this.cancelHistory();
-			this.history = {
-				agent: message.agent, cwd: message.cwd, request: message.request, search: message.search,
-				controller: new AbortController(), sessions: new Set(), loading: false, opening: false,
-			};
-			await this.loadHistory();
-			return;
-		}
-		const history = this.history;
-		if (history && message.request === history.request && !history.loading && !history.opening) {
-			if (message.type === 'moreHistory' && history.cursor) {
-				await this.loadHistory();
+		if (!value || typeof value !== 'object' || !('type' in value) || !this.launcher) return;
+		const msg = value as Record<string, unknown>;
+		switch (msg.type) {
+			case 'ready': {
+				this.homeReady = true;
+				this.homeError = '';
+				const { worktrees, cwd } = this.resolveSelectedWorktree();
+				this.postHomeState(worktrees);
+				if (cwd) {
+					if (this.homeRecentExpanded) {
+						this.loadHomeRecent(cwd);
+					}
+					this.loadHomeModels(this.homeSelectedAgent, cwd);
+				}
 				return;
 			}
-			if (message.type === 'resumeHistory' && typeof message.sessionId === 'string' && history.sessions.has(message.sessionId)) {
-				history.opening = true;
-				try {
-					await this.launcher?.resumeHistory(history.agent, history.cwd, message.sessionId);
-					if (this.history === history) throw new Error('The session did not open in the sidebar.');
-				} catch (error) {
-					history.opening = false;
-					this.historyError(history.request, error);
+			case 'selectWorktree': {
+				if (typeof msg.cwd === 'string' && msg.cwd) {
+					this.homeSelectedCwd = msg.cwd;
+					this.homeError = '';
+					this.homeRecent = [];
+					this.homeRecentErrors = {};
+					this.homeRecentLoadedCwd = '';
+					if (this.homeRecentExpanded) {
+						this.loadHomeRecent(msg.cwd);
+					} else {
+						this.recentController?.abort();
+						this.homeRecentLoading = false;
+						this.postHomeState();
+					}
+					this.loadHomeModels(this.homeSelectedAgent, msg.cwd);
+				}
+				return;
+			}
+			case 'toggleRecent': {
+				const expanded = Boolean(msg.expanded);
+				this.homeRecentExpanded = expanded;
+				if (!expanded) {
+					this.recentController?.abort();
+					this.homeRecentLoading = false;
+					this.postHomeState();
+					return;
+				}
+				if (this.homeSelectedCwd && this.homeRecentLoadedCwd !== this.homeSelectedCwd) {
+					this.loadHomeRecent(this.homeSelectedCwd);
+				} else {
+					this.postHomeState();
+				}
+				return;
+			}
+			case 'refreshRecent': {
+				if (this.homeRecentExpanded && this.homeSelectedCwd) {
+					this.loadHomeRecent(this.homeSelectedCwd);
+				}
+				return;
+			}
+			case 'selectAgent': {
+				if (msg.agent === 'codex' || msg.agent === 'agy' || msg.agent === 'copilot') {
+					this.homeSelectedAgent = msg.agent;
+					this.homeError = '';
+					this.loadHomeModels(msg.agent, this.homeSelectedCwd);
+				}
+				return;
+			}
+			case 'selectModel': {
+				if (typeof msg.model === 'string' && this.launcher.selectModel) {
+					this.homeModelPicker = await this.launcher.selectModel(this.homeSelectedAgent, msg.model);
+					this.postHomeState();
+				}
+				return;
+			}
+			case 'selectEffort': {
+				if (typeof msg.effort === 'string' && this.launcher.selectEffort) {
+					this.homeModelPicker = await this.launcher.selectEffort(this.homeSelectedAgent, msg.effort);
+					this.postHomeState();
+				}
+				return;
+			}
+			case 'startTask': {
+				if (
+					typeof msg.cwd === 'string'
+					&& typeof msg.text === 'string'
+					&& msg.text.trim()
+					&& (msg.agent === 'codex' || msg.agent === 'agy' || msg.agent === 'copilot')
+				) {
+					this.homeError = '';
+					await this.launcher.startTask?.(
+						msg.cwd,
+						msg.agent,
+						msg.text,
+						typeof msg.model === 'string' ? msg.model : undefined,
+						typeof msg.effort === 'string' ? msg.effort : undefined,
+					);
+				}
+				return;
+			}
+			case 'openRecent': {
+				if (this.openingRecent) return;
+				if (
+					typeof msg.id === 'string'
+					&& typeof msg.cwd === 'string'
+					&& (msg.state === 'active' || msg.state === 'history')
+					&& (msg.agent === 'codex' || msg.agent === 'agy' || msg.agent === 'copilot' || msg.agent === 'freehand' || msg.agent === 'terminal')
+				) {
+					this.openingRecent = true;
+					this.homeError = '';
+					try {
+						await this.launcher.openRecent?.({
+							id: msg.id,
+							state: msg.state,
+							agent: msg.agent,
+							cwd: msg.cwd,
+							nativeId: typeof msg.nativeId === 'string' ? msg.nativeId : undefined,
+						});
+					} finally {
+						this.openingRecent = false;
+						if (!this.current) {
+							this.postHomeState();
+						}
+					}
+				}
+				return;
+			}
+			case 'searchSessions': {
+				await this.launcher.searchSessions?.(typeof msg.cwd === 'string' ? msg.cwd : undefined);
+				return;
+			}
+			case 'viewAllSessions': {
+				await this.launcher.searchSessions?.(undefined);
+				return;
+			}
+			case 'openTui': {
+				if (typeof msg.cwd === 'string') {
+					await this.launcher.openTui?.(msg.cwd);
+				}
+				return;
+			}
+			case 'openFreehand': {
+				if (typeof msg.cwd === 'string') {
+					await this.launcher.openFreehand?.(msg.cwd);
+				}
+				return;
+			}
+			case 'retryHomeHistory': {
+				if (typeof msg.cwd === 'string' && (msg.agent === 'codex' || msg.agent === 'agy' || msg.agent === 'copilot')) {
+					this.launcher.retryHistory?.(msg.cwd, msg.agent);
+					if (this.homeRecentExpanded) {
+						this.loadHomeRecent(msg.cwd);
+					}
 				}
 				return;
 			}
 		}
-		if (message.type === 'dockPanel' && typeof message.index === 'number') {
-			const editors = this.editorPanels();
-			const panel = editors[message.index];
-			if (panel) {
-				await this.show(panel);
-			}
-		}
-	}
-
-	private async loadHistory() {
-		const history = this.history;
-		if (!history || !this.launcher) return;
-		const { agent, cwd, request, search, cursor, controller } = history;
-		history.loading = true;
-		try {
-			const page = await this.launcher.listHistory(agent, cwd, search, cursor, controller.signal);
-			if (this.history !== history) return;
-			history.cursor = page.nextCursor;
-			for (const item of page.items) history.sessions.add(item.sessionId);
-			void this.view?.webview.postMessage({ type: 'historyPage', request, items: page.items, more: !!page.nextCursor });
-		} catch (error) {
-			if (this.history === history) this.historyError(request, error);
-		} finally {
-			history.loading = false;
-		}
-	}
-
-	private historyError(request: number, error: unknown) {
-		void this.view?.webview.postMessage({ type: 'historyError', request, error: String(error) });
-	}
-
-	private editorPanels(): AgentPanel[] {
-		return [...this.panels]
-			.filter(panel => !panel.inSidebar)
-			.sort((a, b) => b.lastFocus - a.lastFocus);
 	}
 
 	refreshLauncher() {
-		if (!this.view || this.current || !this.launcher) return;
-		const activeFile = (vscode.window.activeTextEditor ?? this.lastEditor)?.document.uri.scheme === 'file'
-			? (vscode.window.activeTextEditor ?? this.lastEditor)?.document.uri.fsPath
-			: undefined;
-		void this.view.webview.postMessage({
-			type: 'launcherState',
-			worktrees: this.launcher.worktrees(activeFile),
-			agents: this.launcher.agents(),
-			historyAgents: this.launcher.historyAgents(),
-			openPanels: this.editorPanels().map(panel => ({ title: panel.title, cwd: panel.cwd })),
-		});
+		if (!this.view || this.current || !this.launcher || !this.homeReady) return;
+		const { worktrees, cwd, changed } = this.resolveSelectedWorktree();
+		if (changed) {
+			this.homeRecent = [];
+			this.homeRecentErrors = {};
+			this.homeRecentLoadedCwd = '';
+			if (cwd) {
+				if (this.homeRecentExpanded) {
+					this.loadHomeRecent(cwd);
+				} else {
+					this.postHomeState(worktrees);
+				}
+				this.loadHomeModels(this.homeSelectedAgent, cwd);
+				return;
+			}
+		}
+		this.postHomeState(worktrees);
 	}
 
 	track(panel: AgentPanel, restored: boolean) {
@@ -614,496 +907,10 @@ html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: var(-
 </html>`;
 }
 
-function launcherHtml(): string {
-	const nonce = randomUUID();
+function fallbackHomeHtml(): string {
 	return `<!DOCTYPE html>
 <html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'">
-<style nonce="${nonce}">
-* { box-sizing: border-box; }
-html, body {
-	margin: 0;
-	padding: 0;
-	width: 100%;
-	min-height: 100%;
-	background: var(--vscode-sideBar-background, var(--vscode-editor-background));
-	color: var(--vscode-foreground);
-	font-family: var(--vscode-font-family, sans-serif);
-	font-size: var(--vscode-font-size, 13px);
-	line-height: 1.45;
-}
-.shell {
-	--line: var(--vscode-contrastBorder, color-mix(in srgb, currentColor 15%, transparent));
-	padding: 14px;
-	display: grid;
-	grid-template-columns: minmax(0, 1fr);
-	gap: 20px;
-}
-.section {
-	display: grid;
-	grid-template-columns: minmax(0, 1fr);
-	gap: 8px;
-}
-.label {
-	font-size: 11px;
-	font-weight: 600;
-	text-transform: uppercase;
-	letter-spacing: .06em;
-	color: var(--vscode-descriptionForeground);
-}
-.picker {
-	position: relative;
-	display: flex;
-	align-items: center;
-}
-svg {
-	width: 16px;
-	height: 16px;
-	fill: none;
-	stroke: currentColor;
-	stroke-width: 1.6;
-	stroke-linecap: round;
-	stroke-linejoin: round;
-	flex: none;
-}
-.picker svg {
-	position: absolute;
-	pointer-events: none;
-}
-.branch { left: 10px; color: var(--vscode-textLink-foreground); }
-.chevron { right: 9px; }
-select, button {
-	appearance: none;
-	font: inherit;
-	cursor: pointer;
-	border: 1px solid var(--line);
-	border-radius: 6px;
-}
-select {
-	width: 100%;
-	padding: 8px 32px 8px 34px;
-	text-overflow: ellipsis;
-	background: var(--vscode-dropdown-background, var(--vscode-input-background));
-	color: var(--vscode-dropdown-foreground, var(--vscode-input-foreground));
-}
-:is(button, select):focus-visible {
-	outline: 1px solid var(--vscode-focusBorder);
-	outline-offset: 2px;
-}
-.grid {
-	display: grid;
-	grid-template-columns: repeat(auto-fit, minmax(min(100%, max(9.6em, 45%)), 1fr));
-	gap: 8px;
-}
-button {
-	display: flex;
-	align-items: center;
-	gap: 8px;
-	color: inherit;
-	text-align: left;
-	background: transparent;
-	overflow-wrap: anywhere;
-}
-.primary {
-	padding: 10px;
-	font-weight: 500;
-	background: color-mix(in srgb, currentColor 5%, transparent);
-}
-.primary svg {
-	box-sizing: content-box;
-	padding: 5px;
-	border-radius: 6px;
-	color: var(--accent);
-	background: color-mix(in srgb, currentColor 12%, transparent);
-}
-.primary::after {
-	content: '+';
-	margin-left: auto;
-	font-size: 16px;
-	color: var(--vscode-descriptionForeground);
-}
-[data-agent="codex"] { --accent: var(--vscode-charts-blue); }
-[data-agent="agy"] { --accent: var(--vscode-charts-purple); }
-[data-agent="freehand"] { --accent: var(--vscode-charts-green); }
-[data-agent="copilot"] { --accent: var(--vscode-charts-orange); }
-.stack {
-	border-radius: 6px;
-	border: 1px solid var(--line);
-}
-.secondary {
-	width: 100%;
-	padding: 8px 10px;
-	border: none;
-	border-radius: 5px;
-}
-.secondary:not(:first-child) {
-	border-top: 1px solid var(--line);
-	border-top-left-radius: 0;
-	border-top-right-radius: 0;
-}
-.secondary:not(:last-child) {
-	border-bottom-left-radius: 0;
-	border-bottom-right-radius: 0;
-}
-.secondary svg { color: var(--accent); }
-.secondary .badge { margin-left: auto; }
-.secondary:enabled:hover .badge { color: inherit; }
-button:enabled:hover {
-	background: var(--vscode-list-hoverBackground);
-	color: var(--vscode-list-hoverForeground, inherit);
-}
-.primary:enabled:hover, select:hover {
-	border-color: var(--vscode-focusBorder);
-}
-button:disabled {
-	opacity: .5;
-	cursor: default;
-}
-@media (max-width: 350px) {
-	.primary { padding: 8px; gap: 6px; }
-	.primary::after { display: none; }
-}
-#empty-worktrees:not(.hidden) {
-	display: grid;
-	justify-items: center;
-	gap: 8px;
-	padding: 22px 12px;
-	text-align: center;
-	border: 1px dashed var(--line);
-	border-radius: 8px;
-}
-#empty-worktrees svg {
-	width: 26px;
-	height: 26px;
-	color: var(--vscode-textLink-foreground);
-}
-.muted {
-	color: var(--vscode-descriptionForeground);
-	font-size: 12px;
-}
-.panel-title {
-	overflow: hidden;
-	text-overflow: ellipsis;
-	white-space: nowrap;
-}
-.badge {
-	font-size: 11px;
-	color: var(--vscode-descriptionForeground);
-	flex-shrink: 0;
-}
-#history-browser { gap: 10px; }
-.history-heading { display: flex; align-items: center; gap: 8px; }
-.history-heading button { padding: 5px; border: none; }
-#history-search {
-	width: 100%; padding: 7px 9px; font: inherit; border-radius: 4px;
-	background: var(--vscode-input-background); color: var(--vscode-input-foreground);
-	border: 1px solid var(--vscode-input-border, var(--line));
-}
-#history-search:focus { outline: 1px solid var(--vscode-focusBorder); }
-#history-results:empty, #history-status:empty, .hidden { display: none; }
-#history-results .secondary { display: grid; grid-template-columns: minmax(0, 1fr); gap: 3px; }
-#history-results .badge { margin: 0; font-variant-numeric: tabular-nums; }
-#history-status { overflow-wrap: anywhere; }
-#history-status.error { color: var(--vscode-errorForeground); }
-#history-more { justify-content: center; padding: 6px; }
-</style>
-</head>
-<body>
-<div class="shell" id="launcher">
-	<div class="section">
-		<label class="label" for="worktree">Worktree</label>
-		<div class="picker">
-			<svg class="branch" viewBox="0 0 20 20" aria-hidden="true"><path d="M5 3v11m0 0c0-6 10-2 10-8"/><circle cx="5" cy="16" r="2"/><circle cx="15" cy="4" r="2"/></svg>
-			<select id="worktree"></select>
-			<svg class="chevron" viewBox="0 0 20 20" aria-hidden="true"><path d="m5 8 5 5 5-5"/></svg>
-		</div>
-		<div id="empty-worktrees" class="muted hidden">
-			<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 6a2 2 0 0 1 2-2h5l3 3h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2zM9 13h6m-3-3v6"/></svg>
-			Open a local Git worktree to start a session.
-		</div>
-	</div>
-	<div class="section" id="new-section">
-		<div class="label">New Session</div>
-		<div id="agents" class="grid"></div>
-	</div>
-	<div class="section" id="history-section">
-		<div class="label">Session History</div>
-		<div id="history-agents" class="stack"></div>
-	</div>
-	<div class="section hidden" id="open-section">
-		<div class="label">Move Open Editor Here</div>
-		<div id="open-panels" class="stack"></div>
-	</div>
-</div>
-<div class="shell hidden" id="history-browser">
-	<div class="history-heading">
-		<button type="button" id="history-back" title="Back (Esc)" aria-label="Back">
-			<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M16 10H4m6-6-6 6 6 6"/></svg>
-		</button>
-		<strong class="panel-title" id="history-title"></strong>
-	</div>
-	<input type="search" id="history-search" aria-label="Search sessions" autocomplete="off">
-	<div id="history-results" class="stack"></div>
-	<div id="history-status" class="muted" role="status"></div>
-	<button type="button" class="hidden" id="history-more"></button>
-</div>
-<script nonce="${nonce}">
-const vscode = acquireVsCodeApi();
-const select = document.getElementById('worktree');
-const emptyWorktrees = document.getElementById('empty-worktrees');
-const newSection = document.getElementById('new-section');
-const agentsEl = document.getElementById('agents');
-const historySection = document.getElementById('history-section');
-const historyEl = document.getElementById('history-agents');
-const openSection = document.getElementById('open-section');
-const openEl = document.getElementById('open-panels');
-let selectedCwd = '';
-
-select.addEventListener('change', () => {
-	selectedCwd = select.value;
-});
-
-const launcher = document.getElementById('launcher');
-const browser = document.getElementById('history-browser');
-const back = document.getElementById('history-back');
-const search = document.getElementById('history-search');
-const results = document.getElementById('history-results');
-const statusEl = document.getElementById('history-status');
-const more = document.getElementById('history-more');
-let browsing;
-let revision = 0;
-let debounce;
-
-function showHistory(agent) {
-	if (!selectedCwd || browsing) return;
-	browsing = { agent: agent.id, cwd: selectedCwd, items: [] };
-	launcher.classList.add('hidden');
-	browser.classList.remove('hidden');
-	document.getElementById('history-title').textContent = agent.label + ' History · ' + select.selectedOptions[0].textContent;
-	search.placeholder = agent.id !== 'codex' ? 'Search by title or session ID' : 'Search session titles';
-	search.value = '';
-	search.focus();
-	loadHistory(false);
-}
-
-function closeHistory() {
-	if (!browsing || browsing.opening) return;
-	clearTimeout(debounce);
-	vscode.postMessage({ type: 'cancelHistory' });
-	browser.classList.add('hidden');
-	launcher.classList.remove('hidden');
-	results.replaceChildren();
-	historyEl.querySelector('[data-agent="' + browsing.agent + '"]')?.focus();
-	browsing = undefined;
-}
-
-function loadHistory(append, delay = 0) {
-	clearTimeout(debounce);
-	browsing.loading = true;
-	statusEl.classList.remove('error');
-	statusEl.textContent = 'Loading sessions…';
-	more.classList.add('hidden');
-	results.inert = true;
-	if (append) {
-		vscode.postMessage({ type: 'moreHistory', request: revision });
-		return;
-	}
-	browsing.more = false;
-	browsing.items = [];
-	results.replaceChildren();
-	const message = { type: 'listHistory', request: ++revision, agent: browsing.agent, cwd: browsing.cwd, search: search.value };
-	if (delay) debounce = setTimeout(() => vscode.postMessage(message), delay);
-	else vscode.postMessage(message);
-}
-
-function renderHistory() {
-	const term = search.value.trim().toLowerCase();
-	const fragment = document.createDocumentFragment();
-	for (const item of browsing.items) {
-		if (browsing.agent !== 'codex' && term && !(item.label + ' ' + item.sessionId).toLowerCase().includes(term)) continue;
-		const button = document.createElement('button');
-		button.className = 'secondary';
-		button.title = item.label + ' · ' + item.sessionId;
-		const label = document.createElement('span');
-		label.className = 'panel-title';
-		label.textContent = item.label;
-		button.append(label);
-		if (item.description) {
-			const time = document.createElement('span');
-			time.className = 'badge';
-			time.textContent = item.description;
-			button.append(time);
-		}
-		button.onclick = () => {
-			if (browsing.loading || browsing.opening) return;
-			browsing.opening = true;
-			search.disabled = back.disabled = results.inert = true;
-			more.classList.add('hidden');
-			label.textContent = 'Opening…';
-			vscode.postMessage({ type: 'resumeHistory', request: revision, sessionId: item.sessionId });
-		};
-		fragment.append(button);
-	}
-	results.replaceChildren(fragment);
-	statusEl.textContent = '';
-	if (!results.childElementCount && !browsing.more) {
-		statusEl.textContent = term ? 'No matching sessions.' : 'No sessions in this worktree.';
-	}
-	more.textContent = 'Load more sessions…';
-	more.classList.toggle('hidden', !browsing.more);
-}
-
-back.onclick = closeHistory;
-more.onclick = () => loadHistory(browsing.more);
-search.oninput = () => {
-	if (browsing.agent === 'codex') loadHistory(false, 250);
-	else if (!browsing.loading && (browsing.items.length || !statusEl.classList.contains('error'))) {
-		statusEl.classList.remove('error');
-		renderHistory();
-	}
-};
-document.addEventListener('keydown', event => {
-	if (!browsing || event.isComposing) return;
-	if (event.key === 'Escape') {
-		event.preventDefault();
-		closeHistory();
-	} else if (event.target === search && event.key === 'Enter') {
-		results.firstElementChild?.click();
-	} else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-		const down = event.key === 'ArrowDown';
-		if (event.target === search && down) results.firstElementChild?.focus();
-		else if (results.contains(event.target)) {
-			event.preventDefault();
-			if (down) event.target.nextElementSibling?.focus();
-			else (event.target.previousElementSibling || search).focus();
-		}
-	}
-});
-
-const icons = {
-	codex: 'M3 5h14v11H3z M6 8l2.5 2.5L6 13m5 0h3',
-	agy: 'M2 15C6 15 7 4 10 4s4 11 8 11M7 15l3-3 3 3',
-	freehand: 'M3 17l1-4L14 3a2.1 2.1 0 0 1 3 3L7 16z M12 5l3 3M11 17h6',
-	copilot: 'M10 3v3M5 6h10q2 0 2 2v6q0 2-2 2H5q-2 0-2-2V8q0-2 2-2M7 10v2m6-2v2M1 10v2m18-2v2',
-};
-function icon(name) {
-	const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-	svg.setAttribute('viewBox', '0 0 20 20');
-	svg.setAttribute('aria-hidden', 'true');
-	const path = document.createElementNS(svg.namespaceURI, 'path');
-	path.setAttribute('d', icons[name]);
-	svg.append(path);
-	return svg;
-}
-
-function render(state) {
-	const worktrees = Array.isArray(state.worktrees) ? state.worktrees : [];
-	const hasCurrent = worktrees.some(item => item.cwd === selectedCwd);
-	if (!hasCurrent) {
-		const preferred = worktrees.find(item => item.selected) || worktrees[0];
-		selectedCwd = preferred ? preferred.cwd : '';
-	}
-	select.textContent = '';
-	for (const item of worktrees) {
-		const option = document.createElement('option');
-		option.value = item.cwd;
-		option.textContent = item.description ? item.label + ' — ' + item.description : item.label;
-		option.selected = item.cwd === selectedCwd;
-		select.appendChild(option);
-	}
-	const hasWorktree = worktrees.length > 0;
-	select.parentElement.classList.toggle('hidden', !hasWorktree);
-	emptyWorktrees.classList.toggle('hidden', hasWorktree);
-
-	const agents = Array.isArray(state.agents) ? state.agents : [];
-	agentsEl.textContent = '';
-	newSection.classList.toggle('hidden', !hasWorktree || !agents.length);
-	for (const agent of agents) {
-		const button = document.createElement('button');
-		button.type = 'button';
-		button.className = 'primary';
-		button.dataset.agent = agent.id;
-		button.setAttribute('aria-label', 'New ' + agent.label + ' session');
-		button.append(icon(agent.id), agent.label);
-		button.addEventListener('click', () => {
-			if (selectedCwd) vscode.postMessage({ type: 'newSession', agent: agent.id, cwd: selectedCwd });
-		});
-		agentsEl.appendChild(button);
-	}
-
-	const historyAgents = Array.isArray(state.historyAgents) ? state.historyAgents : [];
-	historyEl.textContent = '';
-	historySection.classList.toggle('hidden', !hasWorktree || !historyAgents.length);
-	for (const agent of historyAgents) {
-		const button = document.createElement('button');
-		button.type = 'button';
-		button.className = 'secondary';
-		button.dataset.agent = agent.id;
-		const name = document.createElement('span');
-		name.textContent = agent.label;
-		const hint = document.createElement('span');
-		hint.className = 'badge';
-		hint.textContent = 'Resume ›';
-		button.append(icon(agent.id), name, hint);
-		button.addEventListener('click', () => {
-			showHistory(agent);
-		});
-		historyEl.appendChild(button);
-	}
-
-	const openPanels = Array.isArray(state.openPanels) ? state.openPanels : [];
-	openEl.textContent = '';
-	openSection.classList.toggle('hidden', !openPanels.length);
-	openPanels.forEach((panel, index) => {
-		const button = document.createElement('button');
-		button.type = 'button';
-		button.className = 'secondary';
-		const title = document.createElement('span');
-		title.className = 'panel-title';
-		title.textContent = panel.title;
-		const badge = document.createElement('span');
-		badge.className = 'badge';
-		badge.textContent = 'Dock';
-		button.append(title, badge);
-		button.addEventListener('click', () => {
-			vscode.postMessage({ type: 'dockPanel', index });
-		});
-		openEl.appendChild(button);
-	});
-}
-
-window.addEventListener('message', event => {
-	if (event.data && event.data.type === 'launcherState') {
-		render(event.data);
-		if (browsing && browsing.cwd !== selectedCwd) closeHistory();
-		return;
-	}
-	const data = event.data;
-	if (!browsing || data?.request !== revision) return;
-	if (data.type === 'historyPage') {
-		results.inert = browsing.loading = false;
-		browsing.items = browsing.items.concat(data.items);
-		browsing.more = data.more;
-		renderHistory();
-	} else if (data.type === 'historyError') {
-		results.inert = browsing.loading = false;
-		if (browsing.opening) {
-			browsing.opening = false;
-			search.disabled = back.disabled = false;
-			renderHistory();
-		} else {
-			more.textContent = 'Retry';
-			more.classList.remove('hidden');
-		}
-		statusEl.classList.add('error');
-		statusEl.textContent = data.error;
-	}
-});
-vscode.postMessage({ type: 'ready' });
-</script>
-</body>
+<head><meta charset="utf-8"><title>Agent</title></head>
+<body data-mode="home"><div id="app" data-mode="home"></div></body>
 </html>`;
 }

@@ -9,6 +9,7 @@ import type { AhpClient, AhpTransport } from '@microsoft/agent-host-protocol/cli
 import type { ChatImage } from './chatImages';
 import { CopilotOptions } from './copilotOptions';
 import { HistoryEntry, historyTime } from './sessionHistory';
+import { needsAutoTitle, sanitizeSessionTitle } from './sessionTitle';
 import { record } from './stdioRpc';
 
 export async function localTransport(cli: string): Promise<AhpTransport> {
@@ -41,6 +42,11 @@ function isChatState(state: Snapshot['state']): state is ChatState {
 }
 
 export async function copilotHistory(transport: AhpTransport, cwd: string, signal?: AbortSignal) {
+	const all = await copilotAllHistory(transport, signal);
+	return { items: all.items.filter(item => item.cwd === cwd) };
+}
+
+export async function copilotAllHistory(transport: AhpTransport, signal?: AbortSignal) {
 	const { AhpClient } = await import('@microsoft/agent-host-protocol/client');
 	const { PROTOCOL_VERSION } = await import('@microsoft/agent-host-protocol');
 	const client = new AhpClient(transport);
@@ -56,15 +62,32 @@ export async function copilotHistory(transport: AhpTransport, cwd: string, signa
 			for (const session of page.items) {
 				if (session.provider !== 'copilotcli' || session.workingDirectories?.length !== 1) continue;
 				const [folder] = session.workingDirectories;
-				if (!folder.startsWith('file:') || fileURLToPath(folder) !== cwd) continue;
+				if (!folder.startsWith('file:')) continue;
+				let folderPath: string;
+				try {
+					folderPath = fileURLToPath(folder);
+				} catch {
+					continue;
+				}
+				const parsedTime = Date.parse(session.modifiedAt);
+				const updatedAt = Number.isFinite(parsedTime) ? parsedTime : undefined;
+				const rawTitle = session.title?.trim() || undefined;
+				const hasNativeName = Boolean(rawTitle && !needsAutoTitle(rawTitle));
 				items.push({
-					sessionId: session.resource, label: session.title || session.resource,
-					description: historyTime(Date.parse(session.modifiedAt)),
+					sessionId: session.resource,
+					label: (hasNativeName ? rawTitle : sanitizeSessionTitle(rawTitle)) || 'Untitled session',
+					description: updatedAt !== undefined ? historyTime(updatedAt) : undefined,
+					updatedAt,
+					agent: 'copilot',
+					cwd: folderPath,
+					hasNativeName,
+					rawPreview: rawTitle,
 				});
 			}
 			cursor = page.nextCursor;
 		} while (cursor);
-		return { items: items.sort((a, b) => (b.description ?? '').localeCompare(a.description ?? '')) };
+		items.sort((a, b) => (b.updatedAt ?? -Infinity) - (a.updatedAt ?? -Infinity) || (b.description ?? '').localeCompare(a.description ?? ''));
+		return { items };
 	} finally {
 		await client.shutdown();
 	}

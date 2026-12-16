@@ -1,6 +1,8 @@
 import { restoreAgyImages } from './agyImages';
 import { HistoryEntry, HistoryPage, historyTime } from './sessionHistory';
+import { needsAutoTitle, sanitizeSessionTitle, SessionNamer } from './sessionNaming';
 import { AgentDock, AgentPanel, Surface } from './agentPanel';
+import { ChatDriver, HandoffMessage, HandoffSnapshot } from './handoff';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { agyCompactCommand, agyContextUsage, agyFileSnapshots, ChatDiffs, ContextUsage, FileSnapshot, pickChatName } from './chatActions';
@@ -34,6 +36,8 @@ export class AgyGui implements vscode.Disposable {
 	private readonly sessions = new Set<AgySession>();
 	private readonly icon: ReturnType<typeof agentIcon>;
 	private readonly media: vscode.Uri;
+	namer?: SessionNamer;
+	private onTitleChanged?: (cwd: string) => void;
 
 	constructor(
 		extension: vscode.Uri,
@@ -52,6 +56,27 @@ export class AgyGui implements vscode.Disposable {
 
 	notify(event: NotificationSoundEvent): void {
 		this.notifySound(event);
+	}
+
+	setNamer(namer: SessionNamer, onTitleChanged?: (cwd: string) => void): void {
+		this.namer = namer;
+		this.onTitleChanged = onTitleChanged;
+	}
+
+	notifyTitleChanged(cwd: string): void {
+		this.onTitleChanged?.(cwd);
+	}
+
+	async renameSessionTitle(cwd: string, sessionId: string, title: string): Promise<void> {
+		const trimmed = title.trim();
+		if (!trimmed) return;
+		await this.drafts.rename('agy', { key: sessionId, cwd, nativeId: sessionId }, trimmed);
+		const open = this.matching(cwd).find(session => session.sessionId === sessionId);
+		if (open) {
+			open.applyExternalTitle(trimmed);
+			await this.drafts.rename('agy', open.chat, trimmed);
+		}
+		this.notifyTitleChanged(cwd);
 	}
 
 	private matching(cwd: string): AgySession[] {
@@ -120,9 +145,62 @@ export class AgyGui implements vscode.Disposable {
 		if (full || mode) {
 			this.drafts.savePanelPermission('agy', chat, full ? { action: 'full' } : { action: 'option', value: mode });
 		}
+		panel.updateSession(undefined, false, { agentId: 'agy', nativeId: sessionId, isBlank: !sessionId });
 		panel.webview.html = agentEditorHtml(panel.webview, this.media, branch, cwd, { key: chat.key, agent: 'Antigravity', model: true });
 		panel.stateChanged();
 		this.onChange();
+	}
+
+	attachSurface(
+		panel: AgentPanel,
+		cwd: string,
+		branch: string,
+		executable: string,
+		options?: {
+			sessionId?: string;
+			chat?: ChatIdentity;
+			restored?: boolean;
+			initialDraft?: string;
+			initialFiles?: readonly string[];
+			initialImages?: DraftImage[];
+			initialModel?: ChatModel;
+		},
+	): ChatDriver {
+		const sessionId = options?.sessionId;
+		const chat = options?.chat ?? newChatIdentity(cwd, sessionId);
+		const number = 1 + Math.max(0, ...this.matching(cwd).map(session => session.number));
+		const preference = options?.restored
+			? this.drafts.panelPermission('agy', chat)
+			: sessionId ? undefined : this.globalState.get(permissionPreference);
+		const saved = record(preference);
+		const full = saved?.action === 'full';
+		const mode = saved?.action === 'option' ? string(saved.value) : undefined;
+		const model = options?.initialModel
+			?? this.drafts.model('agy', chat)
+			?? (sessionId ? undefined : readChatModel(this.globalState.get(modelPreference)));
+		const session = new AgySession(this, panel, cwd, branch, executable, number, this.version, full, mode, chat, model, sessionId);
+		if (model && !sessionId) {
+			this.drafts.saveModel('agy', chat, model);
+		}
+		this.sessions.add(session);
+		if (full || mode) {
+			this.drafts.savePanelPermission('agy', chat, full ? { action: 'full' } : { action: 'option', value: mode });
+		}
+		if (options?.initialDraft !== undefined || options?.initialFiles?.length || options?.initialImages?.length) {
+			session.setInitialDraft(options.initialDraft ?? '', options.initialFiles, options.initialImages);
+		}
+		panel.updateSession(session.currentChatName(), false, {
+			agentId: 'agy',
+			nativeId: session.nativeId(),
+			isBlank: !session.hasConversation(),
+			waitingApproval: false,
+		});
+		this.onChange();
+		return session;
+	}
+
+	defaultModelPreference(): ChatModel | undefined {
+		return readChatModel(this.globalState.get(modelPreference));
 	}
 
 	newChat(session: AgySession): void {
@@ -179,12 +257,22 @@ export class AgyGui implements vscode.Disposable {
 					if (updated != null && typeof updated !== 'string') {
 						throw new Error('Antigravity returned an invalid session update time.');
 					}
+					const updatedAt = updated == null || updated === '0001-01-01T00:00:00Z'
+						? undefined
+						: Date.parse(updated);
+					const validUpdatedAt = updatedAt !== undefined && Number.isFinite(updatedAt) ? updatedAt : undefined;
+					const nativeTitle = string(session?.title)?.trim() || undefined;
+					const localName = this.drafts.name('agy', { key: sessionId, cwd, nativeId: sessionId })?.trim() || undefined;
+					const hasNativeName = Boolean(nativeTitle && !needsAutoTitle(nativeTitle));
 					items.set(sessionId, {
 						sessionId,
-						label: this.drafts.name('agy', { key: sessionId, cwd, nativeId: sessionId })
-							|| string(session?.title)?.trim() || 'Untitled session',
-						description: updated == null || updated === '0001-01-01T00:00:00Z'
-							? undefined : historyTime(Date.parse(updated)),
+						label: localName || (hasNativeName ? nativeTitle : sanitizeSessionTitle(nativeTitle)) || 'Untitled session',
+						description: validUpdatedAt !== undefined ? historyTime(validUpdatedAt) : undefined,
+						updatedAt: validUpdatedAt,
+						agent: 'agy',
+						cwd,
+						hasNativeName,
+						rawPreview: nativeTitle,
 					});
 				}
 			}
@@ -316,6 +404,8 @@ class AgySession {
 	private sent?: string;
 	private draftText = '';
 	private chatName?: string;
+	private autoNamed = false;
+	private autoNaming = false;
 	private usage?: ContextUsage;
 	private draftImages: DraftImage[];
 	private draftImageKey?: string;
@@ -331,6 +421,7 @@ class AgySession {
 	private pendingEffort?: string;
 	private error?: string;
 	private timer?: NodeJS.Timeout;
+	private readonly resumed: boolean;
 	focused = performance.now();
 
 	constructor(
@@ -343,10 +434,11 @@ class AgySession {
 		private readonly version: string,
 		private fullAccess: boolean,
 		private initialMode: string | undefined,
-		private readonly chat: ChatIdentity,
+		readonly chat: ChatIdentity,
 		private selectedModel: ChatModel | undefined,
 		public sessionId?: string,
 	) {
+		this.resumed = Boolean(sessionId);
 		this.completion = new WorktreeCompletion(cwd);
 		this.queue = new ChatQueue(gui.drafts.queue('agy', chat), items => gui.drafts.saveQueue('agy', chat, items));
 		this.draftImages = gui.drafts.getImages('agy', chat);
@@ -379,6 +471,176 @@ class AgySession {
 			this.flushNow();
 		};
 		panel.onMessage((value: unknown) => this.receive(value));
+	}
+
+	nativeId(): string | undefined {
+		return this.hasConversation() ? (this.sessionId ?? this.chat.nativeId) : undefined;
+	}
+
+	currentChatName(): string | undefined {
+		return this.chatName;
+	}
+
+	applyExternalTitle(name: string): void {
+		if (this.closed) return;
+		this.chatName = name;
+		this.autoNamed = true;
+		this.flushNow();
+	}
+
+	firstTurnTexts(): { userMessage?: string; assistantReply?: string } {
+		let userMessage: string | undefined;
+		let assistantReply: string | undefined;
+		for (const row of this.rows.values()) {
+			if (!row.text.trim()) continue;
+			if (!userMessage && row.label === 'You') {
+				userMessage = row.text.trim();
+			} else if (!assistantReply && !row.folded && row.label !== 'You') {
+				assistantReply = row.text.trim();
+			}
+			if (userMessage && assistantReply) break;
+		}
+		return { userMessage, assistantReply };
+	}
+
+	private async persistTitle(name: string): Promise<void> {
+		const trimmed = name.trim();
+		if (!trimmed || this.closed) return;
+		await this.attach();
+		if (this.closed) return;
+		this.chatName = trimmed;
+		this.autoNamed = true;
+		await this.gui.drafts.rename('agy', this.chat, trimmed);
+		this.gui.notifyTitleChanged(this.cwd);
+		this.flushNow();
+	}
+
+	private triggerAutoName(): void {
+		if (this.closed || this.resumed || this.autoNamed || this.autoNaming || this.chatName || !this.sessionId || !this.gui.namer) {
+			return;
+		}
+		const { userMessage, assistantReply } = this.firstTurnTexts();
+		if (!userMessage && !assistantReply) {
+			return;
+		}
+		this.autoNaming = true;
+		void this.gui.namer.generateAutoTitle({
+			userMessage,
+			assistantReply,
+			branch: this.branch,
+			files: [...this.references],
+		}).then(async result => {
+			if (!result?.title || this.closed || this.chatName || !this.sessionId) {
+				return;
+			}
+			this.autoNamed = true;
+			await this.persistTitle(result.title);
+		}).catch(error => {
+			this.gui.report(error);
+		}).finally(() => {
+			this.autoNaming = false;
+		});
+	}
+
+	async generateTitleNow(): Promise<string | undefined> {
+		if (this.closed || !this.gui.namer) {
+			return undefined;
+		}
+		const { userMessage, assistantReply } = this.firstTurnTexts();
+		if (!userMessage && !assistantReply) {
+			void vscode.window.showInformationMessage('Send a message first to generate a session title.');
+			return undefined;
+		}
+		const result = await vscode.window.withProgress(
+			{ location: vscode.ProgressLocation.Notification, title: 'Generating session title…', cancellable: true },
+			async (_progress, token) => {
+				const controller = new AbortController();
+				const sub = token.onCancellationRequested(() => controller.abort());
+				try {
+					return await this.gui.namer!.generateTitle({
+						userMessage,
+						assistantReply,
+						branch: this.branch,
+						files: [...this.references],
+					}, { signal: controller.signal });
+				} finally {
+					sub.dispose();
+				}
+			},
+		);
+		if (result.title && !this.closed) {
+			await this.persistTitle(result.title);
+			return result.title;
+		}
+		return undefined;
+	}
+
+	async renameInteractive(): Promise<string | undefined> {
+		const name = await pickChatName(this.chatName ?? '', this.cancellation.token);
+		if (name && !this.closed) {
+			await this.persistTitle(name);
+			return name;
+		}
+		return undefined;
+	}
+
+	async applyTitle(name: string): Promise<void> {
+		await this.persistTitle(name);
+	}
+
+	hasConversation(): boolean {
+		return Boolean(this.resumed || this.prompting || this.rows.size > 0 || this.queue.view().length > 0);
+	}
+
+	setInitialDraft(text: string, files?: readonly string[], images?: DraftImage[]): void {
+		this.draftText = text;
+		if (files?.length) {
+			for (const file of files) {
+				const relative = path.isAbsolute(file) ? path.relative(this.cwd, file) : file;
+				if (relative) {
+					this.references.add(relative);
+				}
+			}
+		}
+		if (images?.length) {
+			this.draftImages = [...images];
+			this.gui.drafts.saveImages('agy', this.chat, this.draftImages);
+		}
+		this.saveDraft();
+		this.reset = true;
+	}
+
+	addFiles(files: readonly string[]): void {
+		for (const file of files) {
+			const relative = path.isAbsolute(file) ? path.relative(this.cwd, file) : file;
+			if (relative) {
+				this.references.add(relative);
+			}
+		}
+		this.saveDraft();
+		this.flushNow();
+	}
+
+	handoffSnapshot(): HandoffSnapshot {
+		const messages: HandoffMessage[] = [];
+		for (const row of this.rows.values()) {
+			if (row.label === 'You') {
+				messages.push({ role: 'user', text: row.text });
+			} else if (row.folded) {
+				if (row.label !== 'Reasoning' && row.text.trim()) {
+					messages.push({ role: 'tool', label: row.label, text: row.text });
+				}
+			} else if (row.text.trim()) {
+				messages.push({ role: 'assistant', label: row.label, text: row.text });
+			}
+		}
+		return {
+			title: this.chatName,
+			nativeId: this.nativeId(),
+			files: [...this.references],
+			draft: this.draftText,
+			messages,
+		};
 	}
 
 	focus(): void {
@@ -837,7 +1099,7 @@ class AgySession {
 		if (this.approvals.size) {
 			return;
 		}
-		const choice = await vscode.window.showQuickPick(['Rename chat', 'Compact context', 'View worktree diff'],
+		const choice = await vscode.window.showQuickPick(['Rename chat', 'Generate title with AI', 'Compact context', 'View worktree diff'],
 			{ title: 'Antigravity Chat' }, this.cancellation.token);
 		if (this.closed) {
 			return;
@@ -846,12 +1108,9 @@ class AgySession {
 			await this.verifyDirectory();
 			await this.gui.diffs.openWorktree(this.cwd);
 		} else if (choice === 'Rename chat') {
-			const name = await pickChatName(this.chatName ?? '', this.cancellation.token);
-			if (name && !this.closed) {
-				await this.attach();
-				this.chatName = name;
-				await this.gui.drafts.rename('agy', this.chat, name);
-			}
+			await this.renameInteractive();
+		} else if (choice === 'Generate title with AI') {
+			await this.generateTitleNow();
 		} else if (choice === 'Compact context' && this.sessionId) {
 			await this.prompt({ id: '', text: agyCompactCommand, input: { files: [], images: [] } }, false);
 		}
@@ -1181,6 +1440,9 @@ class AgySession {
 			if (!this.closed && !this.stopping && stopReason !== 'cancelled' && !this.queue.hasReady()) {
 				this.gui.notify('completed');
 			}
+			if (!this.closed && !this.stopping && outcome === 'completed') {
+				this.triggerAutoName();
+			}
 		} finally {
 			this.activity.finish(turnId, this.stopping ? 'interrupted' : outcome);
 			this.activeTurn = undefined;
@@ -1389,8 +1651,19 @@ class AgySession {
 		this.schedule();
 	}
 
+	private syncPanelMeta(): void {
+		const model = this.options.selected('model')?.label ?? this.selectedModel?.model;
+		this.panel.updateSession(this.chatName, this.prompting, {
+			waitingApproval: this.approvals.size > 0,
+			nativeId: this.nativeId(),
+			isBlank: !this.hasConversation(),
+			agentId: 'agy',
+			modelLabel: model,
+		});
+	}
+
 	private flushNow(): void {
-		this.panel.updateSession(this.chatName, this.prompting);
+		this.syncPanelMeta();
 		if (!this.ready || this.closed) {
 			return;
 		}
@@ -1407,7 +1680,7 @@ class AgySession {
 	}
 
 	private schedule(): void {
-		this.panel.updateSession(this.chatName, this.prompting);
+		this.syncPanelMeta();
 		if (!this.ready || this.closed) {
 			return;
 		}

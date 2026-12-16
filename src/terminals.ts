@@ -139,7 +139,7 @@ export class Terminals implements vscode.Disposable {
 		return preset;
 	}
 
-	async pick(): Promise<Preset | undefined> {
+	async pick(title?: string): Promise<Preset | undefined> {
 		const presets = this.presets();
 		if (!presets.length) {
 			if (await vscode.window.showInformationMessage(
@@ -150,9 +150,27 @@ export class Terminals implements vscode.Disposable {
 			}
 			return;
 		}
-		return (await vscode.window.showQuickPick(presets.map(preset => ({
-			label: preset.name, description: preset.executable, preset,
-		})), { placeHolder: 'Select an Agent preset' }))?.preset;
+		const builtinOrder = ['codex', 'agy', 'copilot', 'freehand', 'grok'];
+		const builtinSet = new Set(builtinOrder);
+		const builtins = builtinOrder
+			.map(id => presets.find(preset => preset.id === id))
+			.filter((preset): preset is Preset => Boolean(preset));
+		const custom = presets.filter(preset => !builtinSet.has(preset.id));
+		const items: (vscode.QuickPickItem & { preset?: Preset })[] = builtins.map(preset => ({
+			label: preset.name,
+			description: preset.executable,
+			preset,
+		}));
+		if (custom.length) {
+			items.push({ label: 'Custom Presets', kind: vscode.QuickPickItemKind.Separator });
+			for (const preset of custom) {
+				items.push({ label: preset.name, description: preset.executable, preset });
+			}
+		}
+		return (await vscode.window.showQuickPick(items, {
+			title,
+			placeHolder: 'Select an Agent TUI preset',
+		}))?.preset;
 	}
 
 	openTerminals(node: WorktreeNode): vscode.Terminal[] {
