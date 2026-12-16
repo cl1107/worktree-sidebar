@@ -208,17 +208,32 @@ export function TerminalIcon(props: IconProps): JSX.Element {
 	);
 }
 
-export function AgentBrandIcon(props: { agent: 'codex' | 'agy' | 'copilot' | 'freehand' | 'terminal'; class?: string }): JSX.Element {
-	const paths: Record<string, string> = {
-		codex: 'M3 5h14v11H3z M6 8l2.5 2.5L6 13m5 0h3',
-		agy: 'M2 15C6 15 7 4 10 4s4 11 8 11M7 15l3-3 3 3',
-		freehand: 'M3 17l1-4L14 3a2.1 2.1 0 0 1 3 3L7 16z M12 5l3 3M11 17h6',
-		copilot: 'M10 3v3M5 6h10q2 0 2 2v6q0 2-2 2H5q-2 0-2-2V8q0-2 2-2M7 10v2m6-2v2M1 10v2m18-2v2',
-		terminal: 'M3 4h14v12H3z M6 8l2.5 2.5L6 13m4.5 0h3.5',
-	};
+export function RefreshIcon(props: IconProps): JSX.Element {
 	return (
-		<svg class={props.class ?? 'icon agent-brand-icon'} data-agent={props.agent} viewBox="0 0 20 20" aria-hidden="true">
-			<path d={paths[props.agent] ?? paths.codex} />
+		<svg class={props.class ?? 'icon'} viewBox="0 0 16 16" aria-hidden="true">
+			<path d="M13 6a5.4 5.4 0 1 0 .1 3.9M13 2.5V6H9.5" />
 		</svg>
+	);
+}
+
+export function ProgressIcon(props: IconProps): JSX.Element {
+	return (
+		<svg class={props.class ?? 'icon'} viewBox="0 0 16 16" aria-hidden="true">
+			<circle cx="8" cy="8" r="5.5" opacity=".22" />
+			<path d="M8 2.5A5.5 5.5 0 0 1 13.5 8" />
+		</svg>
+	);
+}
+
+export function AgentBrandIcon(props: { agent: 'codex' | 'agy' | 'copilot' | 'freehand' | 'terminal'; class?: string }): JSX.Element {
+	// The other agents use the same bundled SVG masks as the Worktrees commands.
+	return (
+		<span class={`icon agent-brand-icon ${props.class ?? ''}`} data-agent={props.agent} aria-hidden="true">
+			<svg viewBox="0 0 20 20">
+				<path d={props.agent === 'copilot'
+					? 'M3 8Q3 3 10 3t7 5v6q-7 6-14 0ZM1 10v3m18-3v3M3 6l5-1 2 2 2-2 5 1m-14 2q5 4 7-1 2 5 7 1m-10 3v2m6-2v2'
+					: 'M3 4h14v12H3z M6 8l2.5 2.5L6 13m4.5 0h3.5'} />
+			</svg>
+		</span>
 	);
 }

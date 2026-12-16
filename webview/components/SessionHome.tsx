@@ -2,11 +2,14 @@ import { createEffect, createMemo, createSignal, For, onSettled, Show } from 'so
 import type { JSX } from '@solidjs/web';
 import {
 	AgentBrandIcon,
+	AlertIcon,
 	ArrowUpIcon,
 	BranchIcon,
 	CheckIcon,
 	ChevronDownIcon,
 	ChevronRightIcon,
+	ProgressIcon,
+	RefreshIcon,
 	SearchIcon,
 	TerminalIcon,
 	ThinkingIcon,
@@ -109,7 +112,6 @@ export function SessionHome(): JSX.Element {
 		setError('');
 		const model = activeModel()?.value;
 		const effort = activeEffort()?.value;
-		setDraft('');
 		post({ type: 'startTask', cwd, agent: selectedAgent(), text, model, effort });
 	}
 
@@ -132,11 +134,46 @@ export function SessionHome(): JSX.Element {
 		post({ type: 'toggleRecent', expanded: next });
 	}
 
+	function togglePicker(kind: 'agent' | 'model' | 'effort'): void {
+		const next = openMenu() === kind ? null : kind;
+		setOpenMenu(next);
+		if (!next) return;
+		requestAnimationFrame(() => {
+			if (openMenu() !== next) return;
+			const menu = pickerGroupEl?.querySelector('.picker-menu:not([hidden])');
+			const target = menu?.querySelector<HTMLElement>('.picker-search')
+				?? menu?.querySelector<HTMLElement>('[aria-selected="true"]')
+				?? menu?.querySelector<HTMLElement>('.picker-option');
+			target?.focus();
+		});
+	}
+
+	function handlePickerKey(event: KeyboardEvent): void {
+		if (!openMenu() || event.isComposing || event.keyCode === 229) return;
+		const target = event.target as HTMLElement;
+		const menu = target.closest('.picker-menu');
+		if (!menu) return;
+		const options = Array.from(menu.querySelectorAll<HTMLButtonElement>('.picker-option'));
+		if (event.key === 'Enter' && target.matches('.picker-search')) {
+			// Do not let Enter in the model filter submit the surrounding task form.
+			event.preventDefault();
+			options[0]?.click();
+		} else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+			event.preventDefault();
+			if (!options.length) return;
+			const index = options.findIndex(option => option === target);
+			const next = event.key === 'ArrowDown' ? index + 1 : index < 0 ? options.length - 1 : index - 1;
+			options[(next + options.length) % options.length].focus();
+		}
+	}
+
 	function chooseAgent(agent: ChatAgentId): void {
 		setOpenMenu(null);
-		if (agent === selectedAgent()) return;
-		setSelectedAgent(agent);
-		post({ type: 'selectAgent', agent });
+		if (agent !== selectedAgent()) {
+			setSelectedAgent(agent);
+			setModelPicker(undefined);
+			post({ type: 'selectAgent', agent });
+		}
 		promptEl?.focus();
 	}
 
@@ -213,7 +250,12 @@ export function SessionHome(): JSX.Element {
 			setRecentLoading(Boolean(data.recentLoading));
 			setRecentErrors(data.recentErrors ?? {});
 			setError(data.error ?? '');
-			setSubmitting(false);
+			// Model/history refreshes can arrive before the launch has finished.
+			if (data.taskResult && submitting()) {
+				if (data.taskResult === 'started') setDraft('');
+				setSubmitting(false);
+				if (data.taskResult === 'rejected') requestAnimationFrame(() => promptEl?.focus());
+			}
 			setOpeningId('');
 		};
 
@@ -227,6 +269,7 @@ export function SessionHome(): JSX.Element {
 		const onKeyDown = (event: KeyboardEvent) => {
 			if (openMenu() && event.key === 'Escape') {
 				event.preventDefault();
+				pickerGroupEl?.querySelector<HTMLButtonElement>('.picker-trigger[aria-expanded="true"]')?.focus();
 				setOpenMenu(null);
 			}
 		};
@@ -260,6 +303,8 @@ export function SessionHome(): JSX.Element {
 						<select
 							id="home-worktree"
 							aria-label="Worktree"
+							title={selectedCwd()}
+							disabled={submitting()}
 							value={selectedCwd()}
 							onChange={(event) => chooseWorktree(event.currentTarget.value)}
 						>
@@ -281,7 +326,7 @@ export function SessionHome(): JSX.Element {
 					class="home-composer"
 					onSubmit={(event) => {
 						event.preventDefault();
-						submitTask();
+						if (!openMenu()) submitTask();
 					}}
 				>
 					<textarea
@@ -300,16 +345,28 @@ export function SessionHome(): JSX.Element {
 						}}
 					/>
 					<div class="home-composer-bar">
-						<div class="picker-group home-pickers" ref={(el) => { pickerGroupEl = el; }}>
+						<div
+							class="picker-group home-pickers"
+							ref={(el) => { pickerGroupEl = el; }}
+							onKeyDown={handlePickerKey}
+							onFocusOut={(event) => {
+								if (event.relatedTarget instanceof Node && !event.currentTarget.contains(event.relatedTarget)) {
+									setOpenMenu(null);
+								}
+							}}
+						>
 							<div class="picker">
 								<button
 									type="button"
 									class="ghost picker-trigger picker-agent-trigger"
+									disabled={submitting()}
+									aria-label={`Agent: ${currentAgentLabel()}`}
+									title={`Agent: ${currentAgentLabel()}`}
 									aria-haspopup="listbox"
 									aria-expanded={openMenu() === 'agent' ? 'true' : 'false'}
 									onClick={(event) => {
 										event.stopPropagation();
-										setOpenMenu(openMenu() === 'agent' ? null : 'agent');
+										togglePicker('agent');
 									}}
 								>
 									<AgentBrandIcon agent={selectedAgent()} />
@@ -355,13 +412,13 @@ export function SessionHome(): JSX.Element {
 									class="ghost picker-trigger"
 									aria-haspopup="listbox"
 									aria-expanded={openMenu() === 'model' ? 'true' : 'false'}
-									disabled={!models().length && !modelPicker()?.loading}
+									disabled={submitting() || !models().length}
 									title={activeModel() ? `${activeModel()!.label}` : 'Model'}
 									onClick={(event) => {
 										event.stopPropagation();
 										if (!models().length) return;
 										setModelQuery('');
-										setOpenMenu(openMenu() === 'model' ? null : 'model');
+										togglePicker('model');
 									}}
 								>
 									<span class="picker-label">
@@ -379,10 +436,14 @@ export function SessionHome(): JSX.Element {
 												class="picker-search"
 												type="text"
 												placeholder="Search models…"
+												aria-label="Search models"
 												value={modelQuery()}
 												onInput={(event) => setModelQuery(event.currentTarget.value)}
 											/>
 										</div>
+									</Show>
+									<Show when={!filteredModels().length}>
+										<div class="picker-empty" role="status">No matching models</div>
 									</Show>
 									<div class="picker-list" role="listbox">
 										<For each={filteredModels()} keyed={item => item.value}>
@@ -422,12 +483,15 @@ export function SessionHome(): JSX.Element {
 									<button
 										type="button"
 										class="ghost picker-trigger picker-effort-trigger"
+										disabled={submitting()}
+										aria-label={`Reasoning effort: ${activeEffort()?.label ?? efforts()[0]?.label}`}
+										title={`Reasoning effort: ${activeEffort()?.label ?? efforts()[0]?.label}`}
 										aria-haspopup="listbox"
 										aria-expanded={openMenu() === 'effort' ? 'true' : 'false'}
 										data-tier={normalizeEffortTier(activeEffort()?.value)}
 										onClick={(event) => {
 											event.stopPropagation();
-											setOpenMenu(openMenu() === 'effort' ? null : 'effort');
+											togglePicker('effort');
 										}}
 									>
 										<ThinkingIcon />
@@ -504,22 +568,24 @@ export function SessionHome(): JSX.Element {
 									type="button"
 									class="ghost home-inline-action"
 									disabled={recentLoading()}
+									aria-label="Refresh recent sessions"
 									title="Refresh recent sessions"
 									onClick={() => {
 										setRecentLoading(true);
 										post({ type: 'refreshRecent' });
 									}}
 								>
-									<span>{recentLoading() ? 'Loading…' : 'Refresh'}</span>
+									<RefreshIcon class={`icon${recentLoading() ? ' home-spin' : ''}`} />
 								</button>
 							</Show>
 							<button
 								type="button"
 								class="ghost home-inline-action"
+								aria-label="Search sessions"
+								title="Search sessions"
 								onClick={() => post({ type: 'searchSessions', cwd: selectedCwd() })}
 							>
 								<SearchIcon />
-								<span>Search</span>
 							</button>
 						</div>
 					</div>
@@ -541,9 +607,10 @@ export function SessionHome(): JSX.Element {
 										class="home-recent-item"
 										disabled={Boolean(openingId())}
 										data-state={item().state}
+										title={`${item().title} · ${item().cwd}`}
 										onClick={() => openRecentItem(item())}
 									>
-										<AgentBrandIcon agent={item().agent} class="icon home-recent-icon" />
+										<AgentBrandIcon agent={item().agent} class="home-recent-icon" />
 										<span class="home-recent-body">
 											<span class="home-recent-title">
 												{openingId() === item().id ? 'Opening…' : item().title}
@@ -554,13 +621,13 @@ export function SessionHome(): JSX.Element {
 										</span>
 										<span class="home-recent-status">
 											<Show when={item().waitingApproval}>
-												<span class="home-badge home-badge-warn" title="Waiting for approval">!</span>
+												<span class="home-badge home-badge-warn" role="img" aria-label="Waiting for approval" title="Waiting for approval"><AlertIcon class="icon" /></span>
 											</Show>
 											<Show when={!item().waitingApproval && item().working}>
-												<span class="home-badge home-badge-working" title="Working">⟳</span>
+												<span class="home-badge home-badge-working" role="img" aria-label="Working" title="Working"><ProgressIcon class="icon home-spin" /></span>
 											</Show>
 											<Show when={!item().waitingApproval && !item().working && item().unread}>
-												<span class="home-badge home-badge-unread" title="Unread">●</span>
+												<span class="home-badge home-badge-unread" role="img" aria-label="Unread" title="Unread" />
 											</Show>
 											<Show when={item().state === 'history' && item().timeLabel}>
 												<span class="home-time">{item().timeLabel}</span>

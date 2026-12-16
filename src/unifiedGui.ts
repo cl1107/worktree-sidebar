@@ -116,6 +116,10 @@ class ProxySurface {
 		}
 	}
 
+	dispose() {
+		if (!this.detached) this.realPanel.dispose();
+	}
+
 	detach() {
 		if (this.detached) return;
 		this.detached = true;
@@ -173,9 +177,9 @@ export class UnifiedGui implements vscode.Disposable {
 		return [...this.sessions].find(session => !session.closed && session.panel === panel);
 	}
 
-	findBlank(cwd: string): UnifiedChatSession | undefined {
+	findBlank(cwd: string, agent: ChatAgent): UnifiedChatSession | undefined {
 		return [...this.sessions]
-			.filter(session => !session.closed && session.cwd === cwd && !session.hasConversation())
+			.filter(session => !session.closed && session.cwd === cwd && session.activeAgent === agent && !session.hasConversation())
 			.sort((a, b) => b.panel.lastFocus - a.panel.lastFocus)[0];
 	}
 
@@ -183,28 +187,20 @@ export class UnifiedGui implements vscode.Disposable {
 		const agent: ChatAgent = options?.agent ?? 'codex';
 		const target = options?.target;
 
-		if (options?.nativeId) {
-			const existing = this.findByNativeId(agent, cwd, options.nativeId);
-			if (existing) {
-				if (target === 'sidebar' && !existing.panel.inSidebar) {
-					await this.dock.show(existing.panel);
-				} else {
-					existing.panel.reveal();
-				}
-				return existing;
+		const canReuseBlank = options?.reuseBlank && !options.restored && !options.autoSendText
+			&& !options.initialDraft && !options.initialFiles?.length && !options.initialModel;
+		const existing = options?.nativeId
+			? this.findByNativeId(agent, cwd, options.nativeId)
+			: canReuseBlank ? this.findBlank(cwd, agent) : undefined;
+		if (existing) {
+			if (target === 'sidebar' && !existing.panel.inSidebar) {
+				await this.dock.show(existing.panel);
+			} else if (target === 'editor' && existing.panel.inSidebar) {
+				existing.panel.move();
+			} else {
+				existing.panel.reveal();
 			}
-		}
-
-		if (options?.reuseBlank && !options?.nativeId && !options?.restored && !options?.autoSendText && !options?.initialDraft) {
-			const blank = this.findBlank(cwd);
-			if (blank) {
-				if (target === 'sidebar' && !blank.panel.inSidebar) {
-					await this.dock.show(blank.panel);
-				} else {
-					blank.panel.reveal();
-				}
-				return blank;
-			}
+			return existing;
 		}
 
 		let created!: UnifiedChatSession;
@@ -348,7 +344,6 @@ export class UnifiedChatSession {
 	activeAgent: ChatAgent;
 	private proxy!: ProxySurface;
 	private driver!: ChatDriver;
-	private latestDraft = '';
 	private latestDraftImages: DraftImage[] = [];
 	private pendingAutoSend?: string;
 	private switching = false;
@@ -364,7 +359,6 @@ export class UnifiedChatSession {
 		options?: UnifiedOpenOptions,
 	) {
 		this.activeAgent = initialAgent;
-		this.latestDraft = options?.initialDraft ?? '';
 		this.pendingAutoSend = options?.autoSendText;
 
 		const chat = options?.chat ?? newChatIdentity(cwd, options?.nativeId);
@@ -466,6 +460,10 @@ export class UnifiedChatSession {
 			return value;
 		}
 		const state = record(msg.state) ?? {};
+		// Restored attachments arrive in the initial reset, not in a webview draftImages event.
+		if (msg.reset && Array.isArray(msg.draftImages)) {
+			this.latestDraftImages = msg.draftImages as DraftImage[];
+		}
 		const hasConversation = this.driver.hasConversation();
 		return {
 			...msg,
@@ -486,9 +484,7 @@ export class UnifiedChatSession {
 			return;
 		}
 
-		if (input.type === 'draft' && typeof input.text === 'string') {
-			this.latestDraft = input.text;
-		} else if (input.type === 'draftImages' && Array.isArray(input.images)) {
+		if (input.type === 'draftImages' && Array.isArray(input.images)) {
 			this.latestDraftImages = input.images as DraftImage[];
 		}
 
@@ -546,23 +542,30 @@ export class UnifiedChatSession {
 		try {
 			const hasConversation = this.driver.hasConversation();
 			const snapshot = this.driver.handoffSnapshot();
-			const currentDraft = this.latestDraft || snapshot.draft;
+			const currentDraft = snapshot.draft;
 
 			if (!hasConversation) {
 				// Pre-send: switch directly in place while keeping draft and attachments.
 				const carriedFiles = snapshot.files;
-				const carriedImages = this.latestDraftImages;
+				const carriedImages = targetAgent === 'copilot' ? [] : this.latestDraftImages;
 				const previousProxy = this.proxy;
+				const previousAgent = this.activeAgent;
 				this.activeAgent = targetAgent;
+				try {
+					this.mountDriver(targetAgent, {
+						chat: newChatIdentity(this.cwd),
+						initialDraft: currentDraft,
+						initialFiles: carriedFiles,
+						initialImages: carriedImages,
+					});
+				} catch (error) {
+					this.proxy.detach();
+					this.activeAgent = previousAgent;
+					this.proxy = previousProxy;
+					throw error;
+				}
 				previousProxy.detach();
-
-				const freshChat = newChatIdentity(this.cwd);
-				this.mountDriver(targetAgent, {
-					chat: freshChat,
-					initialDraft: currentDraft,
-					initialFiles: carriedFiles,
-					initialImages: targetAgent === 'copilot' ? undefined : carriedImages,
-				});
+				this.latestDraftImages = carriedImages;
 				this.panel.setPresentation(
 					`${agentDisplayName(targetAgent)} · ${this.branch} #${this.number}`,
 					this.gui.iconFor(targetAgent),

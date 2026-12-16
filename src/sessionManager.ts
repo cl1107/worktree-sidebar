@@ -162,11 +162,19 @@ type CodexCacheState = {
 	expiresAt: number;
 };
 
+type HistoryRequest = {
+	agent: ChatAgent;
+	cwd?: string;
+	controller: AbortController;
+	promise: Promise<unknown>;
+	subscribers: number;
+};
+
 export class SessionHistoryCache {
 	private readonly codexCache = new Map<string, CodexCacheState>();
 	private readonly agyCache = new Map<string, CacheEntry<HistoryEntry[]>>();
 	private copilotCache?: CacheEntry<Map<string, HistoryEntry[]>>;
-	private readonly inflight = new Map<string, Promise<unknown>>();
+	private readonly inflight = new Map<string, HistoryRequest>();
 	private readonly agyLimiter = new ConcurrencyLimiter(AGY_CONCURRENCY_LIMIT);
 
 	constructor(
@@ -180,6 +188,12 @@ export class SessionHistoryCache {
 	}
 
 	invalidate(cwd?: string, agent?: ChatAgent): void {
+		for (const [key, request] of this.inflight) {
+			if (agent && request.agent !== agent) continue;
+			if (cwd && request.cwd && cwd !== request.cwd) continue;
+			this.inflight.delete(key);
+			request.controller.abort();
+		}
 		if (!agent || agent === 'codex') {
 			if (!cwd) {
 				this.codexCache.clear();
@@ -200,18 +214,37 @@ export class SessionHistoryCache {
 		}
 	}
 
-	private coalesce<T>(key: string, loader: () => Promise<T>): Promise<T> {
-		const existing = this.inflight.get(key) as Promise<T> | undefined;
-		if (existing) {
-			return existing;
+	private async coalesce<T>(
+		key: string, agent: ChatAgent, cwd: string | undefined, signal: AbortSignal | undefined,
+		loader: (signal: AbortSignal) => Promise<T>,
+	): Promise<T> {
+		signal?.throwIfAborted();
+		let request = this.inflight.get(key);
+		if (!request) {
+			const controller = new AbortController();
+			const promise = loader(controller.signal).finally(() => {
+				if (this.inflight.get(key)?.controller === controller) this.inflight.delete(key);
+			});
+			request = { agent, cwd, controller, promise, subscribers: 0 };
+			this.inflight.set(key, request);
 		}
-		const promise = loader().finally(() => {
-			if (this.inflight.get(key) === promise) {
-				this.inflight.delete(key);
-			}
+
+		// A quick pick, sidebar and tree can share a request. Only the last
+		// subscriber leaving should cancel the underlying agent query.
+		const shared = request;
+		shared.subscribers++;
+		return new Promise<T>((resolve, reject) => {
+			const onAbort = () => {
+				if (--shared.subscribers === 0 && this.inflight.get(key) === shared) {
+					this.inflight.delete(key);
+					shared.controller.abort();
+				}
+				reject(signal?.reason);
+			};
+			signal?.addEventListener('abort', onAbort, { once: true });
+			(shared.promise as Promise<T>).then(resolve, reject)
+				.finally(() => signal?.removeEventListener('abort', onAbort));
 		});
-		this.inflight.set(key, promise);
-		return promise;
 	}
 
 	async getCodex(cwd: string, search = '', options?: { force?: boolean; loadMore?: boolean; signal?: AbortSignal }): Promise<{ items: HistoryEntry[]; hasMore: boolean }> {
@@ -221,8 +254,9 @@ export class SessionHistoryCache {
 
 		if (options?.loadMore && cached && cached.nextCursor) {
 			const cursor = cached.nextCursor;
-			return this.coalesce(`codex:more:${key}:${cursor}`, async () => {
-				const page = await this.providers.listCodex(cwd, search, cursor, options?.signal);
+			return this.coalesce(`codex:more:${key}:${cursor}`, 'codex', cwd, options?.signal, async signal => {
+				const page = await this.providers.listCodex(cwd, search, cursor, signal);
+				signal.throwIfAborted();
 				const seen = new Set(cached.items.map(item => item.sessionId));
 				const merged = [...cached.items];
 				for (const item of page.items) {
@@ -245,8 +279,9 @@ export class SessionHistoryCache {
 			return { items: cached.items, hasMore: Boolean(cached.nextCursor) };
 		}
 
-		return this.coalesce(`codex:${key}`, async () => {
-			const page = await this.providers.listCodex(cwd, search, undefined, options?.signal);
+		return this.coalesce(`codex:${key}`, 'codex', cwd, options?.signal, async signal => {
+			const page = await this.providers.listCodex(cwd, search, undefined, signal);
+			signal.throwIfAborted();
 			const items = page.items.map(item => ({ ...item, agent: 'codex' as const, cwd: item.cwd ?? cwd }));
 			const next: CodexCacheState = {
 				items,
@@ -264,9 +299,10 @@ export class SessionHistoryCache {
 		if (!options?.force && cached && cached.expiresAt > now) {
 			return cached.value;
 		}
-		return this.coalesce(`agy:${cwd}`, () => this.agyLimiter.run(async () => {
-			options?.signal?.throwIfAborted();
-			const page = await this.providers.listAgy(cwd, options?.signal);
+		return this.coalesce(`agy:${cwd}`, 'agy', cwd, options?.signal, signal => this.agyLimiter.run(async () => {
+			signal.throwIfAborted();
+			const page = await this.providers.listAgy(cwd, signal);
+			signal.throwIfAborted();
 			const items = page.items.map(item => ({ ...item, agent: 'agy' as const, cwd: item.cwd ?? cwd }));
 			this.agyCache.set(cwd, { value: items, expiresAt: this.now() + this.ttlMs });
 			return items;
@@ -283,8 +319,9 @@ export class SessionHistoryCache {
 		if (!options?.force && this.copilotCache && this.copilotCache.expiresAt > now) {
 			return this.copilotCache.value;
 		}
-		return this.coalesce('copilot:all', async () => {
-			const page = await this.providers.listCopilotAll(options?.signal);
+		return this.coalesce('copilot:all', 'copilot', undefined, options?.signal, async signal => {
+			const page = await this.providers.listCopilotAll(signal);
+			signal.throwIfAborted();
 			const grouped = new Map<string, HistoryEntry[]>();
 			for (const item of page.items) {
 				const itemCwd = item.cwd;
@@ -469,7 +506,7 @@ export class SessionManager implements vscode.Disposable {
 					entries.push(...items);
 				}
 			} catch (error) {
-				if (options?.signal?.aborted) {
+				if (options?.signal?.aborted || (error instanceof Error && error.name === 'AbortError')) {
 					return;
 				}
 				const text = message(error);
@@ -523,6 +560,8 @@ export class SessionManager implements vscode.Disposable {
 		if (existing) {
 			if (target === 'sidebar' && !existing.inSidebar) {
 				await this.dock.show(existing);
+			} else if (target === 'editor' && existing.inSidebar) {
+				existing.move();
 			} else {
 				existing.reveal();
 			}
@@ -729,7 +768,7 @@ export class SessionManager implements vscode.Disposable {
 						}
 						addEntries(entries);
 					} catch (error) {
-						if (!signal.aborted && myRevision === revision) {
+						if (!signal.aborted && myRevision === revision && !(error instanceof Error && error.name === 'AbortError')) {
 							failedAgents.set('copilot', message(error));
 							publishIncremental();
 						}
@@ -745,7 +784,7 @@ export class SessionManager implements vscode.Disposable {
 							if (closed || myRevision !== revision) return;
 							addEntries(page.items);
 						} catch (error) {
-							if (!signal.aborted && myRevision === revision) {
+							if (!signal.aborted && myRevision === revision && !(error instanceof Error && error.name === 'AbortError')) {
 								failedAgents.set('codex', message(error));
 								publishIncremental();
 							}
@@ -759,7 +798,7 @@ export class SessionManager implements vscode.Disposable {
 							if (closed || myRevision !== revision) return;
 							addEntries(items);
 						} catch (error) {
-							if (!signal.aborted && myRevision === revision) {
+							if (!signal.aborted && myRevision === revision && !(error instanceof Error && error.name === 'AbortError')) {
 								failedAgents.set('agy', message(error));
 								publishIncremental();
 							}
@@ -851,6 +890,7 @@ export class SessionManager implements vscode.Disposable {
 	}
 
 	dispose(): void {
+		this.historyCache.invalidate();
 		for (const listener of this.listeners.splice(0)) {
 			listener.dispose();
 		}

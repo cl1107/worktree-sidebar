@@ -1,0 +1,172 @@
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const { before, test } = require('node:test');
+
+// Bundle with the real browser conditions. Solid's Node/SSR entry does not batch
+// signal updates or run onSettled like the VS Code webview does.
+let client;
+before(async () => {
+	const { build, normalizePath } = await import('vite');
+	const entry = path.resolve(__dirname, '../webview/store/chatStore.ts');
+	const output = await build({
+		configFile: false,
+		logLevel: 'silent',
+		plugins: [{
+			name: 'test-chat-store',
+			transform(code, id) {
+				if (id === normalizePath(entry)) return code + "\nexport { createRoot, flush } from 'solid-js';";
+			},
+		}],
+		build: {
+			lib: { entry, formats: ['es'] },
+			write: false,
+			minify: false,
+		},
+	});
+	const code = output[0].output[0].code;
+	client = await import('data:text/javascript;base64,' + Buffer.from(code).toString('base64'));
+});
+
+function mount(t) {
+	const posted = [];
+	let saved;
+	const surface = new EventTarget();
+	surface.acquireVsCodeApi = () => ({
+		postMessage: msg => posted.push(msg),
+		getState: () => saved,
+		setState: state => { saved = state; },
+	});
+	global.window = surface;
+	global.document = new EventTarget();
+	const store = client.createRoot(dispose => {
+		t.after(() => {
+			dispose();
+			delete global.window;
+			delete global.document;
+		});
+		const chat = client.createChatStore({ key: 'a', agentId: 'codex', agent: 'Codex', files: true });
+		chat.mountListeners();
+		return chat;
+	});
+	client.flush();
+	assert.equal(posted[0]?.type, 'ready');
+	const receive = data => {
+		surface.dispatchEvent(new MessageEvent('message', { data }));
+		client.flush();
+	};
+	const state = (busy, agentId = 'codex', key = 'a', extra = {}) => receive({
+		type: 'update', chat: { cwd: '/repo', key }, state: { busy, agentId }, ...extra,
+	});
+	return { store, state, receive, saved: () => saved, messages: type => posted.filter(msg => msg.type === type) };
+}
+
+for (const phase of ['ready', 'starting', 'before state']) {
+	test('session home sends exactly once: ' + phase, t => {
+		const { receive, state, messages, store } = mount(t);
+		if (phase !== 'before state') state(phase === 'starting');
+		receive({ type: 'autoSend', text: '请检查当前分支' });
+		assert.equal(messages('send').length, phase === 'ready' ? 1 : 0);
+		if (phase !== 'ready') state(false);
+		state(false);
+		assert.deepEqual(messages('send').map(m => m.text), ['请检查当前分支']);
+		assert.equal(store.promptText(), '');
+	});
+}
+
+test('editing a pending home prompt cancels auto-send and never overwrites the user', t => {
+	const { receive, state, store, messages } = mount(t);
+	state(true);
+	receive({ type: 'autoSend', text: 'original task' });
+	store.updatePromptText('revised task');
+	client.flush();
+	state(false);
+	assert.deepEqual(messages('send'), []);
+	assert.equal(store.promptText(), 'revised task');
+});
+
+test('switched editor serializes agent, chat and draft together, including submitted state', t => {
+	const { state, store, saved } = mount(t);
+	state(false);
+	state(false, 'agy', 'b', { reset: true, draft: 'Keep me' });
+	assert.equal(saved().agent, 'agy');
+	assert.equal(saved().chat.key, 'b');
+	assert.equal(saved().draft, 'Keep me');
+	store.submit(false);
+	assert.equal(saved().agent, 'agy');
+	assert.ok(saved().pending?.id);
+});
+
+test('streaming host updates do not discard the pending draft notification', async t => {
+	const { state, store, messages } = mount(t);
+	state(false);
+	store.updatePromptText('save me');
+	client.flush();
+	state(false);
+	await new Promise(resolve => setTimeout(resolve, 180));
+	assert.deepEqual(messages('draft').map(m => m.text), ['save me']);
+});
+
+test('new input is kept while waiting for a queue acknowledgement', t => {
+	const { receive, state, store, messages, saved } = mount(t);
+	const queue = { state: { busy: true, canQueue: true } };
+	state(true, 'codex', 'a', queue);
+	store.updatePromptText('first');
+	client.flush();
+	store.submit(false);
+	store.updatePromptText('second');
+	client.flush();
+	store.submit(false);
+	store.chooseAgent('agy');
+	assert.equal(messages('send').length, 1);
+	assert.equal(messages('selectAgent').length, 0);
+	receive({ type: 'update', ...queue, sent: messages('send')[0].submission });
+	assert.equal(saved().draft, 'second');
+	assert.equal(saved().pending, undefined);
+	assert.equal(store.canSubmit(), true);
+	store.submit(false);
+	assert.deepEqual(messages('send').map(m => m.text), ['first', 'second']);
+});
+
+test('startup errors cancel auto-send but preserve the editable task', t => {
+	const { receive, state, store, messages } = mount(t);
+	receive({ type: 'autoSend', text: 'task' });
+	state(false, 'codex', 'a', { state: { busy: false, error: 'offline' } });
+	state(false);
+	assert.deepEqual(messages('send'), []);
+	assert.equal(store.promptText(), 'task');
+});
+
+for (const changeSession of [false, true]) {
+	test('image decoding respects ' + (changeSession ? 'session changes' : 'removals'), async t => {
+		const { store, state, messages } = mount(t);
+		const image = { id: 'prev', name: 'prev.png', mimeType: 'image/png', data: 'AQID' };
+		state(false, 'codex', 'a', { draftImages: [image], reset: true });
+		const decoding = Promise.withResolvers();
+		global.FileReader = class extends EventTarget {
+			readAsDataURL() {
+				this.result = 'data:image/png;base64,AQID';
+				this.dispatchEvent(new Event('load'));
+			}
+		};
+		global.Image = class {
+			decode() { return decoding.promise; }
+		};
+		t.after(() => {
+			delete global.FileReader;
+			delete global.Image;
+		});
+		const adding = store.addImageFiles([new File(['img'], 'next.png', { type: 'image/png' })]);
+		client.flush();
+		assert.equal(store.canChooseAgent(), false);
+		store.removeDraftImage('prev');
+		client.flush();
+		if (changeSession) state(false, 'agy', 'b', { reset: true, draftImages: [] });
+		decoding.resolve();
+		await adding;
+		client.flush();
+		const expected = changeSession ? [] : ['next.png'];
+		assert.deepEqual(store.draftImages().map(i => i.name), expected);
+		assert.deepEqual(messages('draftImages').at(-1).images.map(i => i.name), expected);
+		assert.equal(store.canChooseAgent(), true);
+	});
+}

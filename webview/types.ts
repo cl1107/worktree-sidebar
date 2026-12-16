@@ -195,6 +195,7 @@ export type HostMessage =
 	}
 	| {
 		type: 'homeState';
+		taskResult?: 'started' | 'rejected';
 		worktrees: HomeWorktreeOption[];
 		selectedCwd: string;
 		selectedAgent: ChatAgentId;
@@ -246,6 +247,7 @@ export type WebviewMessage =
 	| { type: 'readChatImage'; request: string; source: string };
 
 export type PersistedWebviewState = {
+	agent?: ChatAgentId;
 	draft?: string;
 	chat?: ChatIdentity;
 	pending?: {

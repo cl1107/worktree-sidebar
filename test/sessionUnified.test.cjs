@@ -104,6 +104,7 @@ let sessionTreeMod;
 let handoffMod;
 let agentPanelMod;
 let unifiedGuiMod;
+let copilotGuiMod;
 
 try {
 	Module._load = function (name, ...args) {
@@ -115,6 +116,7 @@ try {
 	handoffMod = require('../out/handoff');
 	agentPanelMod = require('../out/agentPanel');
 	unifiedGuiMod = require('../out/unifiedGui');
+	copilotGuiMod = require('../out/copilotGui');
 } finally {
 	Module._load = load;
 }
@@ -348,6 +350,7 @@ test('UnifiedGui switches in-place before first send, drops stale messages, and 
 				let disposed = false;
 				const chat = options.chat ?? { cwd, key: `key-${agent}-${attachedDrivers.length}` };
 				const driver = {
+					initialImages: options.initialImages,
 					agent,
 					proxy,
 					chat,
@@ -403,6 +406,8 @@ test('UnifiedGui switches in-place before first send, drops stale messages, and 
 
 	// 2. Switch from Codex to Antigravity BEFORE sending -> in-place switch, preserves draft, drops stale messages
 	const oldCodexDriver = attachedDrivers[0];
+	const recoveredImages = [{ id: 'img', name: 'picture.png', mimeType: 'image/png', data: 'AAAA' }];
+	await oldCodexDriver.proxy.webview.postMessage({ type: 'update', reset: true, draftImages: recoveredImages });
 	panel1.webview.emit({ type: 'selectAgent', agent: 'agy' });
 	await new Promise(resolve => setImmediate(resolve));
 
@@ -411,6 +416,9 @@ test('UnifiedGui switches in-place before first send, drops stale messages, and 
 	assert.equal(session.activeAgent, 'agy');
 	const agyDriver = attachedDrivers[1];
 	assert.equal(agyDriver.draft, 'Draft before switch');
+	assert.deepEqual(agyDriver.initialImages, recoveredImages);
+	assert.equal(panel1.webview.posted.filter(msg => msg.type === 'update').at(-1).state.agentId, 'agy');
+	assert.equal(session.panel.serialize().agent, 'agy');
 	assert.match(panel1.title, /^Antigravity · main/);
 
 	// Delayed message from detached Codex proxy must be ignored
@@ -445,4 +453,124 @@ test('UnifiedGui switches in-place before first send, drops stale messages, and 
 	await unlink(match[1].trim()).catch(() => {});
 
 	unified.dispose();
+});
+
+test('history subscribers cancel independently and stale queries cannot refill an invalidated cache', async () => {
+	const calls = [];
+	const cache = new sessionManagerMod.SessionHistoryCache({
+		listAgy: (cwd, signal) => new Promise(resolve => {
+			calls.push({ signal, reply: label => resolve({ items: [{ sessionId: 'a', label, cwd }] }) });
+		}),
+	});
+	const a = new AbortController();
+	const b = new AbortController();
+	const first = cache.getAgy('/wt', { signal: a.signal }).catch(error => error);
+	const second = cache.getAgy('/wt', { signal: b.signal });
+	assert.equal(calls.length, 1);
+	a.abort();
+	assert.equal(calls[0].signal.aborted, false, 'keep a shared request alive for the other subscriber');
+	calls[0].reply('original');
+	assert.equal((await first).name, 'AbortError');
+	assert.equal((await second)[0].label, 'original');
+
+	const old = cache.getAgy('/wt', { force: true }).catch(error => error);
+	cache.invalidate('/wt', 'agy');
+	const fresh = cache.getAgy('/wt');
+	assert.equal(calls.length, 3);
+	calls[2].reply('updated');
+	assert.equal((await fresh)[0].label, 'updated');
+	calls[1].reply('stale');
+	await old;
+	assert.equal((await cache.getAgy('/wt'))[0].label, 'updated');
+
+	const c = new AbortController();
+	const canceled = cache.getAgy('/other', { signal: c.signal }).catch(error => error);
+	c.abort();
+	const retry = cache.getAgy('/other');
+	assert.equal(calls[3].signal.aborted, true);
+	calls[4].reply('retry');
+	calls[3].reply('stale');
+	assert.equal((await canceled).name, 'AbortError');
+	assert.equal((await retry)[0].label, 'retry');
+});
+
+test('unified reuse respects the requested agent, editor target and initial attachments', async () => {
+	const dock = new agentPanelMod.AgentDock(createContext());
+	const backend = {
+		attachSurface(proxy, cwd, branch, ...rest) {
+			const options = rest.at(-1);
+			const chat = options.chat;
+			proxy.updateSession(undefined, false, { nativeId: chat.nativeId, isBlank: !chat.nativeId });
+			return { chat, nativeId: () => chat.nativeId, hasConversation: () => !!chat.nativeId };
+		},
+	};
+	const gui = new unifiedGuiMod.UnifiedGui({ toString: () => 'ext' }, dock, backend, backend, backend,
+		agent => agent, async () => {}, () => {}, { error: assert.fail });
+	const codex = await gui.open('/wt', 'main', { agent: 'codex', reuseBlank: true });
+	const agy = await gui.open('/wt', 'main', { agent: 'agy', reuseBlank: true });
+	assert.notEqual(agy, codex);
+	assert.equal(agy.activeAgent, 'agy');
+	assert.equal(await gui.open('/wt', 'main', { agent: 'codex', reuseBlank: true }), codex);
+	const prefilled = await gui.open('/wt', 'main', { agent: 'agy', reuseBlank: true, initialFiles: ['file.md'] });
+	assert.notEqual(prefilled, agy);
+	const saved = { agent: 'agy', chat: { cwd: '/wt', key: '01234567-89ab-cdef-0123-456789abcdef', nativeId: 'abc' } };
+	const surface = createFakePanel(unifiedGuiMod.unifiedWebviewType, 'Agy');
+	gui.restore(surface, saved.agent, saved.chat, 'main');
+	const restored = gui.findByNativeId('agy', '/wt', 'abc');
+	assert.deepEqual(agentPanelMod.readDockedSessionState(restored.panel.serialize()), saved);
+	let moved = 0;
+	Object.defineProperty(restored.panel, 'inSidebar', { get: () => true });
+	restored.panel.move = () => moved++;
+	assert.equal(await gui.open('/wt', 'main', { agent: 'agy', nativeId: 'abc', target: 'editor' }), restored);
+	assert.equal(moved, 1);
+	const manager = new sessionManagerMod.SessionManager({}, dock, {}, {}, { worktrees: () => [] }, {});
+	await manager.resumeHistory('agy', '/wt', 'abc', 'editor');
+	assert.equal(moved, 2);
+	manager.dispose();
+	gui.dispose();
+});
+
+test('a real Copilot backend can receive a handoff draft before its webview is ready', async () => {
+	const dock = new agentPanelMod.AgentDock(createContext());
+	const extension = { toString: () => 'ext' };
+	const copilot = new copilotGuiMod.CopilotGui(extension, dock, () => {}, { error: assert.fail }, createContext().workspaceState, () => undefined);
+	const gui = new unifiedGuiMod.UnifiedGui(extension, dock, {}, {}, copilot, agent => agent, async () => {}, () => {}, { error: assert.fail });
+	const session = await gui.open('/wt', 'main', {
+		agent: 'copilot', initialDraft: '/handoff sample', initialFiles: ['note.md'],
+	});
+	assert.equal(session.activeAgent, 'copilot');
+	assert.equal(session.panel.agentId, 'copilot');
+	assert.equal(session.hasConversation(), false);
+	assert.equal(session.panel.webview.posted.length, 0, 'the new driver must wait for ready before publishing');
+	copilot.dispose();
+	assert.equal(session.closed, true);
+	gui.dispose();
+});
+
+test('failed backend attachment keeps the original agent and draft operational', async () => {
+	const dock = new agentPanelMod.AgentDock(createContext());
+	const captured = [];
+	const codex = {
+		attachSurface(proxy, cwd, branch, executable, options) {
+			proxy.onMessage(message => captured.push(message));
+			proxy.onDidDispose(() => captured.push('disposed'));
+			return {
+				chat: options.chat, hasConversation: () => false,
+				handoffSnapshot: () => ({ draft: 'unsent', files: [], messages: [] }),
+			};
+		},
+	};
+	const agy = { attachSurface() { throw new Error('unavailable'); } };
+	const gui = new unifiedGuiMod.UnifiedGui({ toString: () => 'ext' }, dock, codex, agy, {},
+		agent => agent, async () => {}, () => {}, { error: () => {} });
+	const session = await gui.open('/wt', 'main', { agent: 'codex' });
+	const previous = session.panel.serialize();
+	session.panel.webview.emit({ type: 'selectAgent', agent: 'agy' });
+	await new Promise(resolve => setImmediate(resolve));
+	assert.equal(session.activeAgent, 'codex');
+	assert.deepEqual(session.panel.serialize(), previous);
+	session.panel.webview.emit({ type: 'draft', text: 'still editable' });
+	assert.deepEqual(captured, [{ type: 'draft', text: 'still editable' }]);
+	gui.dispose();
+	assert.equal(captured.at(-1), 'disposed');
 });

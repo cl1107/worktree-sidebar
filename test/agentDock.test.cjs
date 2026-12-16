@@ -316,3 +316,40 @@ test('history timestamps use local calendar fields with seconds and a 24-hour cl
 	assert.equal(historyTime(new Date(2026, 0, 2, 17, 4, 5).getTime()), '2026-01-02 17:04:05');
 	assert.equal(historyTime(new Date(2026, 9, 10, 0, 0, 0).getTime()), '2026-10-10 00:00:00');
 });
+
+
+test('restored editor restores webview options and switching to Copilot clears the prior icon', () => {
+	const editor = createFakePanel('unified', 'Restored');
+	editor.iconPath = 'codex';
+	const options = { enableScripts: true, localResourceRoots: ['media'] };
+	const panel = new AgentPanel('/repo', 'unified', 'Codex', options, editor);
+	assert.deepEqual(editor.webview.options, options);
+	panel.iconPath = 'codex';
+	panel.setPresentation('Copilot', undefined);
+	assert.equal(editor.iconPath, undefined);
+	assert.equal(panel.sessionIcon, undefined);
+});
+
+test('home refreshes are not launch acknowledgements, failed launches return a retryable error', async () => {
+	const dock = new AgentDock(createContext());
+	let rejectLaunch;
+	dock.setLauncher({
+		restore: async () => false,
+		worktrees: () => [{ cwd: '/repo', label: 'master' }],
+		agents: () => [{ id: 'codex', label: 'Codex' }],
+		startTask: () => new Promise((_, reject) => { rejectLaunch = reject; }),
+	});
+	const view = createFakeView();
+	dock.resolveWebviewView(view);
+	await new Promise(resolve => setImmediate(resolve));
+	view.webview.emit({ type: 'ready' });
+	view.webview.emit({ type: 'startTask', cwd: '/repo', agent: 'codex', text: 'Review today’s changes' });
+	dock.refreshLauncher();
+	assert.equal(view.webview.posted.at(-1).taskResult, undefined);
+	rejectLaunch(new Error('Worktree unavailable'));
+	await new Promise(resolve => setImmediate(resolve));
+	assert.equal(view.webview.posted.at(-1).taskResult, 'rejected');
+	assert.equal(view.webview.posted.at(-1).error, 'Worktree unavailable');
+	dock.refreshLauncher();
+	assert.equal(view.webview.posted.at(-1).taskResult, undefined);
+});

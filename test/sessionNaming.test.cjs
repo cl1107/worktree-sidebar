@@ -76,6 +76,31 @@ const noopLog = {
 	debug() {},
 };
 
+test('cancelled naming does not send conversation data to a custom or VS Code model', async () => {
+	const controller = new AbortController();
+	controller.abort(new Error('Test cancelled'));
+	let requests = 0;
+	await assert.rejects(naming.callOpenAiCompatible({
+		baseUrl: 'https://example.invalid/v1', model: 'local-fixture', system: '', user: 'draft',
+		signal: controller.signal,
+		fetchImpl: async () => { requests++; throw new Error('Unexpected request'); },
+	}), /Test cancelled/);
+	assert.equal(requests, 0);
+
+	const discovery = vscode.lm.selectChatModels;
+	const duringDiscovery = new AbortController();
+	vscode.lm.selectChatModels = async () => {
+		duringDiscovery.abort(new Error('Discovery cancelled'));
+		return [{ family: 'fixture', sendRequest() { requests++; } }];
+	};
+	try {
+		await assert.rejects(naming.callVscodeLm({ system: '', user: 'draft', signal: duringDiscovery.signal }), /Discovery cancelled/);
+		assert.equal(requests, 0);
+	} finally {
+		vscode.lm.selectChatModels = discovery;
+	}
+});
+
 test('sanitizeSessionTitle strips CleanShot links, file:// paths, system tags, and code fences', () => {
 	assert.equal(
 		naming.sanitizeSessionTitle('[CleanShot 2026-12-16 at 14.30.12.png](file:///Users/cl/Desktop/CleanShot.png)'),

@@ -341,7 +341,7 @@ class CopilotSession {
 				}
 			}
 		}
-		this.publish(true);
+		// The initial reset is sent on ready, after the unified driver has been attached.
 	}
 
 	addFiles(files: readonly string[]): void {

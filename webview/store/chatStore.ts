@@ -134,7 +134,7 @@ export function createChatStore(boot: BootConfig) {
 
 	const [openMenu, setOpenMenu] = createSignal<'agent' | 'model' | 'effort' | null>(null);
 	const [switchingAgent, setSwitchingAgent] = createSignal(false);
-	const [pendingAutoSend, setPendingAutoSend] = createSignal<string | undefined>(undefined);
+	let pendingAutoSend: string | undefined;
 	const [optimisticModel, setOptimisticModel] = createSignal<{ value: string; label: string } | null>(null);
 	const [optimisticEffort, setOptimisticEffort] = createSignal<{ value: string; label: string } | null>(null);
 	const [disabledApprovals, setDisabledApprovals] = createSignal<Record<string, boolean>>({});
@@ -156,6 +156,8 @@ export function createChatStore(boot: BootConfig) {
 	let onResetScroll: (() => void) | undefined;
 
 	let chatIdentity: ChatIdentity | undefined = saved?.chat;
+	let persistedAgent = boot.agentId;
+	let disposed = false;
 	let receivedDraft = false;
 	let draftTimer: ReturnType<typeof setTimeout> | undefined;
 	let lastPersistedDraft = saved?.draft ?? '';
@@ -165,19 +167,24 @@ export function createChatStore(boot: BootConfig) {
 		vscode.postMessage(msg);
 	}
 
-	function flushDraftPersist(report: boolean, text = promptText()): void {
-		if (draftTimer !== undefined) {
-			clearTimeout(draftTimer);
-			draftTimer = undefined;
-		}
-		const pending = pendingSubmission();
+	// Saving the editor snapshot must not cancel the debounced draft message to the host.
+	function saveWebviewState(text: string, pending: PendingSubmission | undefined): void {
 		vscode.setState({
+			agent: persistedAgent,
 			draft: text,
 			chat: chatIdentity,
 			pending: pending
 				? { id: pending.id, revised: pending.revised, images: pending.images.map(image => image.id) }
 				: undefined,
 		});
+	}
+
+	function flushDraftPersist(report: boolean, text = promptText()): void {
+		if (draftTimer !== undefined) {
+			clearTimeout(draftTimer);
+			draftTimer = undefined;
+		}
+		saveWebviewState(text, pendingSubmission());
 		if (report && text !== lastPersistedDraft) {
 			lastPersistedDraft = text;
 			postMessage({ type: 'draft', text });
@@ -192,6 +199,7 @@ export function createChatStore(boot: BootConfig) {
 	}
 
 	function updatePromptText(next: string, report = true): void {
+		pendingAutoSend = undefined;
 		const pending = pendingSubmission();
 		if (pending && !pending.revised) {
 			setPendingSubmission({ ...pending, revised: true });
@@ -201,7 +209,7 @@ export function createChatStore(boot: BootConfig) {
 			scheduleDraftPersist(true);
 		} else {
 			lastPersistedDraft = next;
-			flushDraftPersist(false);
+			flushDraftPersist(false, next);
 		}
 	}
 
@@ -251,7 +259,7 @@ export function createChatStore(boot: BootConfig) {
 	});
 
 	const isActionInProgress = createMemo(
-		() => loadingHistory() || loadingOlder() || choosingPermission() || completionPending(),
+		() => switchingAgent() || loadingHistory() || loadingOlder() || choosingPermission() || completionPending(),
 	);
 
 	const isComposeBlocked = createMemo(() => {
@@ -274,7 +282,7 @@ export function createChatStore(boot: BootConfig) {
 			return false;
 		}
 		const pending = pendingSubmission();
-		if (pending?.mode === 'send' || pending?.mode === 'steer') {
+		if (pending) {
 			return false;
 		}
 		if (state.busy && !state.canQueue) {
@@ -289,7 +297,7 @@ export function createChatStore(boot: BootConfig) {
 		const state = store.serverState;
 		const pending = pendingSubmission();
 		const available = state?.canImages !== false;
-		const enabled = Boolean(state && pending?.mode !== 'send' && (!state.busy || state.canQueue));
+		const enabled = Boolean(state && !switchingAgent() && !pending && (!state.busy || state.canQueue));
 		return { available, enabled };
 	});
 
@@ -311,7 +319,8 @@ export function createChatStore(boot: BootConfig) {
 	const hasConversation = createMemo(() => Boolean(
 		store.serverState?.hasConversation || hasAnyEntries() || pendingSubmission() || store.queue.length > 0,
 	));
-	const canDropFiles = createMemo(() => store.serverState?.canDropFiles ?? boot.files);
+	const canDropFiles = createMemo(() => !switchingAgent() && (store.serverState?.canDropFiles ?? boot.files));
+	const canChooseAgent = createMemo(() => !switchingAgent() && !readingImages() && !pendingSubmission());
 
 	// Manage shared 1s elapsed timer cleanly without polling when idle or hidden.
 	function syncElapsedTimer(active: boolean): void {
@@ -491,7 +500,21 @@ export function createChatStore(boot: BootConfig) {
 		}
 		setPendingSubmission(undefined);
 		setDanglingOptimisticEntry(undefined);
-		scheduleDraftPersist(false);
+		scheduleDraftPersist(true);
+	}
+
+	function tryAutoSend(): void {
+		if (!pendingAutoSend) return;
+		// Solid 2 batches writes. Commit this one-off prompt and readiness update before
+		// checking canSubmit(), without forcing synchronous renders during streaming.
+		flush();
+		const state = store.serverState;
+		if (!state || (state.busy && !state.error)) return;
+		const text = pendingAutoSend;
+		pendingAutoSend = undefined;
+		if (!state.error && promptText() === text && !draftImages().length && !store.attachments.length) {
+			submit(false);
+		}
 	}
 
 	function receiveHostMessage(update: HostMessage): void {
@@ -526,13 +549,11 @@ export function createChatStore(boot: BootConfig) {
 			return;
 		}
 		if (update.type === 'autoSend') {
+			if (promptText() || pendingSubmission() || switchingAgent() || readingImages()) return;
+			pendingAutoSend = update.text;
 			setPromptText(update.text);
-			lastPersistedDraft = update.text;
-			setPendingAutoSend(update.text);
-			if (store.serverState && !store.serverState.busy && !store.serverState.error) {
-				setPendingAutoSend(undefined);
-				submit(false);
-			}
+			flushDraftPersist(true, update.text);
+			tryAutoSend();
 			return;
 		}
 		if (update.type === 'sendRejected') {
@@ -552,11 +573,15 @@ export function createChatStore(boot: BootConfig) {
 		if (update.chat) {
 			const identityChanged = Boolean(chatIdentity && chatIdentity.key !== update.chat.key);
 			chatIdentity = update.chat;
+			persistedAgent = update.state?.agentId ?? persistedAgent;
+			let nextDraft = promptText();
+			if (identityChanged) pendingAutoSend = undefined;
 			if (!receivedDraft || (identityChanged && update.reset)) {
 				const currentPending = pendingSubmission();
 				if (typeof update.draft === 'string' && (!promptText() || currentPending || identityChanged)) {
-					setPromptText(update.draft);
-					lastPersistedDraft = update.draft;
+					nextDraft = update.draft;
+					setPromptText(nextDraft);
+					lastPersistedDraft = nextDraft;
 				}
 				if (update.draftImages !== undefined) {
 					setDraftImages(restoreValidImages(update.draftImages));
@@ -566,7 +591,7 @@ export function createChatStore(boot: BootConfig) {
 				}
 			}
 			receivedDraft = true;
-			flushDraftPersist(false);
+			saveWebviewState(nextDraft, update.reset ? undefined : pendingSubmission());
 		}
 
 		const hasOlderRows = Boolean(update.older?.length);
@@ -768,9 +793,9 @@ export function createChatStore(boot: BootConfig) {
 				if (pending.optimisticEntryId && pending.optimisticTurnId && !replacedOptimistic) {
 					setDanglingOptimisticEntry({ turnId: pending.optimisticTurnId, entryId: pending.optimisticEntryId });
 				}
+				saveWebviewState(pending.revised ? promptText() : '', undefined);
 				setPendingSubmission(undefined);
 				pending = undefined;
-				flushDraftPersist(false);
 			}
 
 			if (update.state) {
@@ -814,18 +839,7 @@ export function createChatStore(boot: BootConfig) {
 
 		syncElapsedTimer(Boolean(update.activeTurn || (pending?.mode === 'send' && pending.optimisticTurnId)));
 
-		const queuedAutoSend = pendingAutoSend();
-		if (queuedAutoSend && update.state) {
-			if (update.state.error) {
-				setPendingAutoSend(undefined);
-			} else if (!update.state.busy) {
-				setPendingAutoSend(undefined);
-				if (promptText() !== queuedAutoSend) {
-					setPromptText(queuedAutoSend);
-				}
-				submit(false);
-			}
-		}
+		if (update.state && pendingAutoSend) tryAutoSend();
 	}
 
 	function submit(steering: boolean): void {
@@ -846,6 +860,7 @@ export function createChatStore(boot: BootConfig) {
 		onCloseCompletion?.();
 		flushDraftPersist(false);
 
+		pendingAutoSend = undefined;
 		const id = crypto.randomUUID();
 		const startedAt = Date.now();
 		const files = [...store.attachments];
@@ -943,11 +958,7 @@ export function createChatStore(boot: BootConfig) {
 		}
 		onFocusPrompt?.();
 
-		vscode.setState({
-			draft: '',
-			chat: chatIdentity,
-			pending: { id, revised: false, images: images.map(image => image.id) },
-		});
+		saveWebviewState('', nextPending);
 		postMessage({ type: 'send', text, submission: id, steer: steering, images });
 	}
 
@@ -1007,9 +1018,10 @@ export function createChatStore(boot: BootConfig) {
 	function chooseAgent(agent: ChatAgentId): void {
 		setOpenMenu(null);
 		onFocusPrompt?.();
-		if (agent === activeAgentId() || switchingAgent()) {
+		if (agent === activeAgentId() || !canChooseAgent()) {
 			return;
 		}
+		pendingAutoSend = undefined;
 		flushDraftPersist(true);
 		setSwitchingAgent(true);
 		postMessage({ type: 'selectAgent', agent });
@@ -1062,10 +1074,11 @@ export function createChatStore(boot: BootConfig) {
 		if (!files.length || !availability.available || !availability.enabled || readingImages()) {
 			return;
 		}
+		pendingAutoSend = undefined;
 		setReadingImages(true);
+		const key = chatIdentity?.key;
 		let problem = '';
-		let attached = false;
-		const nextImages = [...draftImages()];
+		const added: DraftImage[] = [];
 		try {
 			for (const file of files) {
 				const mimeType = supportedImageMime(file);
@@ -1088,18 +1101,23 @@ export function createChatStore(boot: BootConfig) {
 					const preview = new Image();
 					preview.src = imageDataUrl(image);
 					await preview.decode();
-					nextImages.push(image);
-					attached = true;
+					added.push(image);
 				} catch {
 					problem = `Could not read image ${name}.`;
 				}
 			}
 		} finally {
-			setReadingImages(false);
-			setImageError(problem);
-			if (attached) {
-				setDraftImages(nextImages);
-				postMessage({ type: 'draftImages', images: nextImages });
+			if (!disposed) {
+				setReadingImages(false);
+				if (key === chatIdentity?.key && canAttachImages().available) {
+					setImageError(problem);
+					if (added.length) {
+						// The user may have removed earlier attachments while these decoded.
+						const nextImages = [...draftImages(), ...added];
+						setDraftImages(nextImages);
+						postMessage({ type: 'draftImages', images: nextImages });
+					}
+				}
 			}
 		}
 	}
@@ -1146,6 +1164,7 @@ export function createChatStore(boot: BootConfig) {
 			postMessage({ type: 'ready' });
 
 			return () => {
+				disposed = true;
 				window.removeEventListener('message', handleMessage);
 				document.removeEventListener('visibilitychange', handleVisibility);
 				window.removeEventListener('pagehide', handlePageHide);
@@ -1185,6 +1204,7 @@ export function createChatStore(boot: BootConfig) {
 		availableAgents,
 		hasConversation,
 		canDropFiles,
+		canChooseAgent,
 		displayedModel,
 		displayedEffort,
 		pickerState,

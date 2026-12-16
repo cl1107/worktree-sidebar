@@ -1079,6 +1079,7 @@ button.attachment-remove {
 /* Composer Bottom Toolbar */
 #actions {
 	display: flex;
+	flex-wrap: wrap;
 	align-items: center;
 	justify-content: space-between;
 	gap: 6px;
@@ -1088,6 +1089,7 @@ button.attachment-remove {
 
 .composer-tools {
 	display: flex;
+	flex: none;
 	align-items: center;
 	flex-wrap: nowrap;
 	gap: 2px;
@@ -1096,6 +1098,8 @@ button.attachment-remove {
 
 .composer-right {
 	display: flex;
+	max-width: 100%;
+	flex-wrap: wrap;
 	align-items: center;
 	justify-content: flex-end;
 	gap: 6px;
@@ -1187,7 +1191,7 @@ button.attachment-remove {
 	right: 0;
 	bottom: calc(100% + 8px);
 	width: max-content;
-	min-width: 248px;
+	min-width: min(248px, calc(100vw - 24px));
 	max-width: min(340px, calc(100vw - 24px));
 	padding: 5px;
 	border: 1px solid var(--border-default);
@@ -1206,7 +1210,7 @@ button.attachment-remove {
 }
 
 .picker-menu-compact {
-	min-width: 196px;
+	min-width: min(196px, calc(100vw - 24px));
 	max-width: min(260px, calc(100vw - 24px));
 }
 
@@ -1289,10 +1293,10 @@ button.attachment-remove {
 	line-height: 1.35;
 }
 
-.picker-option:hover,
+.picker-option:hover:not(:disabled),
 .picker-option[data-highlighted="true"] {
-	background: var(--surface-hover);
-	color: var(--fg);
+	background: var(--vscode-menu-selectionBackground, var(--surface-hover));
+	color: var(--vscode-menu-selectionForeground, var(--fg));
 }
 
 .picker-option:active {
@@ -1328,8 +1332,8 @@ button.attachment-remove {
 	font-weight: 500;
 }
 
-.picker-option[aria-selected="true"] .picker-option-title {
-	color: var(--fg);
+.picker-option:is(:hover, [data-highlighted="true"]) :is(.picker-option-desc, .picker-check-slot, .agent-brand-icon) {
+	color: inherit;
 }
 
 .picker-option-desc {
@@ -1503,9 +1507,6 @@ button.attachment-remove {
 }
 
 @media (max-width: 380px) {
-	#actions {
-		flex-wrap: wrap;
-	}
 	.picker-label {
 		max-width: 6.5rem;
 	}
@@ -1768,8 +1769,26 @@ button.chat-image-thumbnail:hover:not(:disabled) {
 
 /* Agent brand icons & AgentPicker */
 .agent-brand-icon {
-	flex: none;
+	display: inline-flex;
 }
+
+.agent-brand-icon svg {
+	width: 100%;
+	height: 100%;
+}
+
+.agent-brand-icon:is([data-agent="codex"], [data-agent="agy"], [data-agent="freehand"]) {
+	background: currentColor;
+	mask: var(--brand-mask) center / contain no-repeat;
+}
+
+.agent-brand-icon:is([data-agent="codex"], [data-agent="agy"], [data-agent="freehand"]) svg {
+	display: none;
+}
+
+.agent-brand-icon[data-agent="codex"] { --brand-mask: url('../../assets/icons/dark/codex.svg?inline'); }
+.agent-brand-icon[data-agent="agy"] { --brand-mask: url('../../assets/icons/dark/antigravity.svg?inline'); }
+.agent-brand-icon[data-agent="freehand"] { --brand-mask: url('../../assets/icons/dark/freehand.svg?inline'); }
 .agent-brand-icon[data-agent="codex"] { color: var(--vscode-charts-blue, var(--accent)); }
 .agent-brand-icon[data-agent="agy"] { color: var(--vscode-charts-purple, var(--accent)); }
 .agent-brand-icon[data-agent="copilot"] { color: var(--vscode-charts-orange, var(--accent)); }
@@ -1787,6 +1806,8 @@ button.chat-image-thumbnail:hover:not(:disabled) {
 /* Right Sidebar Panel Home (SessionHome) */
 body[data-mode="home"] {
 	display: block;
+	font-size: var(--vscode-font-size, 13px);
+	--fg: var(--vscode-sideBar-foreground, var(--vscode-editor-foreground));
 	overflow-y: auto;
 	background: var(--vscode-sideBar-background, var(--bg));
 }
@@ -1800,8 +1821,8 @@ body[data-mode="home"] #app {
 .home-shell {
 	display: flex;
 	flex-direction: column;
-	gap: 16px;
-	padding: 12px 14px 16px;
+	gap: 12px;
+	padding: 10px clamp(8px, 3vw, 14px) 12px;
 	min-height: 100vh;
 }
 
@@ -1819,8 +1840,9 @@ body[data-mode="home"] #app {
 
 .home-worktree-picker select {
 	appearance: none;
+	min-width: 0;
 	width: 100%;
-	padding: 7px 28px 7px 32px;
+	padding: 5px 28px 5px 32px;
 	border: 1px solid var(--border-default);
 	border-radius: var(--radius-sm);
 	background: var(--vscode-dropdown-background, var(--surface));
@@ -1829,6 +1851,11 @@ body[data-mode="home"] #app {
 	font-weight: 500;
 	cursor: pointer;
 	text-overflow: ellipsis;
+}
+
+.home-worktree-picker select:focus-visible {
+	outline: 1px solid var(--focus-ring);
+	outline-offset: 1px;
 }
 
 .home-worktree-picker select:hover {
@@ -1872,6 +1899,7 @@ body[data-mode="home"] #app {
 
 .home-composer {
 	display: flex;
+	margin: 0;
 	flex-direction: column;
 	gap: 6px;
 	padding: 10px 10px 8px;
@@ -1904,6 +1932,7 @@ body[data-mode="home"] #app {
 }
 
 .home-composer-bar {
+	position: relative;
 	display: flex;
 	align-items: center;
 	justify-content: space-between;
@@ -1911,17 +1940,35 @@ body[data-mode="home"] #app {
 	padding-top: 4px;
 }
 
-.home-pickers {
-	flex-wrap: wrap;
-	min-width: 0;
+/* Anchor every menu to the available row instead of a narrow, offset trigger. */
+.home-pickers .picker {
+	position: static;
+}
+
+.home-pickers .picker-trigger {
+	padding: 0 6px;
+	gap: 4px;
+	font-size: 0.92em;
 }
 
 .home-menu-down {
+	width: min(340px, 100%);
+	min-width: 0;
+	max-width: 100%;
 	bottom: auto;
 	top: calc(100% + 6px);
 	left: 0;
 	right: auto;
 	transform-origin: top left;
+}
+
+.home-menu-down.picker-menu-compact {
+	width: min(240px, 100%);
+}
+
+.home-pickers .picker:last-child .home-menu-down {
+	left: auto;
+	right: 0;
 }
 
 .home-send-btn {
@@ -1979,6 +2026,9 @@ body[data-mode="home"] #app {
 
 .home-section-toggle {
 	display: inline-flex;
+	flex: 0 1 auto;
+	min-width: 0;
+	min-height: 24px;
 	align-items: center;
 	gap: 4px;
 	height: 24px;
@@ -1986,8 +2036,9 @@ body[data-mode="home"] #app {
 	color: var(--muted);
 }
 
-.home-section-toggle:hover {
+button.home-section-toggle[aria-expanded="true"]:not(:hover) {
 	color: var(--fg);
+	background: transparent;
 }
 
 .home-section-chevron {
@@ -2007,6 +2058,9 @@ body[data-mode="home"] #app {
 }
 
 .home-section-label {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
 	font-size: 11px;
 	font-weight: 600;
 	text-transform: uppercase;
@@ -2015,16 +2069,16 @@ body[data-mode="home"] #app {
 }
 
 .home-inline-action {
-	gap: 4px;
-	height: 24px;
-	padding: 0 7px;
-	font-size: 12px;
+	width: 24px;
+	min-height: 24px;
+	padding: 0;
+	border-radius: 4px;
 	color: var(--muted);
 }
 
 .home-inline-action .icon {
-	width: 13px;
-	height: 13px;
+	width: 15px;
+	height: 15px;
 }
 
 .home-muted {
@@ -2044,7 +2098,8 @@ body[data-mode="home"] #app {
 	align-items: center;
 	gap: 9px;
 	width: 100%;
-	padding: 7px 8px;
+	padding: 5px 6px;
+	line-height: 1.4;
 	border: 0;
 	border-radius: var(--radius-sm);
 	background: transparent;
@@ -2064,8 +2119,13 @@ body[data-mode="home"] #app {
 	cursor: default;
 }
 
-.home-recent-item[data-state="history"] .home-recent-title {
-	color: color-mix(in srgb, var(--fg) 85%, var(--muted));
+.home-recent-item:focus-visible {
+	outline: 1px solid var(--vscode-list-focusOutline, var(--focus-ring));
+	outline-offset: -1px;
+}
+
+.home-recent-item:active:not(:disabled) {
+	transform: none;
 }
 
 .home-recent-icon {
@@ -2105,8 +2165,15 @@ body[data-mode="home"] #app {
 }
 
 .home-badge {
-	font-size: 11px;
-	line-height: 1;
+	display: inline-flex;
+}
+
+@keyframes home-spin {
+	to { transform: rotate(1turn); }
+}
+
+.home-spin {
+	animation: home-spin 1s linear infinite;
 }
 
 .home-badge-working {
@@ -2114,7 +2181,11 @@ body[data-mode="home"] #app {
 }
 
 .home-badge-unread {
-	color: var(--vscode-textLink-foreground, var(--accent));
+	width: 7px;
+	height: 7px;
+	margin-inline: 3px;
+	border-radius: 50%;
+	background: var(--vscode-textLink-foreground, var(--accent));
 }
 
 .home-badge-warn {
@@ -2142,7 +2213,7 @@ body[data-mode="home"] #app {
 	color: var(--vscode-editorWarning-foreground, var(--muted));
 }
 
-.home-view-all {
+button.home-view-all {
 	align-self: flex-start;
 	gap: 5px;
 	padding: 4px 6px;
@@ -2170,4 +2241,63 @@ body[data-mode="home"] #app {
 
 .home-footer-btn:hover {
 	color: var(--fg);
+}
+
+
+@media (max-width: 560px) {
+	/* Keep submit actions beside tools and give model pickers a full row. */
+	.composer-right {
+		display: contents;
+	}
+	#actions .picker-group {
+		order: 1;
+		flex-basis: 100%;
+	}
+	#actions .picker-trigger {
+		padding-inline: 5px;
+		gap: 3px;
+	}
+}
+
+@media (max-width: 410px) {
+	.picker-agent-trigger .picker-label {
+		display: none;
+	}
+	.picker:has(.picker-agent-trigger) {
+		flex: none;
+	}
+}
+
+@media (max-width: 335px) {
+	#steer span {
+		position: absolute;
+		clip-path: inset(50%);
+	}
+	#steer {
+		padding: 0 6px;
+	}
+	.picker-effort-trigger .picker-label {
+		display: none;
+	}
+	.picker:has(.picker-effort-trigger) {
+		flex: none;
+	}
+}
+
+@media (max-width: 260px) {
+	.home-pickers .picker-trigger {
+		padding-inline: 4px;
+	}
+	.home-pickers .icon-chevron,
+	#actions .icon-chevron {
+		display: none;
+	}
+}
+
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) :is(.home-composer, .home-worktree-picker select, .picker-menu) {
+	border-color: var(--vscode-contrastBorder, var(--fg));
+}
+
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .home-composer:focus-within {
+	border-color: var(--focus-ring);
 }

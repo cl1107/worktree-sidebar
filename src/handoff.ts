@@ -45,7 +45,7 @@ const SECRET_PATTERNS: readonly [RegExp, string][] = [
 	[/\b(AIza[0-9A-Za-z_-]{20,})\b/g, '[REDACTED_API_KEY]'],
 	[/\b(xox[baprs]-[A-Za-z0-9-]{10,})\b/g, '[REDACTED_TOKEN]'],
 	[/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{16,}\b/gi, '$1[REDACTED_TOKEN]'],
-	[/-----BEGIN [A-Z ]+PRIVATE KEY-----[\s\S]*?-----END [A-Z ]+PRIVATE KEY-----/g, '[REDACTED_PRIVATE_KEY]'],
+	[/-----BEGIN ((?:[A-Z0-9]+ )*PRIVATE KEY)-----[\s\S]*?-----END \1-----/g, '[REDACTED_PRIVATE_KEY]'],
 	[/((?:api[_-]?key|secret|token|password|passwd)\s*[:=]\s*['"]?)[^\s'"]{8,}(['"]?)/gi, '$1[REDACTED]$2'],
 ];
 
@@ -98,7 +98,7 @@ export function formatHandoffDocument(ctx: HandoffContext): string {
 		}
 		for (const entry of recent) {
 			const heading = entry.role === 'user' ? '### User' : `### ${entry.label || sourceLabel}`;
-			lines.push(heading, '', redactSecrets(truncate(entry.text, 4000)), '');
+			lines.push(heading, '', truncate(redactSecrets(entry.text), 4000), '');
 		}
 	}
 
@@ -106,7 +106,7 @@ export function formatHandoffDocument(ctx: HandoffContext): string {
 		lines.push('## Recent Tool Activity', '');
 		for (const tool of tools.slice(-15)) {
 			const label = tool.label ? `${tool.label}: ` : '';
-			lines.push(`- ${redactSecrets(truncate(label + tool.text.replace(/\s+/g, ' '), 240))}`);
+			lines.push(`- ${truncate(redactSecrets(label + tool.text).replace(/\s+/g, ' '), 240)}`);
 		}
 		lines.push('');
 	}
@@ -123,13 +123,13 @@ export async function writeHandoffDocument(ctx: HandoffContext): Promise<string>
 	const stamp = new Date().toISOString().replace(/[:.]/g, '-');
 	const fileName = `worktree-handoff-${slug}-${stamp}-${randomUUID().slice(0, 8)}.md`;
 	const filePath = path.join(os.tmpdir(), fileName);
-	await writeFile(filePath, formatHandoffDocument(ctx), { encoding: 'utf8', mode: 0o600 });
+	await writeFile(filePath, formatHandoffDocument(ctx), { encoding: 'utf8', mode: 0o600, flag: 'wx' });
 	return filePath;
 }
 
 export function buildHandoffPrompt(ctx: HandoffContext, handoffFilePath: string): string {
 	const sourceLabel = agentDisplayName(ctx.sourceAgent);
-	const titlePart = ctx.title ? ` "${redactSecrets(truncate(ctx.title, 80))}"` : '';
+	const titlePart = ctx.title ? ` "${truncate(redactSecrets(ctx.title), 80)}"` : '';
 	const parts: string[] = [
 		`/handoff Continue from ${sourceLabel} session${titlePart} on ${ctx.branch}.`,
 		`Read the handoff document at: ${handoffFilePath}`,
@@ -140,10 +140,10 @@ export function buildHandoffPrompt(ctx: HandoffContext, handoffFilePath: string)
 	if (lastUser || lastAssistant) {
 		parts.push('', 'Quick summary:');
 		if (lastUser) {
-			parts.push(`- Last user request: ${redactSecrets(truncate(lastUser.text.replace(/\s+/g, ' '), 240))}`);
+			parts.push(`- Last user request: ${truncate(redactSecrets(lastUser.text).replace(/\s+/g, ' '), 240)}`);
 		}
 		if (lastAssistant) {
-			parts.push(`- Last ${sourceLabel} response: ${redactSecrets(truncate(lastAssistant.text.replace(/\s+/g, ' '), 280))}`);
+			parts.push(`- Last ${sourceLabel} response: ${truncate(redactSecrets(lastAssistant.text).replace(/\s+/g, ' '), 280)}`);
 		}
 	}
 

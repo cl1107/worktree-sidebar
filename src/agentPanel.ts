@@ -147,9 +147,8 @@ export class AgentPanel {
 		if (this.closed) return;
 		this.title = title;
 		this.surface.title = this.chatName || title;
-		if (icon !== undefined) {
-			this.iconPath = icon;
-		}
+		// A provider without a panel icon must not inherit the previous provider's badge.
+		this.iconPath = icon;
 		this.dock?.sessionChanged.fire();
 	}
 
@@ -167,8 +166,8 @@ export class AgentPanel {
 		private readonly dock?: AgentDock,
 	) {
 		this.surface = restored ?? this.editor();
-		if (restored && !('onDidChangeViewState' in restored)) {
-			restored.title = this.title;
+		if (restored) {
+			if (!('onDidChangeViewState' in restored)) restored.title = this.title;
 			restored.webview.options = this.options;
 		}
 		this.bind();
@@ -473,11 +472,12 @@ export class AgentDock implements vscode.WebviewViewProvider {
 		return { worktrees, cwd: next, changed };
 	}
 
-	private postHomeState(worktrees?: SidebarWorktreeOption[]) {
+	private postHomeState(worktrees?: SidebarWorktreeOption[], taskResult?: 'started' | 'rejected') {
 		if (!this.view || this.current || !this.launcher) return;
 		const list = worktrees ?? this.launcher.worktrees(this.activeFile());
 		void this.view.webview.postMessage({
 			type: 'homeState',
+			taskResult,
 			worktrees: list,
 			selectedCwd: this.homeSelectedCwd,
 			selectedAgent: this.homeSelectedAgent,
@@ -648,13 +648,23 @@ export class AgentDock implements vscode.WebviewViewProvider {
 					&& (msg.agent === 'codex' || msg.agent === 'agy' || msg.agent === 'copilot')
 				) {
 					this.homeError = '';
-					await this.launcher.startTask?.(
-						msg.cwd,
-						msg.agent,
-						msg.text,
-						typeof msg.model === 'string' ? msg.model : undefined,
-						typeof msg.effort === 'string' ? msg.effort : undefined,
-					);
+					const listener = this.launcherListener;
+					try {
+						if (!this.launcher.startTask) throw new Error('Starting a task is unavailable.');
+						await this.launcher.startTask(
+							msg.cwd,
+							msg.agent,
+							msg.text,
+							typeof msg.model === 'string' ? msg.model : undefined,
+							typeof msg.effort === 'string' ? msg.effort : undefined,
+						);
+					} catch (error) {
+						if (listener !== this.launcherListener) return;
+						this.homeError = error instanceof Error ? error.message : String(error);
+						this.postHomeState(undefined, 'rejected');
+						return;
+					}
+					if (listener === this.launcherListener) this.postHomeState(undefined, 'started');
 				}
 				return;
 			}

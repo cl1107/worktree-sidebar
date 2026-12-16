@@ -36,7 +36,7 @@ export function AgentPicker(): JSX.Element {
 	const currentLabel = createMemo(() => chat.activeAgentLabel());
 	const hasConversation = createMemo(() => chat.hasConversation());
 	const visible = createMemo(() => options().length > 1);
-	const disabled = createMemo(() => chat.switchingAgent());
+	const disabled = createMemo(() => !chat.canChooseAgent());
 
 	function close(restoreFocus = false): void {
 		const wasOpen = chat.openMenu() === 'agent';

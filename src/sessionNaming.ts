@@ -91,6 +91,7 @@ export async function callOpenAiCompatible(
 		fetchImpl?: FetchLike;
 	},
 ): Promise<string> {
+	options.signal?.throwIfAborted();
 	const endpoint = normalizeChatCompletionsUrl(options.baseUrl);
 	if (!endpoint) {
 		throw new Error('Custom naming model baseUrl is not configured.');
@@ -156,14 +157,17 @@ export async function callVscodeLm(
 		signal?: AbortSignal;
 	},
 ): Promise<{ title: string; modelUsed: string }> {
+	options.signal?.throwIfAborted();
 	const lm = (vscode as unknown as { lm?: typeof vscode.lm }).lm;
 	if (!lm || typeof lm.selectChatModels !== 'function') {
 		throw new Error('VS Code Language Model API (vscode.lm) is unavailable.');
 	}
 	const family = options.preferredFamily?.trim();
 	let models = family ? await lm.selectChatModels({ family }) : [];
+	options.signal?.throwIfAborted();
 	if (!models.length) {
 		models = await lm.selectChatModels();
+		options.signal?.throwIfAborted();
 	}
 	const model = pickPreferredVscodeLmModel(models, family);
 	if (!model) {
@@ -251,6 +255,7 @@ export class SessionNamer {
 		input: SessionNamingInput,
 		options?: { signal?: AbortSignal; allowRuleFallback?: boolean },
 	): Promise<SessionNamingResult> {
+		options?.signal?.throwIfAborted();
 		const settings = this.settings();
 		const allowRule = options?.allowRuleFallback !== false;
 		const { system, user } = buildNamingMessages(input, settings.prompt);
