@@ -776,13 +776,12 @@ class AgySession {
 					this.rejectSubmission(id);
 					break;
 				}
-				const item = { id, text, imageBytes: images.reduce((bytes, image) => bytes + image.data.length, 0),
-					input: { files: [...this.references], images } };
+				const item = { id, text, input: { files: [...this.references], images } };
 				if (this.prompting && !this.stopping) {
 					if (this.queue.add(item)) {
 						this.acceptPrompt(item);
 					} else {
-						this.error = 'The message could not be queued. Remove a queued message or image and try again.';
+						this.error = 'The message could not be queued. Remove a queued message and try again.';
 					}
 					this.flushNow();
 				} else if (!this.approvals.size && !this.stopping) {

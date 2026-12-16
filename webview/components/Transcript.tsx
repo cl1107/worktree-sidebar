@@ -3,9 +3,11 @@ import type { JSX } from '@solidjs/web';
 import { flashCopiedButton } from '../markdown';
 import { useChat } from '../store/chatStore';
 import type { EntryRecord } from '../types';
-import { DATA_IMAGE_URL_RE, MAX_IMAGES } from '../utils';
+import { DATA_IMAGE_URL_RE } from '../utils';
 import { EntryView } from './EntryView';
 import { ActivityGroupView, TurnView } from './TurnView';
+
+const MAX_INLINE_IMAGE_PREVIEWS = 4;
 
 type RenderTopItem =
 	| { kind: 'turn'; id: string }
@@ -181,7 +183,7 @@ export function Transcript(): JSX.Element {
 		}
 
 		const previewBtn = target.closest<HTMLButtonElement>('.chat-image-preview');
-		if (previewBtn && !previewBtn.disabled && pendingInlineImages.size < MAX_IMAGES) {
+		if (previewBtn && !previewBtn.disabled && pendingInlineImages.size < MAX_INLINE_IMAGE_PREVIEWS) {
 			const source = previewBtn.dataset.imageSource;
 			if (!source) {
 				return;

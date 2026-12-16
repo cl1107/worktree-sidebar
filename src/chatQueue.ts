@@ -1,6 +1,6 @@
 import { record } from './stdioRpc';
 
-export type QueuedPrompt<Input> = { id: string; text: string; input: Input; failed?: boolean; imageBytes?: number };
+export type QueuedPrompt<Input> = { id: string; text: string; input: Input; failed?: boolean };
 
 export class ChatQueue<Input> {
 	private readonly items: QueuedPrompt<Input>[] = [];
@@ -21,8 +21,7 @@ export class ChatQueue<Input> {
 	}
 
 	add(item: QueuedPrompt<Input>): boolean {
-		const imageBytes = this.items.reduce((total, existing) => total + (existing.imageBytes ?? 0), item.imageBytes ?? 0);
-		if (this.items.length >= 20 || imageBytes > 24 * 1024 * 1024 || this.items.some(existing => existing.id === item.id)) {
+		if (this.items.length >= 20 || this.items.some(existing => existing.id === item.id)) {
 			return false;
 		}
 		this.items.push(item);

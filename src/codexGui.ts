@@ -862,7 +862,7 @@ class CodexSession {
 					if (this.queue.add(item)) {
 						this.acceptPrompt(item);
 					} else {
-						this.error = 'The message could not be queued. Remove a queued message or image and try again.';
+						this.error = 'The message could not be queued. Remove a queued message and try again.';
 					}
 					this.flushNow();
 				} else if (this.turn && input.steer === true) {
@@ -1153,7 +1153,7 @@ class CodexSession {
 
 	private capturePrompt(text: string, id: string, images: DraftImage[]): CodexPrompt {
 		const words = new Set(text.split(/\s+/));
-		return { id, text, imageBytes: images.reduce((bytes, image) => bytes + image.data.length, 0), input: {
+		return { id, text, input: {
 			files: [...this.attachments.values()], images,
 			skills: [...this.pickedSkills.values()].filter(skill => words.has('$' + skill.name)),
 		} };

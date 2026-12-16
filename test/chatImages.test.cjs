@@ -7,7 +7,6 @@ const {
 	acpImageInput,
 	chatImageDataUrl,
 	codexImageInput,
-	MAX_CHAT_IMAGE_BYTES,
 	parseChatImages,
 	readChatImageDataUrl,
 	readWorktreeChatImage,
@@ -28,11 +27,8 @@ test('validates image payloads before building native model input', () => {
 	assert.equal(readChatImageDataUrl('data:image/svg+xml;base64,PHN2Zz4='), undefined);
 	assert.throws(() => parseChatImages([{ ...png, mimeType: 'image/jpeg' }]), /valid PNG/);
 	assert.throws(() => parseChatImages([{ ...png, data: png.data + '=' }]), /valid PNG/);
-	assert.throws(() => parseChatImages(Array.from({ length: 5 }, () => png)), /up to 4/);
-	const bytes = Buffer.alloc(MAX_CHAT_IMAGE_BYTES);
-	Buffer.from(png.data, 'base64').copy(bytes);
-	const large = { ...png, data: bytes.toString('base64') };
-	assert.throws(() => parseChatImages([large, large, png]), /total 8 MiB/);
+	assert.equal(parseChatImages(Array.from({ length: 5 }, () => png)).length, 5);
+	assert.throws(() => parseChatImages({ ...png }), /Invalid image attachment/);
 });
 
 test('previews image bytes from the current worktree only', async t => {
@@ -45,12 +41,10 @@ test('previews image bytes from the current worktree only', async t => {
 	await writeFile(source, Buffer.from(png.data, 'base64'));
 	await writeFile(outside, Buffer.from(png.data, 'base64'));
 	await writeFile(path.join(worktree, 'text.png'), 'This file is plain text.');
-	await writeFile(path.join(worktree, 'large.png'), Buffer.alloc(MAX_CHAT_IMAGE_BYTES + 1));
 	assert.equal(await readWorktreeChatImage(worktree, 'Screenshot%201.png'), chatImageDataUrl(png));
 	assert.equal(await readWorktreeChatImage(worktree, '../outside.png'), undefined);
 	assert.equal(await readWorktreeChatImage(worktree, 'https://example.com/outside.png'), undefined);
 	assert.equal(await readWorktreeChatImage(worktree, 'text.png'), undefined);
-	assert.equal(await readWorktreeChatImage(worktree, 'large.png'), undefined);
 	if (process.platform !== 'win32') {
 		await symlink(outside, path.join(worktree, 'link.png'));
 		assert.equal(await readWorktreeChatImage(worktree, 'link.png'), undefined);

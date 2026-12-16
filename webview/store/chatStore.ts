@@ -22,10 +22,6 @@ import type {
 } from '../types';
 import {
 	DATA_IMAGE_URL_RE,
-	MAX_IMAGE_BYTES,
-	MAX_IMAGES,
-	MAX_TOTAL_IMAGE_BYTES,
-	base64ByteLength,
 	imageDataUrl,
 	isImageFile,
 	readFileAsBase64,
@@ -1015,22 +1011,13 @@ export function createChatStore(boot: BootConfig) {
 		const nextImages = [...draftImages()];
 		try {
 			for (const file of files) {
-				if (nextImages.length >= MAX_IMAGES) {
-					problem = 'Attach up to 4 images.';
-					break;
-				}
 				const mimeType = supportedImageMime(file);
 				if (!mimeType) {
 					problem = 'Attach a PNG, JPEG, GIF, or WebP image.';
 					continue;
 				}
-				if (!file.size || file.size > MAX_IMAGE_BYTES) {
-					problem = 'Each image must be between 1 byte and 4 MiB.';
-					continue;
-				}
-				const used = nextImages.reduce((total, image) => total + base64ByteLength(image.data), 0);
-				if (used + file.size > MAX_TOTAL_IMAGE_BYTES) {
-					problem = 'Images must total 8 MiB or less.';
+				if (!file.size) {
+					problem = 'Attach a PNG, JPEG, GIF, or WebP image.';
 					continue;
 				}
 				const name = file.name || 'Clipboard image';

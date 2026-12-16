@@ -4,11 +4,6 @@ import * as path from 'node:path';
 import { contains } from './git';
 import { record } from './stdioRpc';
 
-export const MAX_CHAT_IMAGES = 4;
-export const MAX_CHAT_IMAGE_BYTES = 4 * 1024 * 1024;
-export const MAX_CHAT_IMAGES_BYTES = 8 * 1024 * 1024;
-const MAX_BASE64_LENGTH = Math.ceil(MAX_CHAT_IMAGE_BYTES / 3) * 4;
-
 export type ChatImageMime = 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp';
 
 export interface ChatImage {
@@ -34,40 +29,31 @@ function imageMime(bytes: Buffer): ChatImageMime | undefined {
 	return undefined;
 }
 
-function decodeImage(data: string, mimeType: unknown, remaining = MAX_CHAT_IMAGE_BYTES): ChatImage & { size: number } {
-	if (!data.length || data.length > MAX_BASE64_LENGTH) {
-		throw new Error('Each image must be between 1 byte and 4 MiB.');
+function decodeImage(data: string, mimeType: unknown): ChatImage {
+	if (!data.length) {
+		throw new Error('Attach a valid PNG, JPEG, GIF, or WebP image.');
 	}
 	const bytes = Buffer.from(data, 'base64');
-	if (bytes.length > MAX_CHAT_IMAGE_BYTES) {
-		throw new Error('Each image must be 4 MiB or smaller.');
-	}
-	if (bytes.length > remaining) {
-		throw new Error('Images must total 8 MiB or less.');
-	}
 	const detected = imageMime(bytes);
 	if (!detected || detected !== mimeType || bytes.toString('base64') !== data) {
 		throw new Error('Attach a valid PNG, JPEG, GIF, or WebP image.');
 	}
-	return { mimeType: detected, data, size: bytes.length };
+	return { mimeType: detected, data };
 }
 
 export function parseChatImages(value: unknown): ChatImage[] {
 	if (value === undefined) {
 		return [];
 	}
-	if (!Array.isArray(value) || value.length > MAX_CHAT_IMAGES) {
-		throw new Error('Attach up to 4 images.');
+	if (!Array.isArray(value)) {
+		throw new Error('Invalid image attachment.');
 	}
-	let remaining = MAX_CHAT_IMAGES_BYTES;
 	return Array.from(value, item => {
 		const image = record(item);
 		if (typeof image?.data !== 'string') {
 			throw new Error('Invalid image attachment.');
 		}
-		const { mimeType, data, size } = decodeImage(image.data, image.mimeType, remaining);
-		remaining -= size;
-		return { mimeType, data };
+		return decodeImage(image.data, image.mimeType);
 	});
 }
 
@@ -84,7 +70,7 @@ export function acpImageInput(image: ChatImage): { type: 'image'; mimeType: Chat
 }
 
 export function readChatImageDataUrl(value: unknown): string | undefined {
-	if (typeof value !== 'string' || value.length > MAX_BASE64_LENGTH + 32) {
+	if (typeof value !== 'string' || !value.startsWith('data:image/')) {
 		return undefined;
 	}
 	const image = /^data:(image\/(?:png|jpeg|gif|webp));base64,([A-Za-z0-9+/]+={0,2})$/.exec(value);
@@ -120,7 +106,7 @@ export async function readWorktreeChatImage(cwd: string, source: unknown): Promi
 		const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
 		try {
 			const stat = await handle.stat();
-			if (!stat.isFile() || stat.size === 0 || stat.size > MAX_CHAT_IMAGE_BYTES) {
+			if (!stat.isFile() || stat.size === 0) {
 				return undefined;
 			}
 			const bytes = Buffer.alloc(stat.size + 1);

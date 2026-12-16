@@ -1,9 +1,6 @@
 import type { DraftImage, EffortTier, EntryRecord, StatusTone } from './types';
 
 export const RING_CIRCUMFERENCE = 2 * Math.PI * 6;
-export const MAX_IMAGES = 4;
-export const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
-export const MAX_TOTAL_IMAGE_BYTES = 8 * 1024 * 1024;
 
 export const ALLOWED_IMAGE_MIMES = new Set<DraftImage['mimeType']>([
 	'image/png',
@@ -29,10 +26,6 @@ export const DATA_IMAGE_URL_RE = /^data:image\/(?:png|jpeg|gif|webp);base64,/;
 
 export function imageDataUrl(image: Pick<DraftImage, 'mimeType' | 'data'>): string {
 	return `data:${image.mimeType};base64,${image.data}`;
-}
-
-export function base64ByteLength(data: string): number {
-	return (data.length * 3) / 4 - (data.endsWith('==') ? 2 : Number(data.endsWith('=')));
 }
 
 export function supportedImageMime(file: File): DraftImage['mimeType'] | undefined {
@@ -71,11 +64,10 @@ export function readFileAsBase64(file: File): Promise<string> {
 }
 
 export function restoreValidImages(saved: unknown): DraftImage[] {
-	if (!Array.isArray(saved) || saved.length > MAX_IMAGES) {
+	if (!Array.isArray(saved)) {
 		return [];
 	}
 	const images: DraftImage[] = [];
-	let total = 0;
 	for (const candidate of saved) {
 		if (!candidate || typeof candidate !== 'object') {
 			continue;
@@ -87,18 +79,12 @@ export function restoreValidImages(saved: unknown): DraftImage[] {
 			|| !image.mimeType
 			|| !ALLOWED_IMAGE_MIMES.has(image.mimeType)
 			|| typeof image.data !== 'string'
-			|| image.data.length > Math.ceil(MAX_IMAGE_BYTES / 3) * 4
 			|| image.data.length % 4 !== 0
 			|| !/^[A-Za-z0-9+/]+={0,2}$/.test(image.data)
 		) {
 			continue;
 		}
-		const size = base64ByteLength(image.data);
-		if (size > MAX_IMAGE_BYTES || total + size > MAX_TOTAL_IMAGE_BYTES) {
-			continue;
-		}
 		images.push({ id: image.id, name: image.name, mimeType: image.mimeType, data: image.data });
-		total += size;
 	}
 	return images;
 }
