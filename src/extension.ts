@@ -12,7 +12,7 @@ import * as path from 'node:path';
 import { realpath, stat } from 'node:fs/promises';
 import * as vscode from 'vscode';
 import { ChatDiffs, pickChatName } from './chatActions';
-import { ChatDrafts, readChatIdentity } from './chatDrafts';
+import { ChatDrafts, DraftImage, readChatIdentity } from './chatDrafts';
 import { AgyGui } from './agyGui';
 import { CodexGui, useCodexGui } from './codexGui';
 import { FreehandGui, freehandWebviewType, readFreehandPanelState, useFreehandWeb } from './freehandGui';
@@ -818,6 +818,7 @@ export async function activate(context: vscode.ExtensionContext) {
 			reuseBlank?: boolean;
 			initialDraft?: string;
 			initialModel?: { model: string; effort?: string };
+			initialImages?: DraftImage[];
 			autoSendText?: string;
 		},
 	) {
@@ -926,7 +927,7 @@ export async function activate(context: vscode.ExtensionContext) {
 				errors: result.errors,
 			};
 		},
-		async startTask(cwd, agent, text, model, effort) {
+		async startTask(cwd, agent, text, model, effort, images) {
 			const node = tree.activeWorktree(cwd);
 			if (!node || node.location !== cwd) {
 				throw new Error('This worktree is no longer available.');
@@ -936,6 +937,8 @@ export async function activate(context: vscode.ExtensionContext) {
 				target: 'sidebar',
 				reuseBlank: false,
 				initialModel: model ? { model, effort } : undefined,
+				initialDraft: text,
+				initialImages: images,
 				autoSendText: text,
 			});
 		},

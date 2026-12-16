@@ -121,7 +121,10 @@ export function createChatStore(boot: BootConfig) {
 
 	const [promptText, setPromptText] = createSignal(saved?.draft ?? '');
 	const [draftImages, setDraftImages] = createSignal<DraftImage[]>([]);
-	const [imageError, setImageError] = createSignal('');
+	const [imageReadError, setImageError] = createSignal('');
+	const imageError = createMemo(() => draftImages().length && !store.serverState?.preparing && store.serverState?.canImages === false
+		? 'This model does not support images. Choose an image-capable model or remove the attachments to send.'
+		: imageReadError());
 	const [readingImages, setReadingImages] = createSignal(false);
 	const [previewImage, setPreviewImage] = createSignal<PreviewImageState>(null);
 
@@ -134,7 +137,8 @@ export function createChatStore(boot: BootConfig) {
 
 	const [openMenu, setOpenMenu] = createSignal<'agent' | 'model' | 'effort' | null>(null);
 	const [switchingAgent, setSwitchingAgent] = createSignal(false);
-	let pendingAutoSend: string | undefined;
+	let pendingAutoSend: { text: string; images: DraftImage[] } | undefined;
+	let launchAutoSendSeen = false;
 	const [optimisticModel, setOptimisticModel] = createSignal<{ value: string; label: string } | null>(null);
 	const [optimisticEffort, setOptimisticEffort] = createSignal<{ value: string; label: string } | null>(null);
 	const [disabledApprovals, setDisabledApprovals] = createSignal<Record<string, boolean>>({});
@@ -156,6 +160,7 @@ export function createChatStore(boot: BootConfig) {
 	let onResetScroll: (() => void) | undefined;
 
 	let chatIdentity: ChatIdentity | undefined = saved?.chat;
+	let homeDraft = saved?.homeDraft;
 	let persistedAgent = boot.agentId;
 	let disposed = false;
 	let receivedDraft = false;
@@ -170,6 +175,7 @@ export function createChatStore(boot: BootConfig) {
 	// Saving the editor snapshot must not cancel the debounced draft message to the host.
 	function saveWebviewState(text: string, pending: PendingSubmission | undefined): void {
 		vscode.setState({
+			homeDraft,
 			agent: persistedAgent,
 			draft: text,
 			chat: chatIdentity,
@@ -288,6 +294,7 @@ export function createChatStore(boot: BootConfig) {
 		if (state.busy && !state.canQueue) {
 			return false;
 		}
+		if (draftImages().length && (state.preparing || state.canImages === false)) return false;
 		return Boolean(promptText().trim()) || draftImages().length > 0;
 	});
 
@@ -503,16 +510,20 @@ export function createChatStore(boot: BootConfig) {
 		scheduleDraftPersist(true);
 	}
 
+	function sameImages(left: readonly DraftImage[], right: readonly DraftImage[]): boolean {
+		return left.length === right.length && left.every((image, index) => image.id === right[index].id);
+	}
+
 	function tryAutoSend(): void {
 		if (!pendingAutoSend) return;
 		// Solid 2 batches writes. Commit this one-off prompt and readiness update before
 		// checking canSubmit(), without forcing synchronous renders during streaming.
 		flush();
 		const state = store.serverState;
-		if (!state || (state.busy && !state.error)) return;
-		const text = pendingAutoSend;
+		if (!state || ((state.busy || state.preparing) && !state.error)) return;
+		const { text, images } = pendingAutoSend;
 		pendingAutoSend = undefined;
-		if (!state.error && promptText() === text && !draftImages().length && !store.attachments.length) {
+		if (!state.error && promptText() === text && sameImages(draftImages(), images) && !store.attachments.length) {
 			submit(false);
 		}
 	}
@@ -549,9 +560,20 @@ export function createChatStore(boot: BootConfig) {
 			return;
 		}
 		if (update.type === 'autoSend') {
-			if (promptText() || pendingSubmission() || switchingAgent() || readingImages()) return;
-			pendingAutoSend = update.text;
+			if (launchAutoSendSeen) return;
+			launchAutoSendSeen = true;
+			flush();
+			const images = restoreValidImages(update.images);
+			if ((!update.text.trim() && !images.length) || pendingSubmission() || switchingAgent() || readingImages()) return;
+			const existing = draftImages();
+			if ((promptText() && promptText() !== update.text) || (existing.length && !sameImages(existing, images))) return;
+			pendingAutoSend = { text: update.text, images };
 			setPromptText(update.text);
+			if (!existing.length && images.length) {
+				setDraftImages(images);
+				postMessage({ type: 'draftImages', images });
+			}
+			if (homeDraft?.text.trim() === update.text.trim() && sameImages(homeDraft.images ?? [], images)) homeDraft = undefined;
 			flushDraftPersist(true, update.text);
 			tryAutoSend();
 			return;

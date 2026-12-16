@@ -22,6 +22,7 @@ export type UnifiedOpenOptions = {
 	reuseBlank?: boolean;
 	initialDraft?: string;
 	initialFiles?: readonly string[];
+	initialImages?: DraftImage[];
 	initialModel?: ChatModel;
 	autoSendText?: string;
 };
@@ -154,10 +155,7 @@ export class UnifiedGui implements vscode.Disposable {
 	}
 
 	iconFor(agent: ChatAgent): vscode.WebviewPanel['iconPath'] {
-		if (agent === 'codex' || agent === 'agy') {
-			return agentIcon(this.extension, agent);
-		}
-		return undefined;
+		return agentIcon(this.extension, agent);
 	}
 
 	inDirectory(location: string): boolean {
@@ -187,8 +185,8 @@ export class UnifiedGui implements vscode.Disposable {
 		const agent: ChatAgent = options?.agent ?? 'codex';
 		const target = options?.target;
 
-		const canReuseBlank = options?.reuseBlank && !options.restored && !options.autoSendText
-			&& !options.initialDraft && !options.initialFiles?.length && !options.initialModel;
+		const canReuseBlank = options?.reuseBlank && !options.restored && options.autoSendText === undefined
+			&& !options.initialDraft && !options.initialFiles?.length && !options.initialImages?.length && !options.initialModel;
 		const existing = options?.nativeId
 			? this.findByNativeId(agent, cwd, options.nativeId)
 			: canReuseBlank ? this.findBlank(cwd, agent) : undefined;
@@ -213,6 +211,7 @@ export class UnifiedGui implements vscode.Disposable {
 		} else {
 			await this.dock.open(createPanel, target);
 		}
+		created.armAutoSend();
 		return created;
 	}
 
@@ -250,16 +249,14 @@ export class UnifiedGui implements vscode.Disposable {
 			localResourceRoots: [this.media],
 		}, options?.restored, this.dock);
 		panel.iconPath = this.iconFor(agent);
-		const session = new UnifiedChatSession(
-			this,
-			panel,
-			cwd,
-			branch,
-			number,
-			agent,
-			this.media,
-			options,
-		);
+		let session: UnifiedChatSession;
+		try {
+			session = new UnifiedChatSession(this, panel, cwd, branch, number, agent, this.media, options);
+		} catch (error) {
+			// A synchronous attach failure must not let the orphan editor replace our home draft.
+			panel.dispose();
+			throw error;
+		}
 		this.sessions.add(session);
 		panel.stateChanged();
 		this.onChange();
@@ -311,6 +308,7 @@ export class UnifiedGui implements vscode.Disposable {
 			chat: options?.chat,
 			initialDraft: options?.initialDraft,
 			initialFiles: options?.initialFiles,
+			initialImages: options?.initialImages,
 			initialModel: options?.initialModel,
 			onNewChat: options?.onNewChat,
 			onHistory: options?.onHistory ? () => options.onHistory!() : undefined,
@@ -345,7 +343,8 @@ export class UnifiedChatSession {
 	private proxy!: ProxySurface;
 	private driver!: ChatDriver;
 	private latestDraftImages: DraftImage[] = [];
-	private pendingAutoSend?: string;
+	private pendingAutoSend?: { text: string; images?: DraftImage[] };
+	private launchSurfaceReady = false;
 	private switching = false;
 
 	constructor(
@@ -359,15 +358,19 @@ export class UnifiedChatSession {
 		options?: UnifiedOpenOptions,
 	) {
 		this.activeAgent = initialAgent;
-		this.pendingAutoSend = options?.autoSendText;
+		this.latestDraftImages = options?.initialImages ?? [];
+		if (options?.autoSendText !== undefined) {
+			this.pendingAutoSend = { text: options.autoSendText, images: options.initialImages };
+		}
 
 		const chat = options?.chat ?? newChatIdentity(cwd, options?.nativeId);
 		this.mountDriver(initialAgent, {
 			nativeId: options?.nativeId ?? chat.nativeId,
 			chat,
 			restored: Boolean(options?.restored),
-			initialDraft: options?.initialDraft,
+			initialDraft: options?.initialDraft ?? options?.autoSendText,
 			initialFiles: options?.initialFiles,
+			initialImages: options?.initialImages,
 			initialModel: options?.initialModel,
 		});
 
@@ -383,6 +386,20 @@ export class UnifiedChatSession {
 		});
 
 		panel.webview.html = this.renderHtml();
+	}
+
+	armAutoSend(): void {
+		// A sidebar session briefly exists as an editor until the dock moves it.
+		// Only send the launch intent on the final surface, never the intermediate editor.
+		this.launchSurfaceReady = true;
+		this.sendLaunchIntent();
+	}
+
+	private sendLaunchIntent(): void {
+		if (this.closed || !this.launchSurfaceReady || !this.panel.isReady || !this.pendingAutoSend) return;
+		const pending = this.pendingAutoSend;
+		this.pendingAutoSend = undefined;
+		void this.panel.webview.postMessage({ type: 'autoSend', ...pending });
 	}
 
 	nativeId(): string | undefined {
@@ -519,11 +536,7 @@ export class UnifiedChatSession {
 			}
 			case 'ready': {
 				this.proxy.dispatchMessage(value);
-				if (this.pendingAutoSend) {
-					const text = this.pendingAutoSend;
-					this.pendingAutoSend = undefined;
-					void this.panel.webview.postMessage({ type: 'autoSend', text });
-				}
+				this.sendLaunchIntent();
 				return;
 			}
 			default: {
@@ -547,7 +560,7 @@ export class UnifiedChatSession {
 			if (!hasConversation) {
 				// Pre-send: switch directly in place while keeping draft and attachments.
 				const carriedFiles = snapshot.files;
-				const carriedImages = targetAgent === 'copilot' ? [] : this.latestDraftImages;
+				const carriedImages = this.latestDraftImages;
 				const previousProxy = this.proxy;
 				const previousAgent = this.activeAgent;
 				this.activeAgent = targetAgent;

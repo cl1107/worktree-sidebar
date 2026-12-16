@@ -396,6 +396,7 @@ test('UnifiedGui switches in-place before first send, drops stale messages, and 
 	const session = await unified.open('/wt/main', 'main', { agent: 'codex', reuseBlank: true });
 	assert.equal(createdPanels.length, 1);
 	const panel1 = createdPanels[0];
+	assert.match(panel1.iconPath.dark.toString(), /assets\/icons\/dark\/codex\.svg$/);
 	panel1.webview.emit({ type: 'ready' });
 	panel1.webview.emit({ type: 'draft', text: 'Draft before switch' });
 
@@ -573,4 +574,91 @@ test('failed backend attachment keeps the original agent and draft operational',
 	assert.deepEqual(captured, [{ type: 'draft', text: 'still editable' }]);
 	gui.dispose();
 	assert.equal(captured.at(-1), 'disposed');
+});
+
+test('home image-only task seeds the target draft before sending a one-shot launch intent', async () => {
+	const dock = new agentPanelMod.AgentDock(createContext());
+	const backend = {
+		attachSurface(proxy, cwd, branch, ...rest) {
+			const options = rest.at(-1);
+			const chat = options.chat;
+			proxy.onMessage(message => {
+				if (message.type === 'ready') {
+					void proxy.webview.postMessage({
+						type: 'update', reset: true, chat,
+						draft: options.initialDraft, draftImages: options.initialImages, state: { busy: true },
+					});
+				}
+			});
+			return { chat, nativeId: () => chat.nativeId, hasConversation: () => false };
+		},
+	};
+	const gui = new unifiedGuiMod.UnifiedGui({ toString: () => 'ext' }, dock, backend, backend, backend,
+		agent => agent, async () => {}, () => {}, { error: assert.fail });
+	const image = { id: 'image', name: 'paste.png', mimeType: 'image/png', data: 'fixture' };
+	for (const agent of ['codex', 'agy', 'copilot']) {
+		const blank = await gui.open('/wt', 'main', { agent, reuseBlank: true });
+		const launched = await gui.open('/wt', 'main', { agent, reuseBlank: true, initialImages: [image], autoSendText: '' });
+		assert.notEqual(launched, blank);
+		launched.panel.webview.emit({ type: 'ready' });
+		launched.panel.webview.emit({ type: 'ready' });
+		const messages = launched.panel.webview.posted;
+		assert.equal(messages[0].draft, '');
+		assert.deepEqual(messages[0].draftImages, [image]);
+		assert.deepEqual(messages[1], { type: 'autoSend', text: '', images: [image] });
+		assert.equal(messages.filter(m => m.type === 'autoSend').length, 1);
+	}
+	gui.dispose();
+});
+
+
+test('Copilot uses its native editor icon when switched in place and restored', async () => {
+	const dock = new agentPanelMod.AgentDock(createContext());
+	const backend = {
+		attachSurface(proxy, cwd, branch, ...rest) {
+			const { chat } = rest.at(-1);
+			return {
+				chat, nativeId: () => chat.nativeId, hasConversation: () => !!chat.nativeId,
+				handoffSnapshot: () => ({ draft: '', files: [], messages: [] }),
+			};
+		},
+	};
+	const gui = new unifiedGuiMod.UnifiedGui({ toString: () => 'ext' }, dock, backend, backend, backend,
+		agent => agent, async () => {}, () => {}, { error: assert.fail });
+	const session = await gui.open('/wt', 'main', { agent: 'codex' });
+	assert.match(session.panel.sessionIcon.dark.toString(), /dark\/codex\.svg$/);
+	session.panel.webview.emit({ type: 'selectAgent', agent: 'copilot' });
+	await new Promise(resolve => setImmediate(resolve));
+	assert.match(session.panel.sessionIcon.dark.toString(), /dark\/copilot\.svg$/);
+	assert.match(session.panel.sessionIcon.light.toString(), /light\/copilot\.svg$/);
+	const saved = session.panel.serialize();
+	const restored = createFakePanel(unifiedGuiMod.unifiedWebviewType, 'Copilot');
+	gui.restore(restored, saved.agent, saved.chat, 'main');
+	assert.match(restored.iconPath.dark.toString(), /dark\/copilot\.svg$/);
+	gui.dispose();
+});
+
+test('launch intent waits for the final sidebar surface even if an intermediate editor is ready', async () => {
+	const dock = new agentPanelMod.AgentDock(createContext());
+	const backend = {
+		attachSurface(proxy, cwd, branch, ...rest) {
+			const { chat } = rest.at(-1);
+			return { chat, nativeId: () => chat.nativeId, hasConversation: () => false };
+		},
+	};
+	let finishDocking;
+	dock.open = create => new Promise(resolve => {
+		create();
+		const intermediate = createdPanels.at(-1);
+		intermediate.webview.emit({ type: 'ready' });
+		assert.equal(intermediate.webview.posted.some(m => m.type === 'autoSend'), false);
+		finishDocking = resolve;
+	});
+	const gui = new unifiedGuiMod.UnifiedGui({ toString: () => 'ext' }, dock, backend, backend, backend,
+		agent => agent, async () => {}, () => {}, { error: assert.fail });
+	const launched = gui.open('/wt', 'main', { agent: 'codex', autoSendText: 'Try this' });
+	finishDocking();
+	const session = await launched;
+	assert.deepEqual(session.panel.webview.posted.filter(m => m.type === 'autoSend').map(m => m.text), ['Try this']);
+	gui.dispose();
 });

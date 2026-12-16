@@ -2,7 +2,7 @@ import * as path from 'node:path';
 import { realpath } from 'node:fs/promises';
 import * as vscode from 'vscode';
 import { agentEditorHtml } from './agentEditor';
-import { ChatIdentity, readChatIdentity } from './chatDrafts';
+import { ChatIdentity, DraftImage, readChatIdentity, readDraftImages } from './chatDrafts';
 import type { ModelPickerState } from './codexModel';
 import { contains } from './git';
 import { ChatAgent, SessionAgent } from './sessionHistory';
@@ -53,7 +53,7 @@ export type SidebarLauncher = {
 	selectEffort?(agent: ChatAgent, effort: string): Promise<ModelPickerState | undefined>;
 	activeRecent?(cwd: string): SidebarRecentItem[];
 	recentSessions?(cwd: string, signal: AbortSignal): Promise<{ items: SidebarRecentItem[]; errors: Partial<Record<ChatAgent, string>> }>;
-	startTask?(cwd: string, agent: ChatAgent, text: string, model?: string, effort?: string): Promise<void>;
+	startTask?(cwd: string, agent: ChatAgent, text: string, model?: string, effort?: string, images?: DraftImage[]): Promise<void>;
 	openRecent?(item: { id: string; state: 'active' | 'history'; agent: SessionAgent; cwd: string; nativeId?: string }): Promise<void>;
 	searchSessions?(cwd?: string): Promise<void>;
 	openTui?(cwd: string): Promise<void>;
@@ -181,6 +181,7 @@ export class AgentPanel {
 	}
 
 	get webview() { return this.surface.webview; }
+	get isReady() { return this.ready; }
 	get visible() { return this.surface.visible; }
 	get active() { return 'active' in this.surface ? this.surface.active : this.visible; }
 	get inSidebar() { return !('onDidChangeViewState' in this.surface); }
@@ -316,6 +317,7 @@ export class AgentDock implements vscode.WebviewViewProvider {
 	private modelsRequest = 0;
 	private modelsController?: AbortController;
 	private openingRecent = false;
+	private startingTask = false;
 	private targetOverride?: 'sidebar' | 'editor';
 	private restoring = false;
 
@@ -374,6 +376,7 @@ export class AgentDock implements vscode.WebviewViewProvider {
 	}
 
 	detachLauncher() {
+		this.startingTask = false;
 		this.homeReady = false;
 		this.homeRecentExpanded = false;
 		this.homeRecentLoadedCwd = '';
@@ -532,15 +535,15 @@ export class AgentDock implements vscode.WebviewViewProvider {
 	}
 
 	private loadHomeModels(agent: ChatAgent, cwd: string) {
+		this.modelsController?.abort();
+		const request = ++this.modelsRequest;
 		if (!this.launcher?.modelPicker || !cwd || this.current) {
 			this.homeModelPicker = undefined;
 			this.postHomeState();
 			return;
 		}
-		this.modelsController?.abort();
 		const controller = new AbortController();
 		this.modelsController = controller;
-		const request = ++this.modelsRequest;
 
 		this.homeModelPicker = {
 			loading: true,
@@ -559,6 +562,26 @@ export class AgentDock implements vscode.WebviewViewProvider {
 			this.homeModelPicker = undefined;
 			this.postHomeState();
 		});
+	}
+
+	private async applyHomeModelSelection(select: () => Promise<ModelPickerState | undefined>) {
+		const previous = this.homeModelPicker;
+		if (previous?.busy) return;
+		this.modelsController?.abort();
+		const request = ++this.modelsRequest;
+		if (previous) this.homeModelPicker = { ...previous, busy: true };
+		this.homeError = '';
+		this.postHomeState();
+		try {
+			const picker = await select();
+			if (this.modelsRequest !== request || this.current) return;
+			this.homeModelPicker = picker;
+		} catch (error) {
+			if (this.modelsRequest !== request || this.current) return;
+			this.homeModelPicker = previous;
+			this.homeError = error instanceof Error ? error.message : String(error);
+		}
+		this.postHomeState();
 	}
 
 	private async handleLauncherMessage(value: unknown) {
@@ -628,43 +651,49 @@ export class AgentDock implements vscode.WebviewViewProvider {
 			}
 			case 'selectModel': {
 				if (typeof msg.model === 'string' && this.launcher.selectModel) {
-					this.homeModelPicker = await this.launcher.selectModel(this.homeSelectedAgent, msg.model);
-					this.postHomeState();
+					const launcher = this.launcher;
+					const agent = this.homeSelectedAgent;
+					await this.applyHomeModelSelection(() => launcher.selectModel!(agent, msg.model as string));
 				}
 				return;
 			}
 			case 'selectEffort': {
 				if (typeof msg.effort === 'string' && this.launcher.selectEffort) {
-					this.homeModelPicker = await this.launcher.selectEffort(this.homeSelectedAgent, msg.effort);
-					this.postHomeState();
+					const launcher = this.launcher;
+					const agent = this.homeSelectedAgent;
+					await this.applyHomeModelSelection(() => launcher.selectEffort!(agent, msg.effort as string));
 				}
 				return;
 			}
 			case 'startTask': {
-				if (
-					typeof msg.cwd === 'string'
-					&& typeof msg.text === 'string'
-					&& msg.text.trim()
-					&& (msg.agent === 'codex' || msg.agent === 'agy' || msg.agent === 'copilot')
-				) {
-					this.homeError = '';
-					const listener = this.launcherListener;
-					try {
-						if (!this.launcher.startTask) throw new Error('Starting a task is unavailable.');
-						await this.launcher.startTask(
-							msg.cwd,
-							msg.agent,
-							msg.text,
-							typeof msg.model === 'string' ? msg.model : undefined,
-							typeof msg.effort === 'string' ? msg.effort : undefined,
-						);
-					} catch (error) {
-						if (listener !== this.launcherListener) return;
-						this.homeError = error instanceof Error ? error.message : String(error);
-						this.postHomeState(undefined, 'rejected');
-						return;
+				if (this.startingTask) return;
+				const listener = this.launcherListener;
+				this.startingTask = true;
+				this.homeError = '';
+				try {
+					if (!this.launcher.startTask) throw new Error('Starting a task is unavailable.');
+					if (typeof msg.cwd !== 'string' || !msg.cwd
+						|| typeof msg.text !== 'string'
+						|| (msg.agent !== 'codex' && msg.agent !== 'agy' && msg.agent !== 'copilot')) {
+						throw new Error('Select a worktree and agent before starting a task.');
 					}
+					const images = readDraftImages(msg.images);
+					if (!msg.text.trim() && !images.length) throw new Error('Enter a message or attach an image.');
+					await this.launcher.startTask(
+						msg.cwd,
+						msg.agent,
+						msg.text,
+						typeof msg.model === 'string' ? msg.model : undefined,
+						typeof msg.effort === 'string' ? msg.effort : undefined,
+						images,
+					);
 					if (listener === this.launcherListener) this.postHomeState(undefined, 'started');
+				} catch (error) {
+					if (listener !== this.launcherListener) return;
+					this.homeError = error instanceof Error ? error.message : String(error);
+					this.postHomeState(undefined, 'rejected');
+				} finally {
+					if (listener === this.launcherListener) this.startingTask = false;
 				}
 				return;
 			}

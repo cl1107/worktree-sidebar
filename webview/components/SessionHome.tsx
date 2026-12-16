@@ -6,9 +6,11 @@ import {
 	ArrowUpIcon,
 	BranchIcon,
 	CheckIcon,
+	CloseIcon,
 	ChevronDownIcon,
 	ChevronRightIcon,
 	ProgressIcon,
+	ImageIcon,
 	RefreshIcon,
 	SearchIcon,
 	TerminalIcon,
@@ -17,6 +19,7 @@ import {
 import type {
 	AgentOption,
 	ChatAgentId,
+	DraftImage,
 	HomeRecentItem,
 	HomeWorktreeOption,
 	HostMessage,
@@ -25,7 +28,8 @@ import type {
 	VsCodeApi,
 	WebviewMessage,
 } from '../types';
-import { normalizeEffortTier } from '../utils';
+import { IMAGE_ACCEPT, imageDataUrl, isImageFile, normalizeEffortTier, readFileAsBase64, restoreValidImages, supportedImageMime } from '../utils';
+import { ImagePreview } from './ImagePreviewDialog';
 
 function createFallbackVsCodeApi(): VsCodeApi {
 	return {
@@ -39,10 +43,13 @@ export function SessionHome(): JSX.Element {
 	const vscode: VsCodeApi = typeof window.acquireVsCodeApi === 'function'
 		? window.acquireVsCodeApi()
 		: createFallbackVsCodeApi();
+	const savedDraft = vscode.getState()?.homeDraft;
+	let draftTargetCwd = typeof savedDraft?.cwd === 'string' ? savedDraft.cwd : '';
 
 	const [worktrees, setWorktrees] = createSignal<HomeWorktreeOption[]>([]);
-	const [selectedCwd, setSelectedCwd] = createSignal('');
-	const [manualWorktree, setManualWorktree] = createSignal(false);
+	const [selectedCwd, setSelectedCwd] = createSignal(draftTargetCwd);
+	const [manualWorktree, setManualWorktree] = createSignal(Boolean(draftTargetCwd));
+	const [needsWorktreeChoice, setNeedsWorktreeChoice] = createSignal(false);
 	const [agents, setAgents] = createSignal<AgentOption[]>([
 		{ id: 'codex', label: 'Codex' },
 		{ id: 'agy', label: 'Antigravity' },
@@ -55,7 +62,12 @@ export function SessionHome(): JSX.Element {
 	const [recentLoading, setRecentLoading] = createSignal(false);
 	const [recentErrors, setRecentErrors] = createSignal<Partial<Record<ChatAgentId, string>>>({});
 	const [error, setError] = createSignal('');
-	const [draft, setDraft] = createSignal('');
+	const [draft, setDraft] = createSignal(typeof savedDraft?.text === 'string' ? savedDraft.text : '');
+	const [images, setImages] = createSignal<DraftImage[]>(restoreValidImages(savedDraft?.images));
+	const [readingImages, setReadingImages] = createSignal(false);
+	const [imageError, setImageError] = createSignal('');
+	const [dropActive, setDropActive] = createSignal(false);
+	const [previewImage, setPreviewImage] = createSignal<{ src: string; name: string } | null>(null);
 	const [submitting, setSubmitting] = createSignal(false);
 	const [openingId, setOpeningId] = createSignal('');
 	const [openMenu, setOpenMenu] = createSignal<'agent' | 'model' | 'effort' | null>(null);
@@ -63,6 +75,13 @@ export function SessionHome(): JSX.Element {
 
 	let promptEl: HTMLTextAreaElement | undefined;
 	let pickerGroupEl: HTMLDivElement | undefined;
+	let fileInputEl: HTMLInputElement | undefined;
+	let dropDepth = 0;
+	let disposed = false;
+	let draftTimer: ReturnType<typeof setTimeout> | undefined;
+	let requestedCwd = '';
+	const imageQueue: File[] = [];
+	let processingImages = false;
 
 	function post(msg: WebviewMessage): void {
 		vscode.postMessage(msg);
@@ -88,7 +107,7 @@ export function SessionHome(): JSX.Element {
 		);
 	});
 	const canSubmit = createMemo(
-		() => hasWorktree() && Boolean(selectedCwd()) && Boolean(draft().trim()) && !submitting(),
+		() => hasWorktree() && Boolean(selectedCwd()) && (Boolean(draft().trim()) || images().length > 0) && !submitting() && !readingImages() && !modelPicker()?.busy,
 	);
 	const errorEntries = createMemo(() =>
 		Object.entries(recentErrors()).filter(([, msg]) => Boolean(msg)) as [ChatAgentId, string][],
@@ -103,25 +122,132 @@ export function SessionHome(): JSX.Element {
 		},
 	);
 
+	function persistDraft(text: string, nextImages: DraftImage[], cwd = selectedCwd()): void {
+		if (draftTimer !== undefined) {
+			clearTimeout(draftTimer);
+			draftTimer = undefined;
+		}
+		if (cwd) draftTargetCwd = cwd;
+		vscode.setState({
+			...vscode.getState(),
+			homeDraft: text || nextImages.length ? { text, images: nextImages, cwd: draftTargetCwd } : undefined,
+		});
+	}
+
+	function updateDraft(text: string): void {
+		setDraft(text);
+		if (draftTimer !== undefined) clearTimeout(draftTimer);
+		draftTimer = setTimeout(() => persistDraft(draft(), images()), 160);
+	}
+
+	function removeImage(id: string): void {
+		if (submitting()) return;
+		const next = images().filter(image => image.id !== id);
+		setImages(next);
+		setImageError('');
+		persistDraft(draft(), next);
+		promptEl?.focus();
+	}
+
+	async function addImageFiles(files: File[]): Promise<void> {
+		if (!files.length || submitting() || !hasWorktree()) return;
+		imageQueue.push(...files);
+		if (processingImages) return;
+		processingImages = true;
+		setReadingImages(true);
+		setImageError('');
+		const added: DraftImage[] = [];
+		let issue = '';
+		try {
+			while (imageQueue.length && !disposed) {
+				const file = imageQueue.shift()!;
+				const mimeType = supportedImageMime(file);
+				if (!mimeType || !file.size) {
+					issue = 'Attach a PNG, JPEG, GIF, or WebP image.';
+					continue;
+				}
+				const name = file.name || 'Clipboard image';
+				try {
+					const image: DraftImage = { id: crypto.randomUUID(), name, mimeType, data: await readFileAsBase64(file) };
+					const preview = new Image();
+					preview.src = imageDataUrl(image);
+					await preview.decode();
+					added.push(image);
+				} catch {
+					issue = `Could not read image ${name}.`;
+				}
+			}
+		} finally {
+			processingImages = false;
+			if (!disposed) {
+				setImageError(issue);
+				setReadingImages(false);
+				if (added.length) {
+					const next = [...images(), ...added];
+					setImages(next);
+					persistDraft(draft(), next);
+				}
+			}
+		}
+	}
+
+	function pasteImages(event: ClipboardEvent): void {
+		const transfer = event.clipboardData;
+		if (!transfer) return;
+		const listed = Array.from(transfer.files);
+		const files = (listed.length ? listed : Array.from(transfer.items, item => item.getAsFile()).filter((file): file is File => file !== null))
+			.filter(isImageFile);
+		if (!files.length) return;
+		event.preventDefault();
+		void addImageFiles(files);
+	}
+
+	function handleDrag(event: DragEvent): void {
+		const transfer = event.dataTransfer;
+		if (!transfer || (!transfer.types.includes('Files') && !(event.type === 'dragleave' && dropDepth))) return;
+		event.preventDefault();
+		if (event.type === 'dragenter') {
+			dropDepth++;
+			if (!submitting()) setDropActive(true);
+		} else if (event.type === 'dragleave') {
+			dropDepth = Math.max(0, dropDepth - 1);
+			if (!dropDepth) setDropActive(false);
+		} else if (event.type === 'dragover') {
+			transfer.dropEffect = submitting() || readingImages() ? 'none' : 'copy';
+		} else if (event.type === 'drop') {
+			dropDepth = 0;
+			setDropActive(false);
+			void addImageFiles(Array.from(transfer.files));
+		}
+	}
+
 	function submitTask(): void {
 		const text = draft().trim();
 		const cwd = selectedCwd();
-		if (!text || !cwd || submitting()) return;
+		if (!cwd || !canSubmit()) return;
 		setSubmitting(true);
+		persistDraft(draft(), images());
 		setOpenMenu(null);
 		setError('');
 		const model = activeModel()?.value;
 		const effort = activeEffort()?.value;
-		post({ type: 'startTask', cwd, agent: selectedAgent(), text, model, effort });
+		post({ type: 'startTask', cwd, agent: selectedAgent(), text, model, effort, images: images().length ? images() : undefined });
 	}
 
 	function chooseWorktree(cwd: string): void {
 		if (!cwd || cwd === selectedCwd()) return;
 		setSelectedCwd(cwd);
 		setManualWorktree(true);
+		setNeedsWorktreeChoice(false);
+		persistDraft(draft(), images(), cwd);
 		if (recentExpanded()) {
 			setRecentLoading(true);
 		}
+		requestWorktree(cwd);
+	}
+
+	function requestWorktree(cwd: string): void {
+		requestedCwd = cwd;
 		post({ type: 'selectWorktree', cwd });
 	}
 
@@ -179,12 +305,14 @@ export function SessionHome(): JSX.Element {
 
 	function chooseModel(option: PickerOption): void {
 		setOpenMenu(null);
+		setModelPicker(prev => prev ? { ...prev, busy: true } : prev);
 		post({ type: 'selectModel', model: option.value });
 		promptEl?.focus();
 	}
 
 	function chooseEffort(option: PickerOption): void {
 		setOpenMenu(null);
+		setModelPicker(prev => prev ? { ...prev, busy: true } : prev);
 		post({ type: 'selectEffort', effort: option.value });
 		promptEl?.focus();
 	}
@@ -221,19 +349,28 @@ export function SessionHome(): JSX.Element {
 
 			const current = selectedCwd();
 			const stillValid = nextWorktrees.some(item => item.cwd === current);
-			const protectWorktree = Boolean(draft().trim()) || manualWorktree();
-			if (!stillValid) {
+			const hasDraft = Boolean(draft().trim()) || images().length > 0 || readingImages();
+			const protectWorktree = hasDraft || manualWorktree();
+			if (current && current === data.selectedCwd) requestedCwd = '';
+			if (!stillValid && hasDraft && (current || needsWorktreeChoice())) {
+				// Do not move an existing draft to a different repository implicitly.
+				setSelectedCwd('');
+				setNeedsWorktreeChoice(true);
+			} else if (!stillValid) {
 				setManualWorktree(false);
+				setNeedsWorktreeChoice(false);
 				const preferred = nextWorktrees.find(item => item.cwd === data.selectedCwd)
 					?? nextWorktrees.find(item => item.selected)
 					?? nextWorktrees[0];
 				const nextCwd = preferred?.cwd ?? '';
 				setSelectedCwd(nextCwd);
 				if (nextCwd && nextCwd !== data.selectedCwd) {
-					post({ type: 'selectWorktree', cwd: nextCwd });
+					requestWorktree(nextCwd);
 				}
 			} else if (!protectWorktree && data.selectedCwd && data.selectedCwd !== current && nextWorktrees.some(item => item.cwd === data.selectedCwd)) {
 				setSelectedCwd(data.selectedCwd);
+			} else if (protectWorktree && current !== data.selectedCwd && current !== requestedCwd) {
+				requestWorktree(current);
 			}
 
 			if (Array.isArray(data.agents) && data.agents.length) {
@@ -252,7 +389,12 @@ export function SessionHome(): JSX.Element {
 			setError(data.error ?? '');
 			// Model/history refreshes can arrive before the launch has finished.
 			if (data.taskResult && submitting()) {
-				if (data.taskResult === 'started') setDraft('');
+				if (data.taskResult === 'started') {
+					setDraft('');
+					setImages([]);
+					setImageError('');
+					persistDraft('', []);
+				}
 				setSubmitting(false);
 				if (data.taskResult === 'rejected') requestAnimationFrame(() => promptEl?.focus());
 			}
@@ -274,12 +416,19 @@ export function SessionHome(): JSX.Element {
 			}
 		};
 
+		const storePendingDraft = () => {
+			if (draftTimer !== undefined) persistDraft(draft(), images());
+		};
+		window.addEventListener('pagehide', storePendingDraft);
 		window.addEventListener('message', handleMessage);
 		document.addEventListener('pointerdown', onPointerDown);
 		document.addEventListener('keydown', onKeyDown);
 		post({ type: 'ready' });
 
 		return () => {
+			disposed = true;
+			storePendingDraft();
+			window.removeEventListener('pagehide', storePendingDraft);
 			window.removeEventListener('message', handleMessage);
 			document.removeEventListener('pointerdown', onPointerDown);
 			document.removeEventListener('keydown', onKeyDown);
@@ -288,6 +437,7 @@ export function SessionHome(): JSX.Element {
 
 	return (
 		<div class="home-shell" id="session-home">
+			<ImagePreview image={previewImage()} close={() => setPreviewImage(null)} />
 			<section class="home-section">
 				<Show
 					when={hasWorktree()}
@@ -308,6 +458,7 @@ export function SessionHome(): JSX.Element {
 							value={selectedCwd()}
 							onChange={(event) => chooseWorktree(event.currentTarget.value)}
 						>
+							<Show when={needsWorktreeChoice()}><option value="" disabled>Select a worktree</option></Show>
 							<For each={worktrees()}>
 								{wt => (
 									<option value={wt.cwd} selected={wt.cwd === selectedCwd()}>
@@ -322,21 +473,65 @@ export function SessionHome(): JSX.Element {
 			</section>
 
 			<Show when={hasWorktree()}>
+				<Show when={needsWorktreeChoice()}>
+					<div class="home-error" role="status">The draft’s original worktree is unavailable. Select a worktree before sending.</div>
+				</Show>
 				<form
-					class="home-composer"
+					class={["home-composer", { "home-drop-active": dropActive() }]}
+					onDragEnter={handleDrag}
+					onDragOver={handleDrag}
+					onDragLeave={handleDrag}
+					onDrop={handleDrag}
 					onSubmit={(event) => {
 						event.preventDefault();
 						if (!openMenu()) submitTask();
 					}}
 				>
+					<Show when={images().length > 0}>
+						<ul class="home-image-attachments" aria-label="Image attachments">
+							<For each={images()} keyed={image => image.id}>
+								{image => (
+									<li>
+										<button
+											type="button"
+											class="home-image-thumbnail"
+											aria-label={`Preview ${image().name}`}
+											onClick={() => setPreviewImage({ src: imageDataUrl(image()), name: image().name })}
+										>
+											<img src={imageDataUrl(image())} alt="" draggable={false} />
+										</button>
+										<span class="home-image-name" title={image().name}>{image().name}</span>
+										<button
+											type="button"
+											class="ghost home-image-remove"
+											aria-label={`Remove ${image().name}`}
+											title={`Remove ${image().name}`}
+											disabled={submitting()}
+											onClick={() => removeImage(image().id)}
+										>
+											<CloseIcon />
+										</button>
+									</li>
+								)}
+							</For>
+						</ul>
+					</Show>
+					<Show when={imageError()}>
+						<div class="home-image-error" role="alert">{imageError()}</div>
+					</Show>
+					<Show when={readingImages()}>
+						<div class="home-image-error" role="status">Reading images…</div>
+					</Show>
 					<textarea
 						id="home-prompt"
-						ref={(el) => { promptEl = el; }}
+						ref={(el) => { promptEl = el; el.value = draft(); }}
 						rows={3}
 						placeholder={`Describe a task for ${currentAgentLabel()}…`}
 						aria-label={`Describe a task for ${currentAgentLabel()}`}
 						disabled={submitting()}
-						onInput={(event) => setDraft(event.currentTarget.value)}
+						aria-describedby="home-composer-hint"
+						onInput={(event) => updateDraft(event.currentTarget.value)}
+						onPaste={pasteImages}
 						onKeyDown={(event) => {
 							if (event.key === 'Enter' && !event.shiftKey && !event.altKey && !event.isComposing && event.keyCode !== 229) {
 								event.preventDefault();
@@ -412,7 +607,7 @@ export function SessionHome(): JSX.Element {
 									class="ghost picker-trigger"
 									aria-haspopup="listbox"
 									aria-expanded={openMenu() === 'model' ? 'true' : 'false'}
-									disabled={submitting() || !models().length}
+									disabled={submitting() || modelPicker()?.busy || !models().length}
 									title={activeModel() ? `${activeModel()!.label}` : 'Model'}
 									onClick={(event) => {
 										event.stopPropagation();
@@ -483,7 +678,7 @@ export function SessionHome(): JSX.Element {
 									<button
 										type="button"
 										class="ghost picker-trigger picker-effort-trigger"
-										disabled={submitting()}
+										disabled={submitting() || modelPicker()?.busy}
 										aria-label={`Reasoning effort: ${activeEffort()?.label ?? efforts()[0]?.label}`}
 										title={`Reasoning effort: ${activeEffort()?.label ?? efforts()[0]?.label}`}
 										aria-haspopup="listbox"
@@ -535,6 +730,29 @@ export function SessionHome(): JSX.Element {
 						</div>
 
 						<button
+							type="button"
+							class="ghost home-image-add"
+							aria-label="Attach images"
+							title="Attach images (or paste or drop)"
+							disabled={submitting() || readingImages()}
+							onClick={() => fileInputEl?.click()}
+						>
+							<ImageIcon />
+						</button>
+						<input
+							ref={(el) => { fileInputEl = el; }}
+							type="file"
+							multiple
+							accept={IMAGE_ACCEPT}
+							hidden
+							onChange={(event) => {
+								const files = Array.from(event.currentTarget.files ?? []);
+								event.currentTarget.value = '';
+								void addImageFiles(files);
+								promptEl?.focus();
+							}}
+						/>
+						<button
 							id="home-send"
 							type="submit"
 							class="home-send-btn"
@@ -544,6 +762,9 @@ export function SessionHome(): JSX.Element {
 						>
 							<ArrowUpIcon />
 						</button>
+					</div>
+					<div id="home-composer-hint" class="home-composer-hint">
+						Paste or drop images. File and symbol references are available in chat.
 					</div>
 				</form>
 

@@ -188,6 +188,7 @@ export type HostMessage =
 	| {
 		type: 'autoSend';
 		text: string;
+		images?: DraftImage[];
 	}
 	| {
 		type: 'sendRejected';
@@ -226,7 +227,7 @@ export type WebviewMessage =
 	| { type: 'selectWorktree'; cwd: string }
 	| { type: 'toggleRecent'; expanded: boolean }
 	| { type: 'refreshRecent' }
-	| { type: 'startTask'; cwd: string; agent: ChatAgentId; text: string; model?: string; effort?: string }
+	| { type: 'startTask'; cwd: string; agent: ChatAgentId; text: string; images?: DraftImage[]; model?: string; effort?: string }
 	| { type: 'openRecent'; id: string; state: 'active' | 'history'; agent: SessionAgentId; cwd: string; nativeId?: string }
 	| { type: 'searchSessions'; cwd?: string }
 	| { type: 'viewAllSessions' }
@@ -247,6 +248,7 @@ export type WebviewMessage =
 	| { type: 'readChatImage'; request: string; source: string };
 
 export type PersistedWebviewState = {
+	homeDraft?: { text: string; images?: DraftImage[]; cwd?: string };
 	agent?: ChatAgentId;
 	draft?: string;
 	chat?: ChatIdentity;

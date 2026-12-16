@@ -3,11 +3,12 @@ import type { JSX } from '@solidjs/web';
 import { PlusIcon } from '../icons';
 import { useChat } from '../store/chatStore';
 
+type PreviewImage = { src: string; name: string };
+
 const MAX_ZOOM = 8;
 const ZOOM_STEP = 1.5;
 
-export function ImagePreviewDialog(): JSX.Element {
-	const chat = useChat();
+export function ImagePreview(props: { image: PreviewImage | null; close: () => void }): JSX.Element {
 	let dialogEl!: HTMLDialogElement;
 	let viewport!: HTMLDivElement;
 	let imgEl!: HTMLImageElement;
@@ -102,7 +103,7 @@ export function ImagePreviewDialog(): JSX.Element {
 	}
 
 	createEffect(
-		() => chat.previewImage(),
+		() => props.image,
 		(preview) => {
 			if (!preview) {
 				dialogEl.close();
@@ -129,7 +130,7 @@ export function ImagePreviewDialog(): JSX.Element {
 			}}
 			onClose={() => {
 				imgEl.removeAttribute('src');
-				chat.setPreviewImage(null);
+				props.close();
 			}}
 		>
 			<div class="chat-image-toolbar">
@@ -184,4 +185,9 @@ export function ImagePreviewDialog(): JSX.Element {
 			</div>
 		</dialog>
 	);
+}
+
+export function ImagePreviewDialog(): JSX.Element {
+	const chat = useChat();
+	return <ImagePreview image={chat.previewImage()} close={() => chat.setPreviewImage(null)} />;
 }

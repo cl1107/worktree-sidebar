@@ -369,11 +369,8 @@ export class SessionManager implements vscode.Disposable {
 	}
 
 	iconForAgent(agent: SessionAgent): vscode.ThemeIcon | { light: vscode.Uri; dark: vscode.Uri } {
-		if (agent === 'codex' || agent === 'agy' || agent === 'freehand') {
+		if (agent !== 'terminal') {
 			return agentIcon(this.extension, agent);
-		}
-		if (agent === 'copilot') {
-			return new vscode.ThemeIcon('copilot');
 		}
 		return new vscode.ThemeIcon('terminal');
 	}

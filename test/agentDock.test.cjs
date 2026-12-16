@@ -353,3 +353,69 @@ test('home refreshes are not launch acknowledgements, failed launches return a r
 	dock.refreshLauncher();
 	assert.equal(view.webview.posted.at(-1).taskResult, undefined);
 });
+
+test('sidebar task launch validates image metadata and forwards image-only once', async () => {
+	const dock = new AgentDock(createContext());
+	const calls = [];
+	let finish;
+	dock.setLauncher({
+		restore: async () => false,
+		worktrees: () => [{ cwd: '/repo', label: 'master' }],
+		agents: () => [{ id: 'codex', label: 'Codex' }],
+		startTask: (...args) => {
+			calls.push(args);
+			return new Promise(resolve => { finish = resolve; });
+		},
+	});
+	const view = createFakeView();
+	dock.resolveWebviewView(view);
+	await new Promise(resolve => setImmediate(resolve));
+	view.webview.emit({ type: 'ready' });
+	const image = {
+		id: 'paste-1', name: 'screenshot.png', mimeType: 'image/png',
+		data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jLC0AAAAASUVORK5CYII=',
+	};
+	const launch = { type: 'startTask', cwd: '/repo', agent: 'codex', text: '', model: 'model', effort: 'high' };
+	view.webview.emit({ ...launch, images: [{ ...image, name: undefined }] });
+	assert.equal(view.webview.posted.at(-1).taskResult, 'rejected');
+	assert.match(view.webview.posted.at(-1).error, /metadata/);
+	assert.equal(calls.length, 0);
+	view.webview.emit(launch);
+	assert.equal(view.webview.posted.at(-1).taskResult, 'rejected');
+	assert.match(view.webview.posted.at(-1).error, /message or attach/);
+	view.webview.emit({ ...launch, images: [image] });
+	view.webview.emit({ ...launch, images: [image] });
+	assert.deepEqual(calls, [['/repo', 'codex', '', 'model', 'high', [image]]]);
+	finish();
+	await new Promise(resolve => setImmediate(resolve));
+	assert.equal(view.webview.posted.at(-1).taskResult, 'started');
+});
+
+test('late model selection cannot overwrite the new agent’s saved home model', async () => {
+	const dock = new AgentDock(createContext());
+	const picker = model => ({
+		model: { label: model, value: model }, loading: false, busy: false, models: [], efforts: [],
+	});
+	let resolveSelection;
+	dock.setLauncher({
+		restore: async () => false,
+		worktrees: () => [{ cwd: '/repo', label: 'master' }],
+		agents: () => [{ id: 'codex', label: 'Codex' }, { id: 'copilot', label: 'Copilot' }],
+		modelPicker: async agent => picker(agent + '-saved'),
+		selectModel: () => new Promise(resolve => { resolveSelection = resolve; }),
+	});
+	const view = createFakeView();
+	dock.resolveWebviewView(view);
+	await new Promise(resolve => setImmediate(resolve));
+	view.webview.emit({ type: 'ready' });
+	await new Promise(resolve => setImmediate(resolve));
+	assert.equal(view.webview.posted.at(-1).modelPicker.model.value, 'codex-saved');
+	view.webview.emit({ type: 'selectModel', model: 'codex-new' });
+	assert.equal(view.webview.posted.at(-1).modelPicker.busy, true);
+	view.webview.emit({ type: 'selectAgent', agent: 'copilot' });
+	await new Promise(resolve => setImmediate(resolve));
+	assert.equal(view.webview.posted.at(-1).modelPicker.model.value, 'copilot-saved');
+	resolveSelection(picker('codex-new'));
+	await new Promise(resolve => setImmediate(resolve));
+	assert.equal(view.webview.posted.at(-1).modelPicker.model.value, 'copilot-saved');
+});

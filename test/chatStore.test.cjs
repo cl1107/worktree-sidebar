@@ -136,6 +136,52 @@ test('startup errors cancel auto-send but preserve the editable task', t => {
 	assert.equal(store.promptText(), 'task');
 });
 
+const idleImage = { id: 'idle-image', name: 'Screenshot.png', mimeType: 'image/png', data: 'AQID' };
+
+test('idle image-only task reuses the hydrated image and sends it exactly once', t => {
+	const { receive, state, messages } = mount(t);
+	state(true, 'codex', 'a', { reset: true, draft: '', draftImages: [idleImage] });
+	const launch = { type: 'autoSend', text: '', images: [idleImage] };
+	receive(launch);
+	assert.equal(messages('send').length, 0);
+	state(false, 'codex', 'a', { state: { busy: false, preparing: true, canImages: true } });
+	assert.equal(messages('send').length, 0);
+	state(false, 'codex', 'a', { state: { busy: false, canImages: true } });
+	assert.deepEqual(messages('send').map(({ text, images }) => [text, images]), [['', [idleImage]]]);
+	receive({ type: 'update', sent: messages('send')[0].submission });
+	receive(launch);
+	assert.equal(messages('send').length, 1);
+});
+
+test('idle prompt arriving before readiness preserves text and attachment if first send is rejected', t => {
+	const { receive, state, store, messages } = mount(t);
+	receive({ type: 'autoSend', text: 'Review the screenshot', images: [idleImage] });
+	state(false, 'codex', 'a', { draft: '', draftImages: [idleImage], state: { busy: false, canImages: true } });
+	const sent = messages('send')[0];
+	assert.equal(sent.text, 'Review the screenshot');
+	assert.deepEqual(sent.images, [idleImage]);
+	receive({ type: 'sendRejected', submission: sent.submission });
+	assert.equal(store.promptText(), sent.text);
+	assert.deepEqual(store.draftImages(), [idleImage]);
+});
+
+test('unsupported launch model keeps images and requires a deliberate retry', t => {
+	const { receive, state, store, messages } = mount(t);
+	state(true, 'codex', 'a', { reset: true, draft: 'Review', draftImages: [idleImage] });
+	receive({ type: 'autoSend', text: 'Review', images: [idleImage] });
+	state(false, 'codex', 'a', { state: { busy: false, canImages: false } });
+	assert.equal(store.promptText(), 'Review');
+	assert.deepEqual(store.draftImages(), [idleImage]);
+	assert.match(store.imageError(), /does not support images/);
+	assert.equal(store.canSubmit(), false);
+	assert.equal(messages('send').length, 0);
+	state(false, 'codex', 'a', { state: { busy: false, canImages: true } });
+	assert.equal(store.canSubmit(), true);
+	assert.equal(messages('send').length, 0);
+	store.submit(false);
+	assert.deepEqual(messages('send')[0].images, [idleImage]);
+});
+
 for (const changeSession of [false, true]) {
 	test('image decoding respects ' + (changeSession ? 'session changes' : 'removals'), async t => {
 		const { store, state, messages } = mount(t);

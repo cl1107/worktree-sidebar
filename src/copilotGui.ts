@@ -4,11 +4,12 @@ import * as vscode from 'vscode';
 import type { ChatState, StringOrMarkdown } from '@microsoft/agent-host-protocol' with { 'resolution-mode': 'import' };
 import { AgentDock, AgentPanel, Surface } from './agentPanel';
 import { agentEditorHtml, openTranscriptLink } from './agentEditor';
+import { agentIcon } from './agentIcons';
 import { pickChatName } from './chatActions';
 import { copyResponse, withFileReferences } from './chatComposer';
 import { parseChatImages } from './chatImages';
 import { droppedWorktreeFile, WorktreeForFile, WorktreeCompletion, filterChatCompletions } from './chatCompletion';
-import { ChatDrafts, ChatIdentity, ChatModel, DraftImage, newChatIdentity, readChatModel } from './chatDrafts';
+import { ChatDrafts, ChatIdentity, ChatModel, DraftImage, newChatIdentity, readChatModel, readDraftImages } from './chatDrafts';
 import { CopilotHost, copilotAllHistory, copilotHistory, localTransport } from './copilotHost';
 import { available, canonical, contains } from './git';
 import { ChatDriver, HandoffMessage, HandoffSnapshot } from './handoff';
@@ -218,6 +219,7 @@ export class CopilotGui {
 			chat?: ChatIdentity;
 			initialDraft?: string;
 			initialFiles?: readonly string[];
+			initialImages?: DraftImage[];
 			initialModel?: ChatModel;
 			onNewChat?: () => void;
 			onHistory?: (current?: string) => Promise<void>;
@@ -235,8 +237,8 @@ export class CopilotGui {
 			options?.onHistory ?? (current => this.pickHistory(cwd, branch, panel.inSidebar ? 'sidebar' : 'editor', current)),
 			options?.initialModel,
 		);
-		if (options?.initialDraft !== undefined || options?.initialFiles?.length) {
-			session.setInitialDraft(options.initialDraft ?? '', options.initialFiles);
+		if (options?.initialDraft !== undefined || options?.initialFiles?.length || options?.initialImages?.length) {
+			session.setInitialDraft(options.initialDraft ?? '', options.initialFiles, options.initialImages);
 		}
 		this.panels.add(panel);
 		this.sessionPanels.set(panel, session);
@@ -262,6 +264,7 @@ export class CopilotGui {
 		while (titles.has(`Copilot · ${branch} #${number}`)) number++;
 		const panel = new AgentPanel(cwd, copilotWebviewType, `Copilot · ${branch} #${number}`,
 			{ enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [this.media] }, restored, this.dock);
+		panel.iconPath = agentIcon(vscode.Uri.joinPath(this.media, '..'), 'copilot');
 		this.panels.add(panel);
 		const session = new CopilotSession(this, panel, branch, chat, this.preferences, this.worktreeForFile, () => {
 			const start = () => this.create(cwd, branch);
@@ -299,10 +302,11 @@ class CopilotSession {
 	private loaded = false;
 	private firstTurn?: string;
 	private draft = '';
+	private draftImages: DraftImage[];
 	private chatName?: string;
 	private autoNamed = false;
 	private autoNaming = false;
-	private pending?: { turn: string; submission: string; timer: NodeJS.Timeout };
+	private pending?: { turn: string; submission: string; timer: NodeJS.Timeout; draft: string; images: DraftImage[] };
 	private error?: string;
 	private started = false;
 	private closed = false;
@@ -313,8 +317,13 @@ class CopilotSession {
 		private readonly history: (current?: string) => Promise<void>, private readonly initialModel?: ChatModel) {
 		this.completion = new WorktreeCompletion(panel.cwd);
 		this.chatName = gui.drafts?.name('copilot', chat);
+		const saved = gui.drafts?.get('copilot', chat);
+		this.draft = saved?.text ?? '';
+		for (const file of saved?.files ?? []) this.files.add(file);
+		this.draftImages = gui.drafts?.getImages('copilot', chat) ?? [];
 		panel.onFile = file => {
 			this.files.add(path.relative(panel.cwd, file));
+			this.persistDraft();
 			this.publish();
 		};
 		panel.onMessage(value => void this.receive(value).catch(error => this.fail(error)));
@@ -331,7 +340,7 @@ class CopilotSession {
 		return Boolean(this.chat.nativeId || this.pending || this.host.state?.activeTurn || (this.host.state?.turns.length ?? 0) > 0);
 	}
 
-	setInitialDraft(text: string, files?: readonly string[], _images?: DraftImage[]): void {
+	setInitialDraft(text: string, files?: readonly string[], images?: DraftImage[]): void {
 		this.draft = text;
 		if (files?.length) {
 			for (const file of files) {
@@ -341,6 +350,8 @@ class CopilotSession {
 				}
 			}
 		}
+		if (images) this.draftImages = [...images];
+		this.persistDraft(true);
 		// The initial reset is sent on ready, after the unified driver has been attached.
 	}
 
@@ -351,7 +362,13 @@ class CopilotSession {
 				this.files.add(relative);
 			}
 		}
+		this.persistDraft();
 		this.publish();
+	}
+
+	private persistDraft(saveImages = false): void {
+		if (saveImages) this.gui.drafts?.saveImages('copilot', this.chat, this.draftImages);
+		this.gui.drafts?.save('copilot', this.chat, this.draft, [...this.files], this.draftImages.length > 0);
 	}
 
 	private effectiveChatName(): string | undefined {
@@ -564,6 +581,7 @@ class CopilotSession {
 					if (!paths.length) throw new Error('Drop a file from this worktree.');
 					const files = await Promise.all(paths.map(uri => droppedWorktreeFile(uri, this.panel.cwd, this.worktreeForFile)));
 					for (const file of files) this.files.add(path.relative(this.panel.cwd, file));
+					this.persistDraft();
 					this.publish();
 				}).catch(error => this.fail(error));
 				break;
@@ -582,10 +600,20 @@ class CopilotSession {
 			case 'openLink': await openTranscriptLink(input.href, this.panel.cwd); break;
 			case 'copyResponse': copyResponse(input.text); break;
 			case 'draft':
-				if (typeof input.text === 'string') this.draft = input.text;
+				if (typeof input.text === 'string') {
+					this.draft = input.text;
+					this.persistDraft();
+				}
+				break;
+			case 'draftImages':
+				this.draftImages = readDraftImages(input.images);
+				this.persistDraft(true);
 				break;
 			case 'removeFile':
-				if (typeof input.relative === 'string' && this.files.delete(input.relative)) this.publish();
+				if (typeof input.relative === 'string' && this.files.delete(input.relative)) {
+					this.persistDraft();
+					this.publish();
+				}
 				break;
 			case 'completionSearch':
 			case 'completionSelect':
@@ -597,17 +625,21 @@ class CopilotSession {
 					return;
 				}
 				const turn = randomUUID();
+				const draft = this.draft;
+				let images: DraftImage[] = [];
 				try {
 					await this.drops;
 					await this.verify();
 					if (this.closed) return;
 					this.error = undefined;
-					this.host.send(withFileReferences(input.text, [...this.files]), turn, parseChatImages(input.images));
+					const submitted = parseChatImages(input.images);
+					images = this.draftImages.filter(image => submitted.some(item => item.data === image.data && item.mimeType === image.mimeType));
+					this.host.send(withFileReferences(input.text, [...this.files]), turn, submitted);
 				} catch (error) {
 					void this.panel.webview.postMessage({ type: 'sendRejected', submission: input.submission });
 					throw error;
 				}
-				this.pending = { turn, submission: input.submission, timer: setTimeout(() => this.fail(new Error('Copilot did not acknowledge the turn.')), 30000) };
+				this.pending = { turn, submission: input.submission, draft, images, timer: setTimeout(() => this.fail(new Error('Copilot did not acknowledge the turn.')), 30000) };
 				break;
 			}
 			case 'stop': this.host.stop(); break;
@@ -635,6 +667,7 @@ class CopilotSession {
 				const file = kind === 'symbol' ? symbol?.file : await this.completion.resolve(kind, id);
 				if (!file) throw new Error('The reference is no longer available.');
 				this.files.add(path.relative(this.panel.cwd, file));
+				this.persistDraft();
 				this.publish();
 				void this.panel.webview.postMessage({ type, request, inserted: symbol?.label ?? '' });
 			}
@@ -647,6 +680,7 @@ class CopilotSession {
 		if (this.closed) return;
 		if (!this.chat.nativeId && (state.activeTurn || state.turns.length)) {
 			this.chat.nativeId = this.host.sessionId;
+			this.persistDraft(true);
 			this.chatName = this.chatName ?? this.gui.drafts?.name('copilot', this.chat);
 			this.panel.stateChanged();
 		}
@@ -663,11 +697,14 @@ class CopilotSession {
 			} else if (saved) this.host.options.restore(saved.model, saved.effort);
 		}
 		if (this.pending && state.activeTurn?.id === this.pending.turn) {
-			const { submission, timer } = this.pending;
+			const { submission, timer, draft, images } = this.pending;
 			clearTimeout(timer);
 			this.pending = undefined;
 			this.files.clear();
-			this.draft = '';
+			if (this.draft === draft) this.draft = '';
+			const sentImages = new Set(images);
+			this.draftImages = this.draftImages.filter(image => !sentImages.has(image));
+			this.persistDraft(true);
 			this.publish(false, submission);
 		} else if (!this.timer) {
 			this.timer = setTimeout(() => {
@@ -713,6 +750,7 @@ class CopilotSession {
 		const content = state ? transcript(state, reset) : { rows: [], approvals: [], turns: [] };
 		void this.panel.webview.postMessage({
 			type: 'update', reset, sent, chat: this.chat, draft: reset ? this.draft : undefined,
+			draftImages: reset ? this.draftImages : undefined,
 			...content, attachments: [...this.files], activeTurn: turn?.id,
 			state: { chatName, hasOlder: !!state?.turnsNextCursor, modelPicker: this.host.options.picker(loading), permission: this.host.options.permission,
 				canImages: this.host.options.canImages, busy: loading || !!turn, canStop: !!turn, waitingApproval: content.approvals.length > 0,
