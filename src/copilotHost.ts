@@ -113,6 +113,9 @@ export class CopilotHost {
 	private session?: string;
 	private unused = false;
 	private turnStart?: number;
+	private clientId?: string;
+	private initialPermissionPending = false;
+	private changingPermission?: { value: string; clientSeq: number; timer: NodeJS.Timeout; resolve(): void; reject(error: unknown): void };
 	state?: ChatState;
 
 	constructor(private readonly update: (state: ChatState) => void, private readonly fail: (error: unknown) => void) {}
@@ -121,13 +124,17 @@ export class CopilotHost {
 		return this.session;
 	}
 
+	get permissionBusy() {
+		return this.initialPermissionPending || Boolean(this.changingPermission);
+	}
+
 	async older() {
 		if (this.client && this.state?.turnsNextCursor) {
 			await this.client.request('fetchTurns', { channel: this.state.resource, cursor: this.state.turnsNextCursor });
 		}
 	}
 
-	async start(transport: AhpTransport, cwd: string, existing?: string) {
+	async start(transport: AhpTransport, cwd: string, existing?: string, initialPermission?: string) {
 		const { AhpClient } = await import('@microsoft/agent-host-protocol/client');
 		const protocol = this.protocol = await import('@microsoft/agent-host-protocol');
 		if (this.closed) return transport.close();
@@ -135,8 +142,9 @@ export class CopilotHost {
 		client.connect();
 		const root = 'ahp-root://';
 		const updates = client.attachSubscription(root);
+		this.clientId = randomUUID();
 		const init = await client.initialize({
-			clientId: randomUUID(), protocolVersions: [protocol.PROTOCOL_VERSION], initialSubscriptions: [root],
+			clientId: this.clientId, protocolVersions: [protocol.PROTOCOL_VERSION], initialSubscriptions: [root],
 		});
 		for (const { state } of init.snapshots) {
 			if ('agents' in state) this.options.catalog(state.agents);
@@ -160,20 +168,26 @@ export class CopilotHost {
 		if (!state || !isChatState(state)) throw new Error('Missing Copilot chat snapshot.');
 		this.options.session = session;
 		this.state = state;
-		this.update(state);
-		await Promise.all([updates, sessionUpdates.subscription, subscription].map(async stream => {
+		this.initialPermissionPending = !existing && Boolean(initialPermission);
+		const listening = Promise.all([updates, sessionUpdates.subscription, subscription].map(async stream => {
 			for await (const event of stream) {
 				if (event.type === 'authRequired') throw new Error('Sign in to GitHub Copilot in VS Code.');
 				if (event.type !== 'action') continue;
-				const { action, rejectionReason } = event.params;
+				const { action, channel: actionChannel, rejectionReason, origin } = event.params;
+				const changing = this.changingPermission;
+				const isPermissionEcho = changing && actionChannel === this.session && action.type === protocol.ActionType.SessionConfigChanged
+					&& origin && origin.clientId === this.clientId && origin.clientSeq === changing.clientSeq;
 				if (rejectionReason) {
-					this.fail(new Error(rejectionReason));
+					if (isPermissionEcho) this.finishPermission(new Error(rejectionReason));
+					else this.fail(new Error(rejectionReason));
 					continue;
 				}
 				if (action.type === 'root/agentsChanged') {
 					this.options.catalog(action.agents);
 				} else if (isSessionAction(action) && this.options.session) {
 					this.options.session = protocol.sessionReducer(this.options.session, action);
+					if (isPermissionEcho) this.finishPermission(this.options.session.config?.values.autoApprove === changing.value
+						? undefined : new Error('Copilot did not apply the requested permission.'));
 				} else if (isChatAction(action) && this.state) {
 					this.state = protocol.chatReducer(this.state, action);
 				} else {
@@ -181,22 +195,56 @@ export class CopilotHost {
 				}
 				if (this.state) {
 					if (this.state.activeTurn || this.state.turns.length) this.unused = false;
-					this.update(this.state);
+					if (!this.initialPermissionPending) this.update(this.state);
 				}
 			}
 		}));
-		if (!this.closed) throw new Error('Copilot Agent Host disconnected.');
+		try {
+			if (this.initialPermissionPending && initialPermission) {
+				try {
+					await Promise.race([this.setPermission(initialPermission), listening.then(() => {
+						throw new Error('Copilot Agent Host disconnected before applying permissions.');
+					})]);
+				} catch (error) {
+					// Publish the error before making the composer ready. The launch draft can be retried by the user.
+					if (!this.closed) this.fail(error);
+				} finally {
+					this.initialPermissionPending = false;
+				}
+			}
+			if (this.state && !this.closed) this.update(this.state);
+			await listening;
+			if (!this.closed) throw new Error('Copilot Agent Host disconnected.');
+		} finally {
+			this.finishPermission(new Error('Copilot Agent Host disconnected before applying permissions.'));
+		}
 	}
 
 	setPermission(value: string) {
 		if (!this.client || !this.protocol || !this.session || !this.options.approvals.some(item => item.value === value)) {
 			throw new Error('This Copilot permission is unavailable.');
 		}
-		this.client.dispatch(this.session, { type: this.protocol.ActionType.SessionConfigChanged, config: { autoApprove: value } });
+		if (this.changingPermission) throw new Error('Copilot is still applying permissions.');
+		if (this.options.session?.config?.values.autoApprove === value) return Promise.resolve();
+		const { clientSeq } = this.client.dispatch(this.session, { type: this.protocol.ActionType.SessionConfigChanged, config: { autoApprove: value } });
+		return new Promise<void>((resolve, reject) => {
+			const timer = setTimeout(() => this.finishPermission(new Error('Copilot did not acknowledge the permission change.')), 10000);
+			this.changingPermission = { value, clientSeq, timer, resolve, reject };
+		});
+	}
+
+	private finishPermission(error?: Error) {
+		const change = this.changingPermission;
+		if (!change) return;
+		this.changingPermission = undefined;
+		clearTimeout(change.timer);
+		if (error) change.reject(error);
+		else change.resolve();
 	}
 
 	send(text: string, turnId: string, images: ChatImage[] = []) {
 		if (!this.client || !this.protocol || !this.state || this.state.activeTurn) throw new Error('Copilot is not ready.');
+		if (this.permissionBusy) throw new Error('Copilot is still applying permissions.');
 		if (images.length && !this.options.canImages) throw new Error('Choose a model that supports images.');
 		const { MessageAttachmentKind } = this.protocol;
 		const attachments = images.map<MessageEmbeddedResourceAttachment>((image, index) => ({
@@ -243,6 +291,7 @@ export class CopilotHost {
 	async dispose() {
 		if (this.closed) return;
 		this.closed = true;
+		this.finishPermission(new Error('Copilot session closed before applying permissions.'));
 		const client = this.client;
 		if (!client) return;
 		try {

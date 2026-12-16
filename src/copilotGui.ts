@@ -17,7 +17,7 @@ import { needsAutoTitle, sanitizeSessionTitle, SessionNamer } from './sessionNam
 import { message, record } from './stdioRpc';
 import { WorktreeNode, worktreeName } from './tree';
 
-function connectCopilot() {
+export function connectCopilot() {
 	const cli = path.join(vscode.env.appRoot, 'bin', process.platform === 'win32' ? 'code-tunnel.exe' : 'code-tunnel');
 	return localTransport(cli);
 }
@@ -221,6 +221,7 @@ export class CopilotGui {
 			initialFiles?: readonly string[];
 			initialImages?: DraftImage[];
 			initialModel?: ChatModel;
+			initialPermission?: string;
 			onNewChat?: () => void;
 			onHistory?: (current?: string) => Promise<void>;
 		},
@@ -236,6 +237,7 @@ export class CopilotGui {
 			options?.onNewChat ?? (() => this.create(cwd, branch)),
 			options?.onHistory ?? (current => this.pickHistory(cwd, branch, panel.inSidebar ? 'sidebar' : 'editor', current)),
 			options?.initialModel,
+			options?.initialPermission,
 		);
 		if (options?.initialDraft !== undefined || options?.initialFiles?.length || options?.initialImages?.length) {
 			session.setInitialDraft(options.initialDraft ?? '', options.initialFiles, options.initialImages);
@@ -314,7 +316,8 @@ class CopilotSession {
 
 	constructor(private readonly gui: CopilotGui, private readonly panel: AgentPanel, private readonly branch: string, readonly chat: ChatIdentity, private readonly preferences: vscode.Memento,
 		private readonly worktreeForFile: WorktreeForFile, private readonly newChat: () => void,
-		private readonly history: (current?: string) => Promise<void>, private readonly initialModel?: ChatModel) {
+		private readonly history: (current?: string) => Promise<void>, private readonly initialModel?: ChatModel,
+		private readonly initialPermission?: string) {
 		this.completion = new WorktreeCompletion(panel.cwd);
 		this.chatName = gui.drafts?.name('copilot', chat);
 		const saved = gui.drafts?.get('copilot', chat);
@@ -537,7 +540,7 @@ class CopilotSession {
 				if (!this.started) {
 					this.started = true;
 					await this.verify();
-					await this.host.start(await connectCopilot(), this.panel.cwd, this.chat.nativeId);
+					await this.host.start(await connectCopilot(), this.panel.cwd, this.chat.nativeId, this.initialPermission);
 				}
 				break;
 			case 'history':
@@ -562,13 +565,25 @@ class CopilotSession {
 				break;
 			}
 			case 'permissions': {
+				this.publish();
+				void this.panel.webview.postMessage({ type: 'permissionsDone' });
+				break;
+			}
+			case 'selectPermission': {
 				try {
-					const options = this.host.options;
-					const choice = await vscode.window.showQuickPick(options.approvals.map(item => ({
-						...item, picked: item.label === options.permission,
-					})), { title: 'Copilot permissions' });
-					if (choice && !this.closed) this.host.setPermission(choice.value);
+					const choice = this.host.options.approvals.find(item => item.value === input.permission);
+					if (!choice) throw new Error('This Copilot permission is unavailable.');
+					if (choice.requiresConfirmation && input.confirmed !== true) {
+						throw new Error('Confirm this Copilot permission before applying it.');
+					}
+					const applied = this.host.setPermission(choice.value);
+					this.error = undefined;
+					this.publish();
+					await applied;
+				} catch (error) {
+					this.fail(error);
 				} finally {
+					this.publish();
 					void this.panel.webview.postMessage({ type: 'permissionsDone' });
 				}
 				break;
@@ -741,6 +756,7 @@ class CopilotSession {
 		});
 		if (!this.panel.visible) return;
 		const loading = !state && !this.error;
+		const permissionBusy = this.host.permissionBusy;
 		if (state) {
 			const first = state.turns[0]?.id;
 			reset ||= !this.loaded || (!!this.firstTurn && this.firstTurn !== first);
@@ -753,8 +769,10 @@ class CopilotSession {
 			draftImages: reset ? this.draftImages : undefined,
 			...content, attachments: [...this.files], activeTurn: turn?.id,
 			state: { chatName, hasOlder: !!state?.turnsNextCursor, modelPicker: this.host.options.picker(loading), permission: this.host.options.permission,
-				canImages: this.host.options.canImages, busy: loading || !!turn, canStop: !!turn, waitingApproval: content.approvals.length > 0,
-				status: loading ? 'Connecting to Agent Host…' : 'Copilot is working…', error: this.error },
+				permissionPicker: this.host.options.permissionPicker(loading || permissionBusy),
+				canImages: this.host.options.canImages, busy: loading || permissionBusy || !!turn, preparing: permissionBusy,
+				canStop: !!turn, waitingApproval: content.approvals.length > 0,
+				status: loading ? 'Connecting to Agent Host…' : permissionBusy ? 'Applying Copilot permissions…' : 'Copilot is working…', error: this.error },
 		});
 	}
 

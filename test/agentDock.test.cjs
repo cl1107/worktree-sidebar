@@ -296,6 +296,7 @@ test('AgentDock home keeps recent sessions collapsed until expanded, skips refre
 	});
 	await new Promise(resolve => setImmediate(resolve));
 
+	view.webview.emit({ type: 'selectAgent', agent: 'copilot' });
 	view.webview.emit({ type: 'startTask', cwd: '/repo/b', agent: 'copilot', text: 'Check tests' });
 	// Double click on openRecent should only invoke openRecent once
 	const openMsg = { type: 'openRecent', id: 'fresh', state: 'history', agent: 'codex', cwd: '/repo/b', nativeId: 'new' };
@@ -385,7 +386,7 @@ test('sidebar task launch validates image metadata and forwards image-only once'
 	assert.match(view.webview.posted.at(-1).error, /message or attach/);
 	view.webview.emit({ ...launch, images: [image] });
 	view.webview.emit({ ...launch, images: [image] });
-	assert.deepEqual(calls, [['/repo', 'codex', '', 'model', 'high', [image]]]);
+	assert.deepEqual(calls, [['/repo', 'codex', '', undefined, undefined, [image], undefined]]);
 	finish();
 	await new Promise(resolve => setImmediate(resolve));
 	assert.equal(view.webview.posted.at(-1).taskResult, 'started');
@@ -394,15 +395,17 @@ test('sidebar task launch validates image metadata and forwards image-only once'
 test('late model selection cannot overwrite the new agent’s saved home model', async () => {
 	const dock = new AgentDock(createContext());
 	const picker = model => ({
-		model: { label: model, value: model }, loading: false, busy: false, models: [], efforts: [],
+		model: { label: model, value: model }, loading: false, busy: false,
+		models: [{ value: 'codex-new', label: 'Codex New' }], efforts: [],
 	});
 	let resolveSelection;
 	dock.setLauncher({
 		restore: async () => false,
 		worktrees: () => [{ cwd: '/repo', label: 'master' }],
 		agents: () => [{ id: 'codex', label: 'Codex' }, { id: 'copilot', label: 'Copilot' }],
-		modelPicker: async agent => picker(agent + '-saved'),
-		selectModel: () => new Promise(resolve => { resolveSelection = resolve; }),
+		modelPicker: async (agent, cwd, signal, selection) => selection
+			? new Promise(resolve => { resolveSelection = resolve; })
+			: picker(agent + '-saved'),
 	});
 	const view = createFakeView();
 	dock.resolveWebviewView(view);
@@ -418,4 +421,101 @@ test('late model selection cannot overwrite the new agent’s saved home model',
 	resolveSelection(picker('codex-new'));
 	await new Promise(resolve => setImmediate(resolve));
 	assert.equal(view.webview.posted.at(-1).modelPicker.model.value, 'copilot-saved');
+});
+
+
+test('home stages confirmed permissions and model only for their matching new session', async () => {
+	const dock = new AgentDock(createContext());
+	const calls = [];
+	const modelRequests = [];
+	dock.setLauncher({
+		restore: async () => false,
+		worktrees: () => [{ cwd: '/repo', label: 'main' }, { cwd: '/other', label: 'other' }],
+		agents: () => [{ id: 'codex', label: 'Codex' }, { id: 'copilot', label: 'Copilot' }],
+		modelPicker: async (_agent, cwd, _signal, selected) => {
+			modelRequests.push(cwd);
+			return {
+				loading: false, model: { value: selected?.model ?? 'base', label: 'Model' },
+				models: [{ value: 'base', label: 'Base' }, { value: 'vision', label: 'Vision' }],
+				effort: { value: selected?.effort ?? 'low', label: 'Effort' },
+				efforts: [{ value: 'low', label: 'Low' }, { value: 'high', label: 'High' }],
+			};
+		},
+		permissionPicker: async () => ({ selected: 'default', options: [
+			{ value: 'default', label: 'Default' },
+			{ value: 'full', label: 'Full', requiresConfirmation: true },
+		] }),
+		startTask: async (...args) => { calls.push(args); },
+	});
+	const view = createFakeView();
+	const settle = () => new Promise(resolve => setImmediate(resolve));
+	dock.resolveWebviewView(view);
+	await settle();
+	view.webview.emit({ type: 'ready' });
+	await settle();
+	view.webview.emit({ type: 'selectWorktree', cwd: '/not-an-open-worktree' });
+	await settle();
+	assert.deepEqual(modelRequests, ['/repo']);
+	view.webview.emit({ type: 'selectPermission', permission: 'full' });
+	assert.equal(view.webview.posted.at(-1).permissionPicker.selected, 'default');
+	view.webview.emit({ type: 'selectPermission', permission: 'not-offered', confirmed: true });
+	assert.equal(view.webview.posted.at(-1).permissionPicker.selected, 'default');
+	view.webview.emit({ type: 'selectPermission', permission: 'full', confirmed: true });
+	assert.equal(view.webview.posted.at(-1).permissionPicker.selected, 'full');
+	view.webview.emit({ type: 'selectModel', model: 'vision' });
+	await settle();
+	view.webview.emit({ type: 'selectEffort', effort: 'high' });
+	await settle();
+	const request = { type: 'startTask', cwd: '/repo', agent: 'codex', text: 'test', permission: 'untrusted', model: 'untrusted' };
+	view.webview.emit({ ...request, cwd: '/other' });
+	await settle();
+	assert.equal(view.webview.posted.at(-1).taskResult, 'rejected');
+	view.webview.emit({ ...request, agent: 'copilot' });
+	await settle();
+	assert.equal(view.webview.posted.at(-1).taskResult, 'rejected');
+	view.webview.emit(request);
+	await settle();
+	assert.equal(view.webview.posted.at(-1).taskResult, 'rejected');
+	view.webview.emit({ ...request, permission: 'full', model: 'vision' });
+	await settle();
+	assert.deepEqual(calls, [
+		['/repo', 'codex', 'test', 'vision', 'high', [], 'full'],
+	]);
+});
+
+test('recent refresh keeps same-worktree rows, isolates switches, and reloads an interrupted first fetch', async () => {
+	const dock = new AgentDock(createContext());
+	const waiters = [];
+	const history = { id: 'a-history', cwd: '/a', state: 'history', agent: 'codex', nativeId: 'a-thread' };
+	dock.setLauncher({
+		restore: async () => false,
+		worktrees: () => [{ cwd: '/a', label: 'A' }, { cwd: '/b', label: 'B' }],
+		agents: () => [{ id: 'codex', label: 'Codex' }],
+		activeRecent: () => [],
+		recentSessions: (cwd, signal) => new Promise(resolve => waiters.push({ cwd, signal, resolve })),
+	});
+	const settle = () => new Promise(resolve => setImmediate(resolve));
+	const view = createFakeView();
+	dock.resolveWebviewView(view);
+	await settle();
+	view.webview.emit({ type: 'ready' });
+	view.webview.emit({ type: 'toggleRecent', expanded: true });
+	waiters[0].resolve({ items: [history], errors: {} });
+	await settle();
+	view.webview.emit({ type: 'refreshRecent' });
+	assert.deepEqual(view.webview.posted.at(-1).recent, [history]);
+	assert.equal(view.webview.posted.at(-1).recentLoading, true);
+	view.webview.emit({ type: 'selectWorktree', cwd: '/b' });
+	assert.equal(waiters[1].signal.aborted, true);
+	assert.equal(view.webview.posted.at(-1).recentCwd, '/b');
+	assert.deepEqual(view.webview.posted.at(-1).recent, []);
+	waiters[1].resolve({ items: [history], errors: {} });
+	await settle();
+	assert.deepEqual(view.webview.posted.at(-1).recent, []);
+	view.webview.emit({ type: 'toggleRecent', expanded: false });
+	view.webview.emit({ type: 'toggleRecent', expanded: true });
+	assert.equal(waiters[2].signal.aborted, true);
+	assert.equal(waiters[3].cwd, '/b');
+	assert.equal(view.webview.posted.at(-1).recentLoading, true);
+	await settle();
 });

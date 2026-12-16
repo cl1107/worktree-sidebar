@@ -35,6 +35,12 @@ const codexPermissions = {
 } as const;
 
 export type CodexPermission = keyof typeof codexPermissions;
+export type PermissionPickerState = {
+	selected: string;
+	options: { value: string; label: string; description?: string; requiresConfirmation?: boolean }[];
+	busy?: boolean;
+	unavailableReason?: string;
+};
 export const codexPermissionLabel = (mode: CodexPermission): string => codexPermissions[mode].label;
 export const codexLaunchPermission = (mode: CodexPermission) => codexPermissions[mode].launch;
 
@@ -52,13 +58,16 @@ export function codexTurnPermission(mode: CodexPermission, cwd: string) {
 	};
 }
 
-export async function chooseCodexPermission(current: CodexPermission, token: vscode.CancellationToken): Promise<CodexPermission | undefined> {
+export function readCodexPermission(value: unknown): CodexPermission | undefined {
+	return value === 'manual' || value === 'auto' || value === 'full' ? value : undefined;
+}
+
+export function codexPermissionPicker(current: CodexPermission = 'manual', busy = false): PermissionPickerState {
 	const modes: CodexPermission[] = ['manual', 'auto', 'full'];
-	const choice = await vscode.window.showQuickPick(modes.map(mode => ({
-		mode, label: codexPermissions[mode].label, detail: codexPermissions[mode].detail,
-		description: mode === current ? 'Current' : undefined,
-	})), { title: 'Codex Permissions' }, token);
-	return choice?.mode;
+	return { selected: current, busy, options: modes.map(mode => ({
+		value: mode, label: codexPermissions[mode].label, description: codexPermissions[mode].detail,
+		requiresConfirmation: mode === 'full',
+	})) };
 }
 
 export type CodexSkill = { type: 'skill'; name: string; path: string };

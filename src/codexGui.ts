@@ -9,7 +9,7 @@ import * as vscode from 'vscode';
 import { agentEditorHtml, openTranscriptLink } from './agentEditor';
 import { agentIcon } from './agentIcons';
 import {
-	chooseCodexPermission, codexLaunchPermission, CodexPermission, codexPermissionLabel, CodexSkill, codexTurnPermission,
+	codexLaunchPermission, CodexPermission, codexPermissionLabel, codexPermissionPicker, CodexSkill, codexTurnPermission, readCodexPermission,
 	copyResponse, withFileReferences,
 } from './chatComposer';
 import { ChatDiffs, ContextUsage, codexContextUsage, codexDeepLink, compactCodexChat, forkCodexChat, pickChatName, renameCodexChat, revertCodexChat } from './chatActions';
@@ -241,6 +241,7 @@ export class CodexGui implements vscode.Disposable {
 			initialFiles?: readonly string[];
 			initialImages?: DraftImage[];
 			initialModel?: ChatModel;
+			initialPermission?: string;
 		},
 	): ChatDriver {
 		const threadId = options?.threadId;
@@ -249,7 +250,9 @@ export class CodexGui implements vscode.Disposable {
 		const saved = options?.restored
 			? this.drafts.panelPermission('codex', chat)
 			: threadId ? undefined : this.globalState.get(permissionPreference);
-		const permission = saved === 'auto' || saved === 'full' ? saved : 'manual';
+		const initialPermission = readCodexPermission(options?.initialPermission);
+		if (options?.initialPermission !== undefined && !initialPermission) throw new Error('This Codex permission is unavailable.');
+		const permission = initialPermission ?? readCodexPermission(saved) ?? 'manual';
 		const model = options?.initialModel
 			?? this.drafts.model('codex', chat)
 			?? (threadId ? undefined : readChatModel(this.globalState.get(modelPreference)));
@@ -274,6 +277,10 @@ export class CodexGui implements vscode.Disposable {
 
 	defaultModelPreference(): ChatModel | undefined {
 		return readChatModel(this.globalState.get(modelPreference));
+	}
+
+	defaultPermissionPreference(): CodexPermission {
+		return readCodexPermission(this.globalState.get(permissionPreference)) ?? 'manual';
 	}
 
 	async homeModelPicker(preset: Preset, override?: ChatModel): Promise<ReturnType<typeof codexModelPickerState>> {
@@ -1315,7 +1322,12 @@ class CodexSession {
 				}
 				break;
 			case 'permissions':
-				if (this.operation || this.closed) {
+				this.flushNow();
+				if (!this.closed) void this.panel.webview.postMessage({ type: 'permissionsDone' });
+				break;
+			case 'selectPermission': {
+				const selected = readCodexPermission(input.permission);
+				if (!selected || (selected === 'full' && input.confirmed !== true) || this.operation || this.closed) {
 					if (!this.closed) {
 						void this.panel.webview.postMessage({ type: 'permissionsDone' });
 					}
@@ -1323,8 +1335,7 @@ class CodexSession {
 				}
 				this.run(async () => {
 					try {
-						const selected = await chooseCodexPermission(this.permissionMode, this.cancellation.token);
-						if (selected) {
+						if (this.permissionMode !== selected) {
 							this.permissionMode = selected;
 							this.gui.drafts.savePanelPermission('codex', this.chat, selected);
 							await this.gui.rememberPermission(selected);
@@ -1336,6 +1347,7 @@ class CodexSession {
 					}
 				});
 				break;
+			}
 			case 'loadModels':
 				void this.loadModels(true);
 				break;
@@ -1915,6 +1927,7 @@ class CodexSession {
 				model: this.selectedModel ?? this.effectiveModel,
 				modelPicker: codexModelPickerState(this.modelCatalog, this.selectedModel ?? this.effectiveModel, this.loadingModels || this.prewarming),
 				permission: codexPermissionLabel(this.permissionMode),
+				permissionPicker: codexPermissionPicker(this.permissionMode, Boolean(this.operation)),
 				canImages: true, canFork: Boolean(this.threadId),
 				hasOlder: typeof this.historyCursor === 'string',
 				error: this.error,

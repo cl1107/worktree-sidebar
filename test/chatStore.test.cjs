@@ -182,6 +182,28 @@ test('unsupported launch model keeps images and requires a deliberate retry', t 
 	assert.deepEqual(messages('send')[0].images, [idleImage]);
 });
 
+test('permission control stays in the webview and guards elevated choices', t => {
+	const { state, store, receive, messages } = mount(t);
+	const picker = { selected: 'manual', options: [
+		{ value: 'manual', label: 'Manual approval' },
+		{ value: 'full', label: 'Full access', requiresConfirmation: true },
+	] };
+	state(false, 'codex', 'a', { state: { busy: false, permissionPicker: picker } });
+	store.openPermissions(); client.flush();
+	assert.equal(store.openMenu(), 'permission');
+	store.choosePermission('fake', true);
+	store.choosePermission('full');
+	assert.deepEqual(messages('permissions'), []);
+	assert.deepEqual(messages('selectPermission'), []);
+	store.choosePermission('full', true); client.flush();
+	assert.deepEqual(messages('selectPermission'), [{ type: 'selectPermission', permission: 'full', confirmed: true }]);
+	assert.equal(store.canChooseAgent(), false);
+	state(false);
+	assert.equal(store.choosingPermission(), true);
+	receive({ type: 'permissionsDone' });
+	assert.equal(store.choosingPermission(), false);
+});
+
 for (const changeSession of [false, true]) {
 	test('image decoding respects ' + (changeSession ? 'session changes' : 'removals'), async t => {
 		const { store, state, messages } = mount(t);

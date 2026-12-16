@@ -55,10 +55,18 @@ test('Copilot binds the worktree, streams responses, confirms a tool, cancels an
 	assert.deepEqual(options.picker(false).models.map(item => item.value), ['vision', 'text']);
 	assert.throws(() => options.selectModel('blocked'));
 	assert.throws(() => host.setPermission('autoApprove'));
-	host.setPermission('assisted');
+	const permissionChange = host.setPermission('assisted');
 	const permission = await receive('dispatchAction');
 	assert.equal(permission.params.channel, channel);
 	assert.deepEqual(permission.params.action.config, { autoApprove: 'assisted' });
+	assert.equal(host.permissionBusy, true);
+	assert.throws(() => host.send('Wait for permissions', 'too-soon'), /applying permissions/);
+	server.send({ jsonrpc: '2.0', method: 'action', params: {
+		channel, action: permission.params.action, serverSeq: ++serverSeq,
+		origin: { clientId: init.params.clientId, clientSeq: permission.params.clientSeq },
+	} });
+	await permissionChange;
+	assert.equal(host.options.permissionPicker(false).selected, 'assisted');
 	options.selectModel('vision');
 	assert.equal(options.picker(false).effort.label, 'Low');
 	options.selectEffort('high');
@@ -95,6 +103,56 @@ test('Copilot binds the worktree, streams responses, confirms a tool, cancels an
 	assert.throws(() => host.send('Image', 'next', [image]), /supports images/);
 	await Promise.all([running, host.dispose()]);
 	assert.equal(await server.recv(), null);
+});
+
+test('Copilot applies the chosen Home permission before advertising launch readiness', async () => {
+	const { InMemoryTransport } = await import('@microsoft/agent-host-protocol/client');
+	const [transport, server] = InMemoryTransport.pair();
+	const updates = [];
+	const host = new CopilotHost(state => updates.push(state), assert.fail);
+	const running = host.start(transport, process.cwd(), undefined, 'assisted');
+	const read = async method => {
+		const frame = JSON.parse((await server.recv()).text);
+		assert.equal(frame.method, method);
+		return frame;
+	};
+	const reply = (frame, result) => server.send({ jsonrpc: '2.0', id: frame.id, result });
+	const init = await read('initialize');
+	reply(init, { protocolVersion: init.params.protocolVersions[0], snapshots: [], serverSeq: 0 });
+	const create = await read('createSession');
+	const { channel, workingDirectories } = create.params;
+	reply(create, null);
+	const chat = 'ahp-chat:/launch';
+	const session = await read('subscribe');
+	reply(session, { snapshot: { resource: channel, fromSeq: 0, state: {
+		provider: 'copilotcli', defaultChat: chat, workingDirectories, config: {
+			schema: { properties: { autoApprove: { sessionMutable: true, enum: ['default', 'assisted', 'autoApprove'], enumLabels: ['Ask', 'Assisted', 'Full'] } } },
+			values: { autoApprove: 'default', availableApprovalModes: ['default', 'assisted'] },
+		},
+	} } });
+	const subscribeChat = await read('subscribe');
+	reply(subscribeChat, { snapshot: { resource: chat, fromSeq: 0, state: { resource: chat, turns: [] } } });
+	const permission = await read('dispatchAction');
+	assert.equal(permission.params.channel, channel);
+	assert.equal(permission.params.action.config.autoApprove, 'assisted');
+	assert.equal(updates.length, 0);
+	assert.throws(() => host.send('No early prompt', 'early'), /applying permissions/);
+	assert.deepEqual(host.options.permissionPicker(true).options.map(item => [item.label, item.requiresConfirmation]), [['Ask', false], ['Assisted', true]]);
+	const ack = (seq, clientId) => server.send({ jsonrpc: '2.0', method: 'action', params: {
+		channel, action: permission.params.action, serverSeq: seq,
+		origin: { clientId, clientSeq: permission.params.clientSeq },
+	} });
+	ack(1, 'another-client');
+	await setImmediate();
+	assert.equal(updates.length, 0);
+	ack(2, init.params.clientId);
+	await setImmediate();
+	assert.equal(updates.length, 1);
+	assert.equal(host.permissionBusy, false);
+	assert.equal(host.options.permissionPicker(false).selected, 'assisted');
+	host.send('Ready', 'first');
+	assert.equal((await read('dispatchAction')).params.action.type, 'chat/turnStarted');
+	await Promise.all([running, host.dispose()]);
 });
 
 test('Copilot history follows all pages and isolates worktrees and providers', async () => {

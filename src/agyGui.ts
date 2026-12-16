@@ -10,7 +10,7 @@ import { ChatDrafts, ChatIdentity, ChatModel, readChatModel, DraftImage, newChat
 import { WorktreeCompletion, filterChatCompletions } from './chatCompletion';
 import { acpImageInput, chatImageDataUrl, parseChatImages, readWorktreeChatImage } from './chatImages';
 import { ChatQueue, QueuedPrompt } from './chatQueue';
-import { AgyOptions, AgySettingChoice } from './agyOptions';
+import { agyPermissionId, AgyOptions, AgyPermissionChoice, readAgyPermissionId } from './agyOptions';
 import { formatEffortLabel, ModelPickerState } from './codexModel';
 import { copyResponse, withFileReferences } from './chatComposer';
 import { agentEditorHtml, openTranscriptLink } from './agentEditor';
@@ -34,6 +34,7 @@ type PendingApproval = { id: RpcId; view: Approval };
 
 export class AgyGui implements vscode.Disposable {
 	private readonly sessions = new Set<AgySession>();
+	private readonly observedOptions = new Map<string, AgyOptions>();
 	private readonly icon: ReturnType<typeof agentIcon>;
 	private readonly media: vscode.Uri;
 	namer?: SessionNamer;
@@ -164,26 +165,31 @@ export class AgyGui implements vscode.Disposable {
 			initialFiles?: readonly string[];
 			initialImages?: DraftImage[];
 			initialModel?: ChatModel;
+			initialPermission?: string;
 		},
 	): ChatDriver {
 		const sessionId = options?.sessionId;
 		const chat = options?.chat ?? newChatIdentity(cwd, sessionId);
 		const number = 1 + Math.max(0, ...this.matching(cwd).map(session => session.number));
-		const preference = options?.restored
+		const initialPermission = readAgyPermissionId(options?.initialPermission);
+		if (options?.initialPermission !== undefined && !initialPermission) {
+			throw new Error('Invalid Antigravity permission mode.');
+		}
+		const preference = initialPermission ?? (options?.restored
 			? this.drafts.panelPermission('agy', chat)
-			: sessionId ? undefined : this.globalState.get(permissionPreference);
+			: sessionId ? undefined : this.globalState.get(permissionPreference));
 		const saved = record(preference);
 		const full = saved?.action === 'full';
 		const mode = saved?.action === 'option' ? string(saved.value) : undefined;
 		const model = options?.initialModel
 			?? this.drafts.model('agy', chat)
 			?? (sessionId ? undefined : readChatModel(this.globalState.get(modelPreference)));
-		const session = new AgySession(this, panel, cwd, branch, executable, number, this.version, full, mode, chat, model, sessionId);
+		const session = new AgySession(this, panel, cwd, branch, executable, number, this.version, full, mode, chat, model, sessionId, initialPermission?.action === 'option');
 		if (model && !sessionId) {
 			this.drafts.saveModel('agy', chat, model);
 		}
 		this.sessions.add(session);
-		if (full || mode) {
+		if (full || (mode && initialPermission?.action !== 'option')) {
 			this.drafts.savePanelPermission('agy', chat, full ? { action: 'full' } : { action: 'option', value: mode });
 		}
 		if (options?.initialDraft !== undefined || options?.initialFiles?.length || options?.initialImages?.length) {
@@ -203,6 +209,40 @@ export class AgyGui implements vscode.Disposable {
 		return readChatModel(this.globalState.get(modelPreference));
 	}
 
+	defaultPermissionPreference(): string {
+		const saved = record(this.globalState.get(permissionPreference));
+		const choice = readAgyPermissionId(saved?.action === 'option' ? 'mode:' + (string(saved.value) ?? '') : saved?.action);
+		return choice ? agyPermissionId(choice) : 'default';
+	}
+
+	observeOptions(cwd: string, options: AgyOptions): void {
+		this.observedOptions.delete(cwd);
+		this.observedOptions.set(cwd, options);
+		if (this.observedOptions.size > 24) this.observedOptions.delete(this.observedOptions.keys().next().value!);
+	}
+
+	homeModelPicker(cwd: string, preference = this.defaultModelPreference()): ModelPickerState {
+		const options = this.observedOptions.get(cwd);
+		const models = options?.pickerOptions('model') ?? [];
+		const efforts = options?.pickerOptions('thought_level') ?? [];
+		return {
+			loading: false,
+			model: models.find(item => item.value === preference?.model) ?? options?.selected('model')
+				?? (preference ? { value: preference.model, label: preference.model } : undefined),
+			effort: efforts.find(item => item.value === preference?.effort) ?? options?.selected('thought_level'),
+			models,
+			efforts,
+			effortLabel: 'Thinking level',
+		};
+	}
+
+	homePermissionPicker(cwd?: string) {
+		const options = (cwd ? this.observedOptions.get(cwd) : undefined) ?? new AgyOptions();
+		const picker = options.permissionPicker(false, false, undefined, true);
+		const preferred = this.defaultPermissionPreference();
+		return { ...picker, selected: picker.options.some(item => item.value === preferred) ? preferred : picker.selected };
+	}
+
 	newChat(session: AgySession): void {
 		const create = () => this.create(session.cwd, session.branch, session.executable);
 		if (session.panel.inSidebar && this.dock) {
@@ -212,8 +252,8 @@ export class AgyGui implements vscode.Disposable {
 		}
 	}
 
-	rememberPermission(choice: AgySettingChoice): Thenable<void> {
-		return this.globalState.update(permissionPreference, choice.action === 'full' ? { action: 'full' } : { action: 'option', value: choice.value });
+	rememberPermission(choice: AgyPermissionChoice): Thenable<void> {
+		return this.globalState.update(permissionPreference, choice);
 	}
 
 	rememberModel(model: ChatModel): Thenable<void> {
@@ -416,7 +456,7 @@ class AgySession {
 	private prewarming = false;
 	private applyingModel = false;
 	private choosingPermission = false;
-	private pendingPermission?: AgySettingChoice;
+	private pendingPermission?: AgyPermissionChoice;
 	private pendingModel?: string;
 	private pendingEffort?: string;
 	private error?: string;
@@ -437,6 +477,7 @@ class AgySession {
 		readonly chat: ChatIdentity,
 		private selectedModel: ChatModel | undefined,
 		public sessionId?: string,
+		private readonly strictInitialPermission = false,
 	) {
 		this.resumed = Boolean(sessionId);
 		this.completion = new WorktreeCompletion(cwd);
@@ -764,12 +805,17 @@ class AgySession {
 			}
 			const mode = this.initialMode;
 			if (mode && this.sessionId) {
+				this.initialMode = undefined;
 				if (this.options.offers('mode', mode)) {
 					await this.options.apply('mode', mode, this.sessionId, rpc);
+					if (this.strictInitialPermission) {
+						this.gui.drafts.savePanelPermission('agy', this.chat, { action: 'option', value: mode });
+					}
+				} else if (this.strictInitialPermission) {
+					throw new Error('Antigravity no longer offers the selected permission mode. Review the mode before sending again.');
 				} else {
 					void vscode.window.showWarningMessage('Antigravity does not offer your saved permission mode. This session uses the available default.');
 				}
-				this.initialMode = undefined;
 			}
 			const selected = this.selectedModel;
 			if (selected && this.sessionId) {
@@ -945,18 +991,38 @@ class AgySession {
 				this.drainQueue();
 				break;
 			case 'permissions':
-				if (this.choosingPermission || this.closed || this.stopping || (!this.prompting && (this.busy || this.approvals.size))) {
-					if (!this.closed) {
-						void this.panel.webview.postMessage({ type: 'permissionsDone' });
-					}
+				// Older webviews may request the current catalog; never open a native picker.
+				this.flushNow();
+				void this.panel.webview.postMessage({ type: 'permissionsDone' });
+				break;
+			case 'selectPermission': {
+				const choice = readAgyPermissionId(input.permission);
+				const valid = choice && (choice.action !== 'full' || input.confirmed === true)
+					&& (choice.action !== 'default' || this.options.pickerOptions('mode').length === 0)
+					&& (choice.action !== 'option' || this.options.offers('mode', choice.value));
+				if (!valid || this.choosingPermission || this.closed || this.stopping
+					|| (!this.prompting && (this.busy || this.prewarming || this.approvals.size))) {
+					if (!this.closed) void this.panel.webview.postMessage({ type: 'permissionsDone' });
 					break;
 				}
 				if (this.prompting) {
-					void this.choosePendingPermissions();
+					this.pendingPermission = choice;
+					this.flushNow();
+					void this.panel.webview.postMessage({ type: 'permissionsDone' });
 				} else {
-					this.run(() => this.choosePermissions());
+					this.run(async () => {
+						this.choosingPermission = true;
+						this.flushNow();
+						try {
+							await this.applyPermission(choice, await this.attach());
+						} finally {
+							this.choosingPermission = false;
+							if (!this.closed) void this.panel.webview.postMessage({ type: 'permissionsDone' });
+						}
+					});
 				}
 				break;
+			}
 			case 'loadModels':
 				if (!this.attached && !this.busy && !this.prewarming && !this.closed) {
 					this.prewarming = true;
@@ -1116,72 +1182,34 @@ class AgySession {
 		}
 	}
 
-	private async choosePermissions(): Promise<void> {
-		this.choosingPermission = true;
-		try {
-			let rpc = await this.attach();
-			const token = this.cancellation.token;
-			const choice = await this.options.pick('mode', token, this.fullAccess);
-			if (!choice || this.closed || this.approvals.size || !this.sessionId) {
-				return;
-			}
-			const full = choice.action === 'full';
-			if (full !== this.fullAccess) {
-				const previous = this.fullAccess;
-				this.rpc = undefined;
-				this.attached = false;
-				this.options = new AgyOptions();
-				rpc.close();
-				this.fullAccess = full;
-				try {
-					rpc = await this.attach();
-				} catch (error) {
-					this.fullAccess = previous;
-					throw error;
-				}
-			}
-			if (choice.action === 'option' && !this.closed) {
-				await this.options.apply('mode', choice.value, this.sessionId, rpc);
-			}
-			if (!this.closed) {
-				this.gui.drafts.savePanelPermission('agy', this.chat,
-					choice.action === 'full' ? { action: 'full' } : { action: 'option', value: choice.value });
-				await this.gui.rememberPermission(choice);
-			}
-		} finally {
-			this.choosingPermission = false;
-			if (!this.closed) {
-				void this.panel.webview.postMessage({ type: 'permissionsDone' });
+	private async applyPermission(choice: AgyPermissionChoice, rpc: StdioRpc): Promise<StdioRpc> {
+		if (this.closed || this.approvals.size || !this.sessionId) return rpc;
+		if (choice.action === 'option' && !this.options.offers('mode', choice.value)) {
+			throw new Error('Antigravity no longer offers the selected permission mode.');
+		}
+		const full = choice.action === 'full';
+		if (full !== this.fullAccess) {
+			const previous = this.fullAccess;
+			this.rpc = undefined;
+			this.attached = false;
+			this.options = new AgyOptions();
+			rpc.close();
+			this.fullAccess = full;
+			try {
+				rpc = await this.attach();
+			} catch (error) {
+				this.fullAccess = previous;
+				throw error;
 			}
 		}
-	}
-
-	private async choosePendingPermissions(): Promise<void> {
-		this.choosingPermission = true;
-		try {
-			const token = this.cancellation.token;
-			const full = this.pendingPermission ? this.pendingPermission.action === 'full' : this.fullAccess;
-			const currentMode = this.pendingPermission?.action === 'option' ? this.pendingPermission.value : undefined;
-			const choice = await this.options.pick('mode', token, full, currentMode);
-			if (!choice || this.closed) {
-				return;
-			}
-			this.pendingPermission = choice;
-			this.gui.drafts.savePanelPermission('agy', this.chat,
-				choice.action === 'full' ? { action: 'full' } : { action: 'option', value: choice.value });
+		if (choice.action === 'option' && !this.closed) {
+			await this.options.apply('mode', choice.value, this.sessionId, rpc);
+		}
+		if (!this.closed) {
+			this.gui.drafts.savePanelPermission('agy', this.chat, choice);
 			await this.gui.rememberPermission(choice);
-		} catch (error) {
-			if (!this.closed) {
-				this.error = this.gui.report(error);
-			}
-		} finally {
-			this.choosingPermission = false;
-			if (!this.closed) {
-				void this.panel.webview.postMessage({ type: 'permissionsDone' });
-				this.schedule();
-				this.drainQueue();
-			}
 		}
+		return rpc;
 	}
 
 	private stageModelOption(category: 'model' | 'thought_level', value: string): void {
@@ -1223,31 +1251,7 @@ class AgySession {
 			return;
 		}
 
-		if (permission) {
-			const full = permission.action === 'full';
-			if (full !== this.fullAccess) {
-				const previous = this.fullAccess;
-				this.rpc = undefined;
-				this.attached = false;
-				this.options = new AgyOptions();
-				rpc.close();
-				this.fullAccess = full;
-				try {
-					rpc = await this.attach();
-				} catch (error) {
-					this.fullAccess = previous;
-					throw error;
-				}
-			}
-			if (permission.action === 'option' && this.sessionId && !this.closed) {
-				await this.options.apply('mode', permission.value, this.sessionId, rpc);
-			}
-			if (!this.closed) {
-				this.gui.drafts.savePanelPermission('agy', this.chat,
-					permission.action === 'full' ? { action: 'full' } : { action: 'option', value: permission.value });
-				await this.gui.rememberPermission(permission);
-			}
-		}
+		if (permission) rpc = await this.applyPermission(permission, rpc);
 
 		if ((model !== undefined || effort !== undefined) && this.sessionId && !this.closed) {
 			this.applyingModel = true;
@@ -1740,12 +1744,13 @@ class AgySession {
 		const shownEffort = pendingEffortOption
 			?? this.options.selected('thought_level')
 			?? (!this.attached && this.selectedModel?.effort ? { value: this.selectedModel.effort, label: formatEffortLabel(this.selectedModel.effort) } : undefined);
-		const pendingPermission = this.pendingPermission;
-		const permission = pendingPermission
-			? (pendingPermission.action === 'full'
-				? 'Full access'
-				: this.options.pickerOptions('mode').find(item => item.value === pendingPermission.value)?.label ?? pendingPermission.value)
-			: (this.fullAccess ? 'Full access' : this.options.label('mode'));
+		if (this.attached) this.gui.observeOptions(this.cwd, this.options);
+		const permissionPicker = this.options.permissionPicker(
+			this.fullAccess,
+			this.prewarming || this.choosingPermission || this.stopping || (!this.prompting && (this.busy || this.approvals.size > 0)),
+			this.pendingPermission,
+		);
+		const permission = permissionPicker.options.find(item => item.value === permissionPicker.selected)?.label;
 		const modelPicker: ModelPickerState = {
 			loading: this.prewarming || (!this.attached && this.busy),
 			busy: this.applyingModel,
@@ -1761,7 +1766,7 @@ class AgySession {
 			state: {
 				model: shownModel ? { model: shownModel.label, effort: shownEffort?.label } : this.attached ? undefined : this.selectedModel,
 				modelPicker,
-				permission,
+				permission, permissionPicker,
 				status: this.status(), preparing: this.prewarming,
 				waitingApproval: this.approvals.size > 0,
 				busy: this.busy || this.approvals.size > 0, canStop: this.prompting && !this.stopping, chatName: this.chatName, usage: this.usage,

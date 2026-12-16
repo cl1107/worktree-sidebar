@@ -6,7 +6,6 @@ import {
 	CloseIcon,
 	FileIcon,
 	ImageIcon,
-	ShieldIcon,
 	SkillIcon,
 	SteerIcon,
 	StopIcon,
@@ -16,6 +15,7 @@ import { IMAGE_ACCEPT, RING_CIRCUMFERENCE, imageDataUrl, isImageFile } from '../
 import { type CompletionController, CompletionPopup } from './CompletionPopup';
 import { AgentPicker } from './AgentPicker';
 import { ModelPickers } from './ModelPickers';
+import { PermissionPicker } from './PermissionPicker';
 import { QueuedList } from './QueuedList';
 
 export function Composer(): JSX.Element {
@@ -343,19 +343,21 @@ export function Composer(): JSX.Element {
 							<SkillIcon />
 							<span>Skill</span>
 						</button>
-						<button
+						<PermissionPicker
 							id="permissions"
-							hidden={chat.activeAgentId() === 'copilot' && !chat.store.serverState?.permission}
-							class="ghost tool-btn"
-							type="button"
-							aria-label="Choose chat permissions"
-							title="Choose chat permissions"
+							picker={chat.permissionPicker()}
+							fallbackLabel={chat.store.serverState?.permission}
 							disabled={toolsDisabled()}
-							onClick={() => chat.openPermissions()}
-						>
-							<ShieldIcon />
-							<span id="permissions-label">{chat.store.serverState?.permission ?? 'Permissions'}</span>
-						</button>
+							open={chat.openMenu() === 'permission'}
+							openMenu={() => {
+								chat.hooks.closeCompletion();
+								chat.setOpenMenu('permission');
+							}}
+							closeMenu={() => {
+								if (chat.openMenu() === 'permission') chat.setOpenMenu(null);
+							}}
+							choose={chat.choosePermission}
+						/>
 					</div>
 
 					<div class="composer-right">

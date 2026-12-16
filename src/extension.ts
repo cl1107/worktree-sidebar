@@ -1,4 +1,7 @@
-import { CopilotGui, copilotWebviewType } from './copilotGui';
+import { connectCopilot, CopilotGui, copilotWebviewType } from './copilotGui';
+import { copilotPermissionPicker } from './copilotOptions';
+import { CopilotHomeCatalog } from './homeModelCatalog';
+import { codexPermissionPicker } from './chatComposer';
 import { HistoryGroupNode, SessionNode, SessionTree } from './sessionTree';
 import {
 	AgentDock,
@@ -54,6 +57,7 @@ export async function activate(context: vscode.ExtensionContext) {
 	const agy: AgyGui = new AgyGui(context.extensionUri, version, log, () => tree.changed.fire(undefined), context.globalState, drafts, chatDiffs, undefined, dock);
 	const copilot = new CopilotGui(media, dock, () => tree.changed.fire(undefined), log,
 		context.globalState, location => tree.activeWorktree(location)?.location);
+	const copilotHomeCatalog = new CopilotHomeCatalog(connectCopilot);
 	const freehand = new FreehandGui(context.extensionUri, log, () => tree.changed.fire(undefined), dock);
 	let gitApi: GitApi | undefined;
 	const tree = new WorktreeTree(log, node => terminals.count(node), () => gitApi?.repositories.map(repo => repo.rootUri) ?? [],
@@ -818,6 +822,7 @@ export async function activate(context: vscode.ExtensionContext) {
 			reuseBlank?: boolean;
 			initialDraft?: string;
 			initialModel?: { model: string; effort?: string };
+			initialPermission?: string;
 			initialImages?: DraftImage[];
 			autoSendText?: string;
 		},
@@ -888,31 +893,28 @@ export async function activate(context: vscode.ExtensionContext) {
 				}));
 		},
 		agents: () => CHAT_AGENTS.map(id => ({ id, label: agentDisplayName(id) })),
-		async modelPicker(agent) {
+		async modelPicker(agent, cwd, signal, selection) {
 			if (agent === 'codex') {
-				return codex.homeModelPicker(terminals.get('codex'));
+				const picker = await codex.homeModelPicker(terminals.get('codex'), selection);
+				return picker.models.length ? picker : { ...picker, unavailableReason: 'Codex did not advertise available models.' };
 			}
-			const saved = agent === 'agy' ? agy.defaultModelPreference() : copilot.defaultModelPreference();
-			return {
-				loading: false,
-				busy: false,
-				model: saved ? { value: saved.model, label: saved.model } : undefined,
-				effort: saved?.effort ? { value: saved.effort, label: saved.effort } : undefined,
-				models: [],
-				efforts: [],
+			if (agent === 'agy') {
+				const picker = agy.homeModelPicker(cwd, selection);
+				return picker.models.length ? picker : {
+					...picker, unavailableReason: 'Open an Antigravity session in this worktree once to load its available models.',
+				};
+			}
+			const picker = await copilotHomeCatalog.picker(cwd, signal, selection ?? copilot.defaultModelPreference());
+			return picker.models.length ? picker : { ...picker, unavailableReason: 'The local Copilot Agent Host did not advertise available models.' };
+		},
+		async permissionPicker(agent, cwd, signal) {
+			if (agent === 'codex') return codexPermissionPicker(codex.defaultPermissionPreference());
+			if (agent === 'agy') return agy.homePermissionPicker(cwd);
+			const { config } = await copilotHomeCatalog.get(cwd, signal);
+			const picker = copilotPermissionPicker(config);
+			return picker?.options.length ? picker : {
+				selected: '', options: [], unavailableReason: 'This Copilot Agent Host advertises permission modes only inside a session.',
 			};
-		},
-		async selectModel(agent, model, effort) {
-			if (agent === 'codex') {
-				return codex.selectHomeModel(terminals.get('codex'), model, effort);
-			}
-			return undefined;
-		},
-		async selectEffort(agent, effort) {
-			if (agent === 'codex') {
-				return codex.selectHomeEffort(terminals.get('codex'), effort);
-			}
-			return undefined;
 		},
 		activeRecent(cwd) {
 			return sessionManager.activeSessions(cwd)
@@ -927,7 +929,7 @@ export async function activate(context: vscode.ExtensionContext) {
 				errors: result.errors,
 			};
 		},
-		async startTask(cwd, agent, text, model, effort, images) {
+		async startTask(cwd, agent, text, model, effort, images, initialPermission) {
 			const node = tree.activeWorktree(cwd);
 			if (!node || node.location !== cwd) {
 				throw new Error('This worktree is no longer available.');
@@ -937,6 +939,7 @@ export async function activate(context: vscode.ExtensionContext) {
 				target: 'sidebar',
 				reuseBlank: false,
 				initialModel: model ? { model, effort } : undefined,
+				initialPermission,
 				initialDraft: text,
 				initialImages: images,
 				autoSendText: text,

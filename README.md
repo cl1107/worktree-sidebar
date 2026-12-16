@@ -55,6 +55,7 @@ code --install-extension cl1107.worktree-sidebar
 ### Sessions 会话列表、辅助侧边栏与快捷引用
 
 - **Agent 首页**：在辅助侧边栏选好 worktree 和 Agent 后可以直接发起任务。支持粘贴、拖入或选择 PNG、JPEG、GIF、WebP 图片，也可以只发送图片。启动失败时保留草稿；如果模型不支持图片，可以更换模型或移除附件后再发送。近期会话、可用模型选项也在首页显示。有对话记录后切换 Agent 时，可以选择交接；确认后会生成一份临时上下文草稿，原会话不会关闭。请检查草稿和引用文件后再发送。
+- **模型和权限**：首页的设置应用于当前 Agent 和 worktree 即将新建的会话，不会修改其他会话。Codex 和 Copilot 在提供选项时可直接选择模型；Antigravity 的模型列表需先在该 worktree 连上一次。首页和会话内的权限菜单都在 WebView 内，免审批权限需要再次确认；工具审批仍由各 Agent 按选定模式处理。
 - **Sessions 视图**：位于 Worktrees 侧栏顶部，按 worktree 分组列出所有已打开的 Agent GUI 与终端会话，实时标注 `Working`、`Unread`、`Side Bar` 状态。点击任意会话即可快速聚焦并联动定位所属 worktree；支持行内新建会话、一键移入/移出辅助侧边栏和关闭会话。
 - **辅助侧边栏停靠**：可在 Codex、Antigravity、Freehand 或 Copilot 的编辑器标题栏按钮、**编辑器标签页右键菜单**，或 **Sessions 视图** 行内选择 **Move Agent to Secondary Side Bar**（或 **Move Session to Secondary Side Bar**）将当前会话移到辅助侧边栏（默认在右侧）；选择 **Move Agent to Editor** 可移回编辑器。辅助侧边栏一次显示一个会话，换入其他会话时原会话会自动回到编辑器。也可以将 `worktreeSidebar.guiLocation` 设为 `"sidebar"`，让新建 GUI 会话默认直接打开在辅助侧边栏。
 - **代码与文件快捷引用**：在代码编辑器中按 **⌘⌥K**（Windows / Linux 用 **Ctrl+Alt+K**），可将所选代码、相对路径和行号添加到当前 worktree 的 Agent 草稿；没有选区时添加当前文件引用。也可以通过编辑器右键菜单 **Add Selection to Agent** / **Add Current File to Agent** 分别添加。同一 worktree 打开多个 GUI 时，会先选择目标会话；引用内容填入草稿后由你确认发送。

@@ -83,6 +83,14 @@ export type ModelPickerState = {
 	models: PickerOption[];
 	efforts: PickerOption[];
 	effortLabel?: string;
+	unavailableReason?: string;
+};
+
+export type PermissionPickerState = {
+	selected: string;
+	options: { value: string; label: string; description?: string; requiresConfirmation?: boolean }[];
+	busy?: boolean;
+	unavailableReason?: string;
 };
 
 export type ContextUsage = {
@@ -103,6 +111,7 @@ export type ChatState = {
 	model?: { model?: string; effort?: string };
 	modelPicker?: ModelPickerState;
 	permission?: string;
+	permissionPicker?: PermissionPickerState;
 	canImages?: boolean;
 	canFork?: boolean;
 	hasOlder?: boolean;
@@ -202,7 +211,9 @@ export type HostMessage =
 		selectedAgent: ChatAgentId;
 		agents: AgentOption[];
 		modelPicker?: ModelPickerState;
+		permissionPicker?: PermissionPickerState;
 		recent: HomeRecentItem[];
+		recentCwd?: string;
 		recentExpanded?: boolean;
 		recentLoading?: boolean;
 		recentErrors?: Partial<Record<ChatAgentId, string>>;
@@ -220,6 +231,7 @@ export type WebviewMessage =
 	| { type: 'older' }
 	| { type: 'chatActions' }
 	| { type: 'permissions' }
+	| { type: 'selectPermission'; permission: string; confirmed?: boolean }
 	| { type: 'loadModels' }
 	| { type: 'selectAgent'; agent: ChatAgentId }
 	| { type: 'selectModel'; model: string }
@@ -227,7 +239,7 @@ export type WebviewMessage =
 	| { type: 'selectWorktree'; cwd: string }
 	| { type: 'toggleRecent'; expanded: boolean }
 	| { type: 'refreshRecent' }
-	| { type: 'startTask'; cwd: string; agent: ChatAgentId; text: string; images?: DraftImage[]; model?: string; effort?: string }
+	| { type: 'startTask'; cwd: string; agent: ChatAgentId; text: string; images?: DraftImage[]; model?: string; effort?: string; permission?: string }
 	| { type: 'openRecent'; id: string; state: 'active' | 'history'; agent: SessionAgentId; cwd: string; nativeId?: string }
 	| { type: 'searchSessions'; cwd?: string }
 	| { type: 'viewAllSessions' }

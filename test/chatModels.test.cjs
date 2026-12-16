@@ -76,6 +76,35 @@ test('a new Antigravity chat applies its own saved model and effort before use',
 	assert.deepEqual(values, { model: 'gemini-b', thought_level: 'high' });
 });
 
+test('Antigravity Home default overrides saved full access and a stale requested mode blocks startup', async () => {
+	const state = store();
+	await state.update('agyGui.defaultPermission', { action: 'full' });
+	const log = { error: assert.fail };
+	const drafts = new ChatDrafts(store(), log);
+	const gui = new AgyGui({}, 'test', log, () => {}, state, drafts, {});
+	const panel = () => ({
+		onDidDispose() {}, onDidChangeViewState() {}, onMessage() {}, updateSession() {}, stateChanged() {},
+		webview: { async postMessage() {} },
+	});
+	const fallback = gui.attachSurface(panel(), '/tree', 'main', 'agy', { initialPermission: 'default' });
+	assert.equal(fallback.fullAccess, false);
+	assert.equal(gui.defaultPermissionPreference(), 'full');
+	assert.equal(gui.homePermissionPicker('/tree').selected, 'full');
+	assert.throws(() => gui.attachSurface(panel(), '/tree', 'main', 'agy', { initialPermission: 'unknown' }), /Invalid Antigravity permission/);
+	const session = gui.attachSurface(panel(), '/tree', 'main', 'agy', { initialPermission: 'mode:unavailable' });
+	const calls = [];
+	session.rpc = {
+		request: async method => {
+			calls.push(method);
+			return { sessionId: 'new-session', modes: { currentModeId: 'ask', availableModes: [{ id: 'ask', name: 'Ask' }] } };
+		},
+		close() {},
+	};
+	await assert.rejects(session.attach(), /no longer offers the selected permission mode/);
+	assert.deepEqual(calls, ['session/new']);
+	assert.equal(drafts.panelPermission('agy', session.chat), undefined);
+});
+
 for (const firstEvent of ['tool', 'permission']) {
 	test('Antigravity acknowledges a prompt when the first event is ' + firstEvent, async () => {
 		const log = { error: assert.fail };
@@ -309,7 +338,7 @@ test('Codex allows changing model, effort, and permissions during an active turn
 			async postMessage(message) { posted.push(message); },
 		},
 	});
-	vscode.window.showQuickPick = async items => items.find(item => item.mode === 'full');
+	vscode.window.showQuickPick = async () => assert.fail('Permissions should not open a native picker');
 	try {
 		const gui = new CodexGui({}, 'test', log, () => {}, () => undefined, state, drafts, {});
 		const session = gui.create('/tree-a', 'feat/mid-turn', 'codex');
@@ -345,7 +374,7 @@ test('Codex allows changing model, effort, and permissions during an active turn
 		session.receive({ type: 'send', text: 'Next message', submission: 'sub-2', images: [] });
 		session.receive({ type: 'selectModel', model: 'gpt-5.4-mini' });
 		session.receive({ type: 'selectEffort', effort: 'high' });
-		session.receive({ type: 'permissions' });
+		session.receive({ type: 'selectPermission', permission: 'full', confirmed: true });
 		await new Promise(resolve => setTimeout(resolve, 60));
 
 		assert.deepEqual(session.selectedModel, { model: 'gpt-5.4-mini', effort: 'high' });
@@ -384,7 +413,7 @@ test('Antigravity stages model, effort, and permission changes during a turn and
 			async postMessage(message) { posted.push(message); },
 		},
 	});
-	vscode.window.showQuickPick = async items => items.find(item => item.action === 'option' && item.value === 'auto');
+	vscode.window.showQuickPick = async () => assert.fail('Antigravity permissions must stay in the webview');
 	try {
 		const gui = new AgyGui({}, 'test', log, () => {}, state, drafts, {});
 		gui.create('/tree-b', 'feat/mid-turn', 'agy');
@@ -441,6 +470,9 @@ test('Antigravity stages model, effort, and permission changes during a turn and
 		session.receive({ type: 'selectModel', model: 'gemini-flash' });
 		session.receive({ type: 'selectEffort', effort: 'high' });
 		session.receive({ type: 'permissions' });
+		session.receive({ type: 'selectPermission', permission: 'mode:unknown' });
+		session.receive({ type: 'selectPermission', permission: 'full' });
+		session.receive({ type: 'selectPermission', permission: 'mode:auto' });
 		await new Promise(resolve => setTimeout(resolve, 60));
 
 		// No config RPC sent mid-turn, but UI state reflects pending selections and permissionsDone fired.
@@ -450,6 +482,10 @@ test('Antigravity stages model, effort, and permission changes during a turn and
 		assert.equal(midTurnState.modelPicker.model.value, 'gemini-flash');
 		assert.equal(midTurnState.modelPicker.effort.value, 'high');
 		assert.equal(midTurnState.permission, 'Auto');
+		assert.equal(midTurnState.permissionPicker.selected, 'mode:auto');
+		assert.equal(midTurnState.permissionPicker.options.find(item => item.value === 'full').requiresConfirmation, true);
+		assert.ok(gui.homeModelPicker('/tree-b').models.some(item => item.value === 'gemini-flash'));
+		assert.equal(gui.homeModelPicker('/unobserved').models.length, 0);
 
 		// Finish first prompt; pending settings must apply before the second prompt starts.
 		finishFirstPrompt({ stopReason: 'end_turn' });

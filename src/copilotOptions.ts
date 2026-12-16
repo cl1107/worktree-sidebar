@@ -8,6 +8,17 @@ function choices(schema?: ConfigPropertySchema) {
 	}] : []) ?? [];
 }
 
+export function copilotPermissionPicker(config?: SessionState['config'], busy = false) {
+	const schema = config?.schema.properties.autoApprove;
+	const allowed = config?.values.availableApprovalModes;
+	const options = !schema?.sessionMutable ? [] : choices(schema)
+		.filter(item => !Array.isArray(allowed) || allowed.includes(item.value))
+		.map(item => ({ ...item, requiresConfirmation: !['default', 'manual', 'ask', 'prompt'].includes(item.value) }));
+	const current = config?.values.autoApprove;
+	const selected = typeof current === 'string' ? current : options.find(item => item.default)?.value ?? '';
+	return { selected, options, busy };
+}
+
 export class CopilotOptions {
 	private models: SessionModelInfo[] = [];
 	private model?: SessionModelInfo;
@@ -75,11 +86,11 @@ export class CopilotOptions {
 	}
 
 	get approvals() {
-		const config = this.session?.config;
-		const schema = config?.schema.properties.autoApprove;
-		const allowed = config?.values.availableApprovalModes;
-		if (!schema?.sessionMutable) return [];
-		return choices(schema).filter(item => !Array.isArray(allowed) || allowed.includes(item.value));
+		return this.permissionPicker(false).options;
+	}
+
+	permissionPicker(busy: boolean) {
+		return copilotPermissionPicker(this.session?.config, busy);
 	}
 
 	get permission() {

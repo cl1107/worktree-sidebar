@@ -11,6 +11,7 @@ export type PickerOption = {
 
 export type ModelPickerState = {
 	loading: boolean;
+	unavailableReason?: string;
 	busy?: boolean;
 	model?: { value: string; label: string };
 	effort?: { value: string; label: string };

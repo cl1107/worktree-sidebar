@@ -24,6 +24,7 @@ export type UnifiedOpenOptions = {
 	initialFiles?: readonly string[];
 	initialImages?: DraftImage[];
 	initialModel?: ChatModel;
+	initialPermission?: string;
 	autoSendText?: string;
 };
 
@@ -186,7 +187,7 @@ export class UnifiedGui implements vscode.Disposable {
 		const target = options?.target;
 
 		const canReuseBlank = options?.reuseBlank && !options.restored && options.autoSendText === undefined
-			&& !options.initialDraft && !options.initialFiles?.length && !options.initialImages?.length && !options.initialModel;
+			&& !options.initialDraft && !options.initialFiles?.length && !options.initialImages?.length && !options.initialModel && !options.initialPermission;
 		const existing = options?.nativeId
 			? this.findByNativeId(agent, cwd, options.nativeId)
 			: canReuseBlank ? this.findBlank(cwd, agent) : undefined;
@@ -276,6 +277,7 @@ export class UnifiedGui implements vscode.Disposable {
 			initialFiles?: readonly string[];
 			initialImages?: DraftImage[];
 			initialModel?: ChatModel;
+			initialPermission?: string;
 			onNewChat?: () => void;
 			onHistory?: () => Promise<void>;
 		},
@@ -290,6 +292,7 @@ export class UnifiedGui implements vscode.Disposable {
 				initialFiles: options?.initialFiles,
 				initialImages: options?.initialImages,
 				initialModel: options?.initialModel,
+				initialPermission: options?.initialPermission,
 			});
 		}
 		if (agent === 'agy') {
@@ -301,6 +304,7 @@ export class UnifiedGui implements vscode.Disposable {
 				initialFiles: options?.initialFiles,
 				initialImages: options?.initialImages,
 				initialModel: options?.initialModel,
+				initialPermission: options?.initialPermission,
 			});
 		}
 		return this.copilot.attachSurface(panelLike, cwd, branch, {
@@ -310,6 +314,7 @@ export class UnifiedGui implements vscode.Disposable {
 			initialFiles: options?.initialFiles,
 			initialImages: options?.initialImages,
 			initialModel: options?.initialModel,
+			initialPermission: options?.initialPermission,
 			onNewChat: options?.onNewChat,
 			onHistory: options?.onHistory ? () => options.onHistory!() : undefined,
 		});
@@ -372,6 +377,7 @@ export class UnifiedChatSession {
 			initialFiles: options?.initialFiles,
 			initialImages: options?.initialImages,
 			initialModel: options?.initialModel,
+			initialPermission: options?.initialPermission,
 		});
 
 		panel.serialize = () => ({ agent: this.activeAgent, chat: { ...this.driver.chat } });
@@ -443,6 +449,7 @@ export class UnifiedChatSession {
 			initialFiles?: readonly string[];
 			initialImages?: DraftImage[];
 			initialModel?: ChatModel;
+			initialPermission?: string;
 		},
 	): void {
 		const proxy = new ProxySurface(

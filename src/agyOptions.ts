@@ -6,6 +6,16 @@ import { record } from './stdioRpc';
 
 export type AgyChoice = vscode.QuickPickItem & { value: string };
 export type AgySettingChoice = { action: 'option'; value: string } | { action: 'full' };
+export type AgyPermissionChoice = AgySettingChoice | { action: 'default' };
+export const agyPermissionId = (choice: AgyPermissionChoice): string =>
+	choice.action === 'option' ? 'mode:' + choice.value : choice.action;
+
+export function readAgyPermissionId(value: unknown): AgyPermissionChoice | undefined {
+	if (value === 'full' || value === 'default') return { action: value };
+	if (typeof value !== 'string' || !value.startsWith('mode:')) return;
+	const mode = value.slice(5);
+	if (mode && mode.length <= 256 && !/[\x00-\x1f\x7f]/.test(mode)) return { action: 'option', value: mode };
+}
 type Select = { id: string; current: string; choices: AgyChoice[] };
 
 function choices(value: unknown, key: 'id' | 'value'): AgyChoice[] {
@@ -116,21 +126,33 @@ export class AgyOptions {
 		}));
 	}
 
-	async pick(category: string, token: vscode.CancellationToken, fullAccess?: boolean, currentOverride?: string): Promise<AgySettingChoice | undefined> {
-		const option = this.options.get(category) ?? (category === 'mode' ? this.legacyMode : undefined);
-		const current = currentOverride ?? option?.current;
+	permissionPicker(fullAccess: boolean, busy = false, staged?: AgyPermissionChoice, includeDefault = false) {
+		const current = this.selected('mode');
+		const choices = this.pickerOptions('mode')
+			.filter(item => readAgyPermissionId('mode:' + item.value))
+			.map(({ value, label, description }) => ({ value: 'mode:' + value, label, description }));
+		return {
+			selected: staged ? agyPermissionId(staged) : fullAccess ? 'full' : current ? 'mode:' + current.value : 'default',
+			busy,
+			options: [
+				...(includeDefault || !choices.length || staged?.action === 'default'
+					? [{ value: 'default', label: 'Agent default', description: 'Use Antigravity without the extension’s full-access override.' }] : []),
+				...choices,
+				{ value: 'full', label: 'Full access', description: 'Restart ACP with Antigravity’s full-access flag. Interactive requests may still appear.', requiresConfirmation: true },
+			],
+		};
+	}
+
+	async pick(category: 'model' | 'thought_level', token: vscode.CancellationToken): Promise<AgySettingChoice | undefined> {
+		const option = this.options.get(category);
 		const offered: (vscode.QuickPickItem & AgySettingChoice)[] = (option?.choices ?? []).map(item => ({
-			...item, action: 'option', description: !fullAccess && item.value === current ? 'Current' : undefined,
+			...item, action: 'option', description: item.value === option?.current ? 'Current' : undefined,
 		}));
-		if (category === 'mode' && fullAccess !== undefined) {
-			offered.push({ action: 'full', label: 'Full access', description: fullAccess ? 'Current' : undefined,
-				detail: 'Restart ACP with Antigravity’s full-access flag. Interactive requests may still appear.' });
-		}
 		if (!offered.length) {
 			void vscode.window.showInformationMessage('Antigravity did not advertise choices for this setting.');
 			return;
 		}
-		const title = category === 'mode' ? 'Antigravity Permissions' : category === 'model' ? 'Antigravity Model' : 'Antigravity Thinking Level';
+		const title = category === 'model' ? 'Antigravity Model' : 'Antigravity Thinking Level';
 		return await vscode.window.showQuickPick(offered, { title }, token);
 	}
 

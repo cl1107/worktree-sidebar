@@ -2,8 +2,9 @@ import * as path from 'node:path';
 import { realpath } from 'node:fs/promises';
 import * as vscode from 'vscode';
 import { agentEditorHtml } from './agentEditor';
-import { ChatIdentity, DraftImage, readChatIdentity, readDraftImages } from './chatDrafts';
+import { ChatIdentity, ChatModel, DraftImage, readChatIdentity, readDraftImages } from './chatDrafts';
 import type { ModelPickerState } from './codexModel';
+import type { PermissionPickerState } from './chatComposer';
 import { contains } from './git';
 import { ChatAgent, SessionAgent } from './sessionHistory';
 
@@ -48,12 +49,11 @@ export type SidebarLauncher = {
 	restore(view: vscode.WebviewView, state: DockedSessionState): Promise<boolean>;
 	worktrees(activeFile?: string): SidebarWorktreeOption[];
 	agents(): { id: ChatAgent; label: string }[];
-	modelPicker?(agent: ChatAgent, cwd: string, signal: AbortSignal): Promise<ModelPickerState | undefined>;
-	selectModel?(agent: ChatAgent, model: string, effort?: string): Promise<ModelPickerState | undefined>;
-	selectEffort?(agent: ChatAgent, effort: string): Promise<ModelPickerState | undefined>;
+	modelPicker?(agent: ChatAgent, cwd: string, signal: AbortSignal, selection?: ChatModel): Promise<ModelPickerState | undefined>;
+	permissionPicker?(agent: ChatAgent, cwd: string, signal: AbortSignal): Promise<PermissionPickerState | undefined>;
 	activeRecent?(cwd: string): SidebarRecentItem[];
 	recentSessions?(cwd: string, signal: AbortSignal): Promise<{ items: SidebarRecentItem[]; errors: Partial<Record<ChatAgent, string>> }>;
-	startTask?(cwd: string, agent: ChatAgent, text: string, model?: string, effort?: string, images?: DraftImage[]): Promise<void>;
+	startTask?(cwd: string, agent: ChatAgent, text: string, model?: string, effort?: string, images?: DraftImage[], initialPermission?: string): Promise<void>;
 	openRecent?(item: { id: string; state: 'active' | 'history'; agent: SessionAgent; cwd: string; nativeId?: string }): Promise<void>;
 	searchSessions?(cwd?: string): Promise<void>;
 	openTui?(cwd: string): Promise<void>;
@@ -306,9 +306,14 @@ export class AgentDock implements vscode.WebviewViewProvider {
 	private homeSelectedCwd = '';
 	private homeSelectedAgent: ChatAgent = 'codex';
 	private homeModelPicker?: ModelPickerState;
+	private homePermissionPicker?: PermissionPickerState;
+	private readonly homeModels = new Map<string, ChatModel>();
+	private readonly homePermissions = new Map<string, string>();
+	private permissionRequest = 0;
 	private homeRecent: SidebarRecentItem[] = [];
 	private homeRecentExpanded = false;
 	private homeRecentLoadedCwd = '';
+	private homeRecentCwd = '';
 	private homeRecentLoading = false;
 	private homeRecentErrors: Partial<Record<ChatAgent, string>> = {};
 	private homeError = '';
@@ -366,6 +371,7 @@ export class AgentDock implements vscode.WebviewViewProvider {
 	}
 
 	private cancelHomeRequests() {
+		this.permissionRequest++;
 		this.recentRequest++;
 		this.recentController?.abort();
 		this.recentController = undefined;
@@ -380,6 +386,7 @@ export class AgentDock implements vscode.WebviewViewProvider {
 		this.homeReady = false;
 		this.homeRecentExpanded = false;
 		this.homeRecentLoadedCwd = '';
+		this.homeRecentCwd = '';
 		this.homeRecent = [];
 		this.homeRecentLoading = false;
 		this.homeRecentErrors = {};
@@ -486,7 +493,9 @@ export class AgentDock implements vscode.WebviewViewProvider {
 			selectedAgent: this.homeSelectedAgent,
 			agents: this.launcher.agents(),
 			modelPicker: this.homeModelPicker,
+			permissionPicker: this.homePermissionPicker,
 			recent: this.homeRecent,
+			recentCwd: this.homeRecentCwd,
 			recentExpanded: this.homeRecentExpanded,
 			recentLoading: this.homeRecentLoading,
 			recentErrors: this.homeRecentErrors,
@@ -498,6 +507,7 @@ export class AgentDock implements vscode.WebviewViewProvider {
 		if (!this.launcher || !cwd || this.current || !this.homeRecentExpanded) {
 			this.homeRecent = [];
 			this.homeRecentLoadedCwd = '';
+			this.homeRecentCwd = '';
 			this.homeRecentLoading = false;
 			this.homeRecentErrors = {};
 			this.postHomeState();
@@ -507,13 +517,23 @@ export class AgentDock implements vscode.WebviewViewProvider {
 		const controller = new AbortController();
 		this.recentController = controller;
 		const request = ++this.recentRequest;
-		this.homeRecentLoadedCwd = cwd;
+		const sameWorktree = this.homeRecentCwd === cwd;
+		this.homeRecentCwd = cwd;
+		if (!sameWorktree) {
+			this.homeRecentLoadedCwd = '';
+			this.homeRecent = [];
+			this.homeRecentErrors = {};
+		}
 
-		// Show active sessions immediately while history loads asynchronously.
+		// Keep same-worktree history visible while replacing it in the background.
 		if (this.launcher.activeRecent) {
-			this.homeRecent = this.launcher.activeRecent(cwd).slice(0, 5);
+			const active = this.launcher.activeRecent(cwd);
+			const nativeKeys = new Set(active.filter(item => item.nativeId).map(item => `${item.agent}:${item.nativeId}`));
+			const cached = this.homeRecent.filter(item => item.state === 'history' && !nativeKeys.has(`${item.agent}:${item.nativeId}`));
+			this.homeRecent = [...active, ...cached].slice(0, 5);
 		}
 		if (!this.launcher.recentSessions) {
+			this.homeRecentLoadedCwd = cwd;
 			this.homeRecentLoading = false;
 			this.postHomeState();
 			return;
@@ -523,6 +543,7 @@ export class AgentDock implements vscode.WebviewViewProvider {
 
 		void this.launcher.recentSessions(cwd, controller.signal).then(result => {
 			if (this.recentRequest !== request || this.current || !this.homeRecentExpanded || controller.signal.aborted) return;
+			this.homeRecentLoadedCwd = cwd;
 			this.homeRecent = result.items.slice(0, 5);
 			this.homeRecentErrors = result.errors;
 			this.homeRecentLoading = false;
@@ -534,50 +555,85 @@ export class AgentDock implements vscode.WebviewViewProvider {
 		});
 	}
 
+	private homeSelectionKey(agent: ChatAgent, cwd: string): string {
+		return JSON.stringify([agent, cwd]);
+	}
+
 	private loadHomeModels(agent: ChatAgent, cwd: string) {
 		this.modelsController?.abort();
 		const request = ++this.modelsRequest;
-		if (!this.launcher?.modelPicker || !cwd || this.current) {
-			this.homeModelPicker = undefined;
+		const permissionRequest = ++this.permissionRequest;
+		const launcher = this.launcher;
+		this.homeModelPicker = undefined;
+		this.homePermissionPicker = undefined;
+		if (!launcher || !cwd || this.current) {
 			this.postHomeState();
 			return;
 		}
 		const controller = new AbortController();
 		this.modelsController = controller;
-
-		this.homeModelPicker = {
-			loading: true,
-			busy: false,
-			models: [],
-			efforts: [],
-		};
+		const key = this.homeSelectionKey(agent, cwd);
+		if (launcher.modelPicker) {
+			this.homeModelPicker = { loading: true, busy: false, models: [], efforts: [] };
+			const selected = this.homeModels.get(key);
+			void launcher.modelPicker(agent, cwd, controller.signal, selected).then(picker => {
+				if (this.modelsRequest !== request || this.current || controller.signal.aborted) return;
+				this.homeModelPicker = picker;
+				if (selected && picker?.models.length && !picker.models.some(option => option.value === selected.model)) {
+					this.homeModels.delete(key);
+				}
+				this.postHomeState();
+			}).catch(() => {
+				if (this.modelsRequest !== request || this.current || controller.signal.aborted) return;
+				this.homeModelPicker = {
+					loading: false, models: [], efforts: [],
+					unavailableReason: 'Model choices are unavailable. You can open the session with the provider default.',
+				};
+				this.postHomeState();
+			});
+		}
+		if (launcher.permissionPicker) {
+			this.homePermissionPicker = { selected: '', options: [], busy: true };
+			void launcher.permissionPicker(agent, cwd, controller.signal).then(picker => {
+				if (this.permissionRequest !== permissionRequest || this.current || controller.signal.aborted) return;
+				const staged = this.homePermissions.get(key);
+				const offered = picker?.options.some(option => option.value === staged);
+				if (staged && picker?.options.length && !offered) this.homePermissions.delete(key);
+				this.homePermissionPicker = picker && offered ? { ...picker, selected: staged! } : picker;
+				this.postHomeState();
+			}).catch(() => {
+				if (this.permissionRequest !== permissionRequest || this.current || controller.signal.aborted) return;
+				this.homePermissionPicker = {
+					selected: '', options: [],
+					unavailableReason: 'Permission choices are not available before connecting.',
+				};
+				this.postHomeState();
+			});
+		}
 		this.postHomeState();
-
-		void this.launcher.modelPicker(agent, cwd, controller.signal).then(picker => {
-			if (this.modelsRequest !== request || this.current || controller.signal.aborted) return;
-			this.homeModelPicker = picker;
-			this.postHomeState();
-		}).catch(() => {
-			if (this.modelsRequest !== request || this.current || controller.signal.aborted) return;
-			this.homeModelPicker = undefined;
-			this.postHomeState();
-		});
 	}
 
-	private async applyHomeModelSelection(select: () => Promise<ModelPickerState | undefined>) {
+	private async applyHomeModelSelection(selection: ChatModel) {
 		const previous = this.homeModelPicker;
-		if (previous?.busy) return;
-		this.modelsController?.abort();
+		const launcher = this.launcher;
+		const { homeSelectedAgent: agent, homeSelectedCwd: cwd } = this;
+		if (!launcher?.modelPicker || !previous || previous.busy || previous.loading || !cwd) return;
+		const key = this.homeSelectionKey(agent, cwd);
+		const signal = this.modelsController?.signal ?? new AbortController().signal;
 		const request = ++this.modelsRequest;
-		if (previous) this.homeModelPicker = { ...previous, busy: true };
+		this.homeModelPicker = { ...previous, busy: true };
 		this.homeError = '';
 		this.postHomeState();
 		try {
-			const picker = await select();
-			if (this.modelsRequest !== request || this.current) return;
+			const picker = await launcher.modelPicker(agent, cwd, signal, selection);
+			if (this.modelsRequest !== request || this.current || signal.aborted) return;
+			if (picker?.model?.value !== selection.model || !picker.models.some(option => option.value === selection.model)) {
+				throw new Error('This model is no longer available.');
+			}
 			this.homeModelPicker = picker;
+			this.homeModels.set(key, { model: selection.model, effort: picker.effort?.value || undefined });
 		} catch (error) {
-			if (this.modelsRequest !== request || this.current) return;
+			if (this.modelsRequest !== request || this.current || signal.aborted) return;
 			this.homeModelPicker = previous;
 			this.homeError = error instanceof Error ? error.message : String(error);
 		}
@@ -602,20 +658,22 @@ export class AgentDock implements vscode.WebviewViewProvider {
 				return;
 			}
 			case 'selectWorktree': {
-				if (typeof msg.cwd === 'string' && msg.cwd) {
-					this.homeSelectedCwd = msg.cwd;
+				const cwd = msg.cwd;
+				if (typeof cwd === 'string' && this.launcher.worktrees(this.activeFile()).some(worktree => worktree.cwd === cwd)) {
+					this.homeSelectedCwd = cwd;
 					this.homeError = '';
 					this.homeRecent = [];
 					this.homeRecentErrors = {};
 					this.homeRecentLoadedCwd = '';
+					this.homeRecentCwd = '';
 					if (this.homeRecentExpanded) {
-						this.loadHomeRecent(msg.cwd);
+						this.loadHomeRecent(cwd);
 					} else {
 						this.recentController?.abort();
 						this.homeRecentLoading = false;
 						this.postHomeState();
 					}
-					this.loadHomeModels(this.homeSelectedAgent, msg.cwd);
+					this.loadHomeModels(this.homeSelectedAgent, cwd);
 				}
 				return;
 			}
@@ -650,19 +708,40 @@ export class AgentDock implements vscode.WebviewViewProvider {
 				return;
 			}
 			case 'selectModel': {
-				if (typeof msg.model === 'string' && this.launcher.selectModel) {
-					const launcher = this.launcher;
-					const agent = this.homeSelectedAgent;
-					await this.applyHomeModelSelection(() => launcher.selectModel!(agent, msg.model as string));
+				const picker = this.homeModelPicker;
+				const model = msg.model;
+				if (typeof model === 'string' && picker?.models.some(option => option.value === model)) {
+					await this.applyHomeModelSelection({ model, effort: model === picker.model?.value ? picker.effort?.value : undefined });
+				} else {
+					this.postHomeState();
 				}
 				return;
 			}
 			case 'selectEffort': {
-				if (typeof msg.effort === 'string' && this.launcher.selectEffort) {
-					const launcher = this.launcher;
-					const agent = this.homeSelectedAgent;
-					await this.applyHomeModelSelection(() => launcher.selectEffort!(agent, msg.effort as string));
+				const picker = this.homeModelPicker;
+				const effort = msg.effort;
+				if (typeof effort === 'string' && picker?.model && picker.efforts.some(option => option.value === effort)) {
+					await this.applyHomeModelSelection({ model: picker.model.value, effort });
+				} else {
+					this.postHomeState();
 				}
+				return;
+			}
+			case 'selectPermission': {
+				const picker = this.homePermissionPicker;
+				const option = picker?.options.find(item => item.value === msg.permission);
+				if (!picker || picker.busy || !option || !this.homeSelectedCwd) {
+					this.postHomeState();
+					return;
+				}
+				if (option.requiresConfirmation && msg.confirmed !== true) {
+					this.homeError = 'Confirm the elevated permission before applying it.';
+				} else {
+					this.homePermissions.set(this.homeSelectionKey(this.homeSelectedAgent, this.homeSelectedCwd), option.value);
+					this.homePermissionPicker = { ...picker, selected: option.value };
+					this.homeError = '';
+				}
+				this.postHomeState();
 				return;
 			}
 			case 'startTask': {
@@ -679,14 +758,20 @@ export class AgentDock implements vscode.WebviewViewProvider {
 					}
 					const images = readDraftImages(msg.images);
 					if (!msg.text.trim() && !images.length) throw new Error('Enter a message or attach an image.');
-					await this.launcher.startTask(
-						msg.cwd,
-						msg.agent,
-						msg.text,
-						typeof msg.model === 'string' ? msg.model : undefined,
-						typeof msg.effort === 'string' ? msg.effort : undefined,
-						images,
-					);
+					const matches = this.homeSelectedAgent === msg.agent && this.homeSelectedCwd === msg.cwd;
+					if (!matches) throw new Error('Wait for the selected worktree and agent to finish updating. Your draft was kept.');
+					const key = this.homeSelectionKey(msg.agent, msg.cwd);
+					if (this.homeModelPicker?.busy || this.homePermissionPicker?.busy) throw new Error('Wait for your model and permission settings to finish updating.');
+					if ((typeof msg.permission === 'string' && msg.permission !== this.homePermissionPicker?.selected)
+						|| (typeof msg.model === 'string' && this.homeModelPicker?.model && msg.model !== this.homeModelPicker.model.value)) {
+						throw new Error('Model or permission settings changed. Review them before sending again.');
+					}
+					const stagedModel = this.homeModels.get(key);
+					const stagedPermission = this.homePermissions.get(key);
+					const model = (this.homeModelPicker?.loading
+						|| this.homeModelPicker?.models.some(option => option.value === stagedModel?.model)) ? stagedModel : undefined;
+					const permission = this.homePermissionPicker?.options.some(option => option.value === stagedPermission) ? stagedPermission : undefined;
+					await this.launcher.startTask(msg.cwd, msg.agent, msg.text, model?.model, model?.effort, images, permission);
 					if (listener === this.launcherListener) this.postHomeState(undefined, 'started');
 				} catch (error) {
 					if (listener !== this.launcherListener) return;
@@ -763,6 +848,7 @@ export class AgentDock implements vscode.WebviewViewProvider {
 			this.homeRecent = [];
 			this.homeRecentErrors = {};
 			this.homeRecentLoadedCwd = '';
+			this.homeRecentCwd = '';
 			if (cwd) {
 				if (this.homeRecentExpanded) {
 					this.loadHomeRecent(cwd);

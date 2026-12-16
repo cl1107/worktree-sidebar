@@ -24,12 +24,16 @@ import type {
 	HomeWorktreeOption,
 	HostMessage,
 	ModelPickerState,
+	PermissionPickerState,
 	PickerOption,
 	VsCodeApi,
 	WebviewMessage,
 } from '../types';
 import { IMAGE_ACCEPT, imageDataUrl, isImageFile, normalizeEffortTier, readFileAsBase64, restoreValidImages, supportedImageMime } from '../utils';
 import { ImagePreview } from './ImagePreviewDialog';
+import { PermissionPicker } from './PermissionPicker';
+
+const recentPlaceholders = [0, 1, 2];
 
 function createFallbackVsCodeApi(): VsCodeApi {
 	return {
@@ -57,9 +61,11 @@ export function SessionHome(): JSX.Element {
 	]);
 	const [selectedAgent, setSelectedAgent] = createSignal<ChatAgentId>('codex');
 	const [modelPicker, setModelPicker] = createSignal<ModelPickerState | undefined>(undefined);
+	const [permissionPicker, setPermissionPicker] = createSignal<PermissionPickerState | undefined>(undefined);
 	const [recent, setRecent] = createSignal<HomeRecentItem[]>([]);
 	const [recentExpanded, setRecentExpanded] = createSignal(false);
 	const [recentLoading, setRecentLoading] = createSignal(false);
+	const [showRecentProgress, setShowRecentProgress] = createSignal(false);
 	const [recentErrors, setRecentErrors] = createSignal<Partial<Record<ChatAgentId, string>>>({});
 	const [error, setError] = createSignal('');
 	const [draft, setDraft] = createSignal(typeof savedDraft?.text === 'string' ? savedDraft.text : '');
@@ -70,7 +76,7 @@ export function SessionHome(): JSX.Element {
 	const [previewImage, setPreviewImage] = createSignal<{ src: string; name: string } | null>(null);
 	const [submitting, setSubmitting] = createSignal(false);
 	const [openingId, setOpeningId] = createSignal('');
-	const [openMenu, setOpenMenu] = createSignal<'agent' | 'model' | 'effort' | null>(null);
+	const [openMenu, setOpenMenu] = createSignal<'agent' | 'model' | 'effort' | 'permission' | null>(null);
 	const [modelQuery, setModelQuery] = createSignal('');
 
 	let promptEl: HTMLTextAreaElement | undefined;
@@ -80,6 +86,8 @@ export function SessionHome(): JSX.Element {
 	let disposed = false;
 	let draftTimer: ReturnType<typeof setTimeout> | undefined;
 	let requestedCwd = '';
+	let requestedAgent: ChatAgentId | undefined;
+	let requestedRecentExpanded: boolean | undefined;
 	const imageQueue: File[] = [];
 	let processingImages = false;
 
@@ -107,8 +115,12 @@ export function SessionHome(): JSX.Element {
 		);
 	});
 	const canSubmit = createMemo(
-		() => hasWorktree() && Boolean(selectedCwd()) && (Boolean(draft().trim()) || images().length > 0) && !submitting() && !readingImages() && !modelPicker()?.busy,
+		() => hasWorktree() && Boolean(selectedCwd()) && (Boolean(draft().trim()) || images().length > 0) && !submitting() && !readingImages() && !modelPicker()?.busy && !permissionPicker()?.busy,
 	);
+	const hasRecentRows = () => recent().length > 0;
+	const recentStatus = () => recentLoading()
+		? (hasRecentRows() ? 'Refreshing recent sessions…' : 'Loading recent sessions…')
+		: '';
 	const errorEntries = createMemo(() =>
 		Object.entries(recentErrors()).filter(([, msg]) => Boolean(msg)) as [ChatAgentId, string][],
 	);
@@ -121,6 +133,23 @@ export function SessionHome(): JSX.Element {
 			}
 		},
 	);
+
+	createEffect(
+		() => recentLoading() && recentExpanded(),
+		(loading) => {
+			setShowRecentProgress(false);
+			if (!loading) return;
+			const timer = setTimeout(() => setShowRecentProgress(true), 130);
+			return () => clearTimeout(timer);
+		},
+	);
+
+	function changeRecentWorktree(cwd: string): void {
+		setRecent([]);
+		setRecentErrors({});
+		setOpeningId('');
+		setRecentLoading(Boolean(cwd && recentExpanded()));
+	}
 
 	function persistDraft(text: string, nextImages: DraftImage[], cwd = selectedCwd()): void {
 		if (draftTimer !== undefined) {
@@ -231,7 +260,11 @@ export function SessionHome(): JSX.Element {
 		setError('');
 		const model = activeModel()?.value;
 		const effort = activeEffort()?.value;
-		post({ type: 'startTask', cwd, agent: selectedAgent(), text, model, effort, images: images().length ? images() : undefined });
+		post({
+			type: 'startTask', cwd, agent: selectedAgent(), text, model, effort,
+			permission: permissionPicker()?.selected || undefined,
+			images: images().length ? images() : undefined,
+		});
 	}
 
 	function chooseWorktree(cwd: string): void {
@@ -240,9 +273,7 @@ export function SessionHome(): JSX.Element {
 		setManualWorktree(true);
 		setNeedsWorktreeChoice(false);
 		persistDraft(draft(), images(), cwd);
-		if (recentExpanded()) {
-			setRecentLoading(true);
-		}
+		changeRecentWorktree(cwd);
 		requestWorktree(cwd);
 	}
 
@@ -254,9 +285,9 @@ export function SessionHome(): JSX.Element {
 	function toggleRecent(): void {
 		const next = !recentExpanded();
 		setRecentExpanded(next);
-		if (next && !recent().length) {
-			setRecentLoading(true);
-		}
+		requestedRecentExpanded = next;
+		if (!next) setRecentLoading(false);
+		else if (!hasRecentRows() && selectedCwd()) setRecentLoading(true);
 		post({ type: 'toggleRecent', expanded: next });
 	}
 
@@ -275,7 +306,7 @@ export function SessionHome(): JSX.Element {
 	}
 
 	function handlePickerKey(event: KeyboardEvent): void {
-		if (!openMenu() || event.isComposing || event.keyCode === 229) return;
+		if (!openMenu() || openMenu() === 'permission' || event.isComposing || event.keyCode === 229) return;
 		const target = event.target as HTMLElement;
 		const menu = target.closest('.picker-menu');
 		if (!menu) return;
@@ -296,8 +327,10 @@ export function SessionHome(): JSX.Element {
 	function chooseAgent(agent: ChatAgentId): void {
 		setOpenMenu(null);
 		if (agent !== selectedAgent()) {
+			requestedAgent = agent;
 			setSelectedAgent(agent);
 			setModelPicker(undefined);
+			setPermissionPicker(undefined);
 			post({ type: 'selectAgent', agent });
 		}
 		promptEl?.focus();
@@ -315,6 +348,12 @@ export function SessionHome(): JSX.Element {
 		setModelPicker(prev => prev ? { ...prev, busy: true } : prev);
 		post({ type: 'selectEffort', effort: option.value });
 		promptEl?.focus();
+	}
+
+	function choosePermission(permission: string, confirmed?: boolean): void {
+		setOpenMenu(null);
+		setPermissionPicker(prev => prev ? { ...prev, busy: true } : prev);
+		post({ type: 'selectPermission', permission, confirmed });
 	}
 
 	function openRecentItem(item: HomeRecentItem): void {
@@ -348,13 +387,15 @@ export function SessionHome(): JSX.Element {
 			setWorktrees(nextWorktrees);
 
 			const current = selectedCwd();
+			let resolvedCwd = current;
 			const stillValid = nextWorktrees.some(item => item.cwd === current);
 			const hasDraft = Boolean(draft().trim()) || images().length > 0 || readingImages();
 			const protectWorktree = hasDraft || manualWorktree();
 			if (current && current === data.selectedCwd) requestedCwd = '';
 			if (!stillValid && hasDraft && (current || needsWorktreeChoice())) {
 				// Do not move an existing draft to a different repository implicitly.
-				setSelectedCwd('');
+				resolvedCwd = '';
+				setSelectedCwd(resolvedCwd);
 				setNeedsWorktreeChoice(true);
 			} else if (!stillValid) {
 				setManualWorktree(false);
@@ -363,12 +404,14 @@ export function SessionHome(): JSX.Element {
 					?? nextWorktrees.find(item => item.selected)
 					?? nextWorktrees[0];
 				const nextCwd = preferred?.cwd ?? '';
-				setSelectedCwd(nextCwd);
+				resolvedCwd = nextCwd;
+				setSelectedCwd(resolvedCwd);
 				if (nextCwd && nextCwd !== data.selectedCwd) {
 					requestWorktree(nextCwd);
 				}
 			} else if (!protectWorktree && data.selectedCwd && data.selectedCwd !== current && nextWorktrees.some(item => item.cwd === data.selectedCwd)) {
-				setSelectedCwd(data.selectedCwd);
+				resolvedCwd = data.selectedCwd;
+				setSelectedCwd(resolvedCwd);
 			} else if (protectWorktree && current !== data.selectedCwd && current !== requestedCwd) {
 				requestWorktree(current);
 			}
@@ -376,16 +419,31 @@ export function SessionHome(): JSX.Element {
 			if (Array.isArray(data.agents) && data.agents.length) {
 				setAgents(data.agents);
 			}
-			if (data.selectedAgent) {
-				setSelectedAgent(data.selectedAgent);
+			if (!requestedAgent || data.selectedAgent === requestedAgent) {
+				requestedAgent = undefined;
+				if (data.selectedAgent) setSelectedAgent(data.selectedAgent);
+				setModelPicker(data.modelPicker);
+				setPermissionPicker(data.permissionPicker);
 			}
-			setModelPicker(data.modelPicker);
-			setRecent(Array.isArray(data.recent) ? data.recent : []);
-			if (typeof data.recentExpanded === 'boolean') {
-				setRecentExpanded(data.recentExpanded);
+			if (resolvedCwd !== current) changeRecentWorktree(resolvedCwd);
+			let expanded = recentExpanded();
+			const staleExpansion = requestedRecentExpanded !== undefined &&
+				typeof data.recentExpanded === 'boolean' && data.recentExpanded !== requestedRecentExpanded;
+			if (!staleExpansion && typeof data.recentExpanded === 'boolean') {
+				requestedRecentExpanded = undefined;
+				expanded = data.recentExpanded;
+				setRecentExpanded(expanded);
 			}
-			setRecentLoading(Boolean(data.recentLoading));
-			setRecentErrors(data.recentErrors ?? {});
+			const recentCwd = data.recentCwd ?? data.selectedCwd;
+			if (!staleExpansion && resolvedCwd && recentCwd === resolvedCwd) {
+				const incoming = Array.isArray(data.recent) ? data.recent.filter(item => item.cwd === resolvedCwd) : [];
+				const loading = expanded && Boolean(data.recentLoading);
+				if (!loading || incoming.length || resolvedCwd !== current) setRecent(incoming);
+				setRecentLoading(loading);
+				setRecentErrors(data.recentErrors ?? {});
+			} else if (resolvedCwd && expanded && resolvedCwd !== current) {
+				setRecentLoading(true);
+			}
 			setError(data.error ?? '');
 			// Model/history refreshes can arrive before the launch has finished.
 			if (data.taskResult && submitting()) {
@@ -409,7 +467,7 @@ export function SessionHome(): JSX.Element {
 		};
 
 		const onKeyDown = (event: KeyboardEvent) => {
-			if (openMenu() && event.key === 'Escape') {
+			if (openMenu() && openMenu() !== 'permission' && event.key === 'Escape') {
 				event.preventDefault();
 				pickerGroupEl?.querySelector<HTMLButtonElement>('.picker-trigger[aria-expanded="true"]')?.focus();
 				setOpenMenu(null);
@@ -608,7 +666,8 @@ export function SessionHome(): JSX.Element {
 									aria-haspopup="listbox"
 									aria-expanded={openMenu() === 'model' ? 'true' : 'false'}
 									disabled={submitting() || modelPicker()?.busy || !models().length}
-									title={activeModel() ? `${activeModel()!.label}` : 'Model'}
+									aria-label={`Model: ${activeModel()?.label ?? 'Default'}`}
+									title={modelPicker()?.unavailableReason ?? `Model: ${activeModel()?.label ?? 'Default'}`}
 									onClick={(event) => {
 										event.stopPropagation();
 										if (!models().length) return;
@@ -727,6 +786,18 @@ export function SessionHome(): JSX.Element {
 									</div>
 								</div>
 							</Show>
+							<PermissionPicker
+								id="home-permissions"
+								home
+								picker={permissionPicker()}
+								disabled={submitting() || !selectedCwd()}
+								open={openMenu() === 'permission'}
+								openMenu={() => setOpenMenu('permission')}
+								closeMenu={() => {
+									if (openMenu() === 'permission') setOpenMenu(null);
+								}}
+								choose={choosePermission}
+							/>
 						</div>
 
 						<button
@@ -763,6 +834,11 @@ export function SessionHome(): JSX.Element {
 							<ArrowUpIcon />
 						</button>
 					</div>
+					<Show when={permissionPicker()?.busy || modelPicker()?.busy || modelPicker()?.unavailableReason}>
+						<div class="home-composer-hint" role="status">
+							{permissionPicker()?.busy ? 'Updating permissions…' : modelPicker()?.busy ? 'Updating model settings…' : modelPicker()?.unavailableReason}
+						</div>
+					</Show>
 					<div id="home-composer-hint" class="home-composer-hint">
 						Paste or drop images. File and symbol references are available in chat.
 					</div>
@@ -778,6 +854,7 @@ export function SessionHome(): JSX.Element {
 							type="button"
 							class="ghost home-section-toggle"
 							aria-expanded={recentExpanded() ? 'true' : 'false'}
+							aria-controls="home-recent-content"
 							onClick={() => toggleRecent()}
 						>
 							<ChevronRightIcon class={`icon home-section-chevron${recentExpanded() ? ' expanded' : ''}`} />
@@ -788,7 +865,7 @@ export function SessionHome(): JSX.Element {
 								<button
 									type="button"
 									class="ghost home-inline-action"
-									disabled={recentLoading()}
+									disabled={recentLoading() || !selectedCwd()}
 									aria-label="Refresh recent sessions"
 									title="Refresh recent sessions"
 									onClick={() => {
@@ -796,7 +873,7 @@ export function SessionHome(): JSX.Element {
 										post({ type: 'refreshRecent' });
 									}}
 								>
-									<RefreshIcon class={`icon${recentLoading() ? ' home-spin' : ''}`} />
+									<RefreshIcon class={`icon${showRecentProgress() && hasRecentRows() ? ' home-spin' : ''}`} />
 								</button>
 							</Show>
 							<button
@@ -812,78 +889,93 @@ export function SessionHome(): JSX.Element {
 					</div>
 
 					<Show when={recentExpanded()}>
-						<Show when={recentLoading() && !recent().length}>
-							<div class="home-muted">Loading recent sessions…</div>
-						</Show>
+						<span class="home-recent-sr-only" role="status">{recentStatus()}</span>
+						<div id="home-recent-content" aria-busy={recentLoading() ? 'true' : 'false'}>
+							<Show when={recentLoading() && !hasRecentRows()}>
+								<div class="home-recent-list home-recent-skeleton" data-visible={showRecentProgress() ? 'true' : 'false'} aria-hidden="true">
+									<For each={recentPlaceholders}>
+										{row => (
+											<div class="home-recent-skeleton-row" data-row={row}>
+												<span class="home-recent-skeleton-icon" />
+												<span class="home-recent-skeleton-body">
+													<span class="home-recent-skeleton-title" />
+													<span class="home-recent-skeleton-meta" />
+												</span>
+											</div>
+										)}
+									</For>
+								</div>
+							</Show>
 
-						<Show when={!recentLoading() && !recent().length}>
-							<div class="home-muted">No recent sessions in this worktree yet.</div>
-						</Show>
+							<Show when={!recentLoading() && !hasRecentRows()}>
+								<div class="home-muted">{selectedCwd() ? 'No recent sessions in this worktree yet.' : 'Select a worktree to see recent sessions.'}</div>
+							</Show>
 
-						<div class="home-recent-list">
-							<For each={recent()} keyed={item => item.id}>
-								{item => (
-									<button
-										type="button"
-										class="home-recent-item"
-										disabled={Boolean(openingId())}
-										data-state={item().state}
-										title={`${item().title} · ${item().cwd}`}
-										onClick={() => openRecentItem(item())}
-									>
-										<AgentBrandIcon agent={item().agent} class="home-recent-icon" />
-										<span class="home-recent-body">
-											<span class="home-recent-title">
-												{openingId() === item().id ? 'Opening…' : item().title}
-											</span>
-											<span class="home-recent-meta">
-												{item().worktreeLabel} · {agentLabel(item().agent)}
-											</span>
-										</span>
-										<span class="home-recent-status">
-											<Show when={item().waitingApproval}>
-												<span class="home-badge home-badge-warn" role="img" aria-label="Waiting for approval" title="Waiting for approval"><AlertIcon class="icon" /></span>
-											</Show>
-											<Show when={!item().waitingApproval && item().working}>
-												<span class="home-badge home-badge-working" role="img" aria-label="Working" title="Working"><ProgressIcon class="icon home-spin" /></span>
-											</Show>
-											<Show when={!item().waitingApproval && !item().working && item().unread}>
-												<span class="home-badge home-badge-unread" role="img" aria-label="Unread" title="Unread" />
-											</Show>
-											<Show when={item().state === 'history' && item().timeLabel}>
-												<span class="home-time">{item().timeLabel}</span>
-											</Show>
-										</span>
-									</button>
-								)}
-							</For>
-						</div>
-
-						<Show when={errorEntries().length > 0}>
-							<div class="home-retry-row">
-								<For each={errorEntries()}>
-									{([agent, err]) => (
+							<div class="home-recent-list">
+								<For each={recent()} keyed={item => item.id}>
+									{item => (
 										<button
 											type="button"
-											class="ghost home-retry-btn"
-											title={err}
-											onClick={() => post({ type: 'retryHomeHistory', cwd: selectedCwd(), agent })}
+											class="home-recent-item"
+											disabled={Boolean(openingId())}
+											data-state={item().state}
+											title={`${item().title} · ${item().cwd}`}
+											onClick={() => openRecentItem(item())}
 										>
-											Retry {agentLabel(agent)}
+											<AgentBrandIcon agent={item().agent} class="home-recent-icon" />
+											<span class="home-recent-body">
+												<span class="home-recent-title">
+													{openingId() === item().id ? 'Opening…' : item().title}
+												</span>
+												<span class="home-recent-meta">
+													{item().worktreeLabel} · {agentLabel(item().agent)}
+												</span>
+											</span>
+											<span class="home-recent-status">
+												<Show when={item().waitingApproval}>
+													<span class="home-badge home-badge-warn" role="img" aria-label="Waiting for approval" title="Waiting for approval"><AlertIcon class="icon" /></span>
+												</Show>
+												<Show when={!item().waitingApproval && item().working}>
+													<span class="home-badge home-badge-working" role="img" aria-label="Working" title="Working"><ProgressIcon class="icon home-spin" /></span>
+												</Show>
+												<Show when={!item().waitingApproval && !item().working && item().unread}>
+													<span class="home-badge home-badge-unread" role="img" aria-label="Unread" title="Unread" />
+												</Show>
+												<Show when={item().state === 'history' && item().timeLabel}>
+													<span class="home-time">{item().timeLabel}</span>
+												</Show>
+											</span>
 										</button>
 									)}
 								</For>
 							</div>
-						</Show>
 
-						<button
-							type="button"
-							class="ghost home-view-all"
-							onClick={() => post({ type: 'viewAllSessions' })}
-						>
-							<span>View all sessions</span>
-							<span aria-hidden="true">→</span>
-						</button>
+							<Show when={errorEntries().length > 0}>
+								<div class="home-retry-row">
+									<For each={errorEntries()}>
+										{([agent, err]) => (
+											<button
+												type="button"
+												class="ghost home-retry-btn"
+												title={err}
+												onClick={() => post({ type: 'retryHomeHistory', cwd: selectedCwd(), agent })}
+											>
+												Retry {agentLabel(agent)}
+											</button>
+										)}
+									</For>
+								</div>
+							</Show>
+
+							<button
+								type="button"
+								class="ghost home-view-all"
+								onClick={() => post({ type: 'viewAllSessions' })}
+							>
+								<span>View all sessions</span>
+								<span aria-hidden="true">→</span>
+							</button>
+						</div>
 					</Show>
 				</section>
 

@@ -135,7 +135,7 @@ export function createChatStore(boot: BootConfig) {
 	const [completionPending, setCompletionPending] = createSignal(false);
 	const [fileDragging, setFileDragging] = createSignal(false);
 
-	const [openMenu, setOpenMenu] = createSignal<'agent' | 'model' | 'effort' | null>(null);
+	const [openMenu, setOpenMenu] = createSignal<'agent' | 'model' | 'effort' | 'permission' | null>(null);
 	const [switchingAgent, setSwitchingAgent] = createSignal(false);
 	let pendingAutoSend: { text: string; images: DraftImage[] } | undefined;
 	let launchAutoSendSeen = false;
@@ -323,11 +323,12 @@ export function createChatStore(boot: BootConfig) {
 	const activeAgentId = createMemo<ChatAgentId>(() => store.serverState?.agentId ?? boot.agentId);
 	const activeAgentLabel = createMemo(() => store.serverState?.agentLabel ?? boot.agent);
 	const availableAgents = createMemo<AgentOption[]>(() => store.serverState?.availableAgents ?? []);
+	const permissionPicker = createMemo(() => store.serverState?.permissionPicker);
 	const hasConversation = createMemo(() => Boolean(
 		store.serverState?.hasConversation || hasAnyEntries() || pendingSubmission() || store.queue.length > 0,
 	));
 	const canDropFiles = createMemo(() => !switchingAgent() && (store.serverState?.canDropFiles ?? boot.files));
-	const canChooseAgent = createMemo(() => !switchingAgent() && !readingImages() && !pendingSubmission());
+	const canChooseAgent = createMemo(() => !switchingAgent() && !choosingPermission() && !readingImages() && !pendingSubmission());
 
 	// Manage shared 1s elapsed timer cleanly without polling when idle or hidden.
 	function syncElapsedTimer(active: boolean): void {
@@ -845,7 +846,6 @@ export function createChatStore(boot: BootConfig) {
 				if (!update.state.busy) {
 					setLoadingOlder(false);
 					setLoadingHistory(false);
-					setChoosingPermission(false);
 				}
 			}
 		});
@@ -1072,9 +1072,17 @@ export function createChatStore(boot: BootConfig) {
 	}
 
 	function openPermissions(): void {
+		if (permissionPicker()?.options.length) setOpenMenu(openMenu() === 'permission' ? null : 'permission');
+	}
+
+	function choosePermission(mode: string, confirmed = false): void {
+		const picker = permissionPicker();
+		const option = picker?.options.find(item => item.value === mode);
+		if (!picker || picker.busy || !option || option.value === picker.selected || (option.requiresConfirmation && !confirmed)
+			|| choosingPermission() || switchingAgent() || pendingSubmission()) return;
 		setOpenMenu(null);
 		setChoosingPermission(true);
-		postMessage({ type: 'permissions' });
+		postMessage({ type: 'selectPermission', permission: mode, confirmed: confirmed ? true : undefined });
 	}
 
 	function openHistory(): void {
@@ -1252,6 +1260,8 @@ export function createChatStore(boot: BootConfig) {
 		chooseAgent,
 		chooseModel,
 		chooseEffort,
+		permissionPicker,
+		choosePermission,
 		openPermissions,
 		openHistory,
 		loadOlder,
