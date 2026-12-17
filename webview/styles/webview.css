@@ -100,8 +100,8 @@ header, #scroll, #approvals, #composer, #composer-box {
 	min-width: 0;
 }
 
-/* Header */
-header {
+/* Chat header: WebView subpages and inline cards set their own spacing. */
+.chat-header {
 	display: flex;
 	align-items: center;
 	justify-content: space-between;
@@ -3020,7 +3020,7 @@ button.permission-confirm-button:hover:not(:disabled) {
 	display: inline-flex;
 	align-items: center;
 	gap: 3px;
-	padding: 2px 4px;
+	padding: 2px 0;
 	white-space: nowrap;
 }
 .session-browser-search {
