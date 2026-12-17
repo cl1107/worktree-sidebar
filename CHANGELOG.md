@@ -4,7 +4,7 @@
 
 - 右侧面板的 View all sessions 和会话搜索改为 WebView 内的会话页，支持按 worktree 筛选、键盘打开及加载更早的历史；返回首页时保留草稿和附件。
 - 修复 Copilot 在 VS Code 重启/扩展更新后会话卡在 `Working…` 且重载难以恢复连接的问题，并增加发送确认超时提示与自动退避重连。
-- 新增 Copilot、Codex 与 Antigravity (`agy`) 的 ask-user / elicitation 问答交互支持：在审批卡片中展示问题与选项并支持一键作答、弹窗补充及 `Esc` 取消重试。
+- 新增并优化 Copilot、Codex 与 Antigravity 的 Ask Question 卡片：可在 WebView 内作答，窄侧栏支持滚动和固定操作栏；无效作答会就地提示并保留已填内容，Copilot 不会重复提交仍在等待确认的回答。
 - 优化 `RECENT SESSIONS` 加载性能：合并 Antigravity 全量会话查询缓存、复用活跃连接，并支持各 Agent 分批渐进渲染，避免慢请求阻塞列表。
 
 ## 2.1.4

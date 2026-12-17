@@ -105,6 +105,18 @@ function isChatAction(action: StateAction): action is ChatAction {
 	return action.type.startsWith('chat/');
 }
 
+export type CopilotInputScope = { turnId: string; partIndex: number };
+
+type PendingInput = {
+	requestId: string;
+	scope: CopilotInputScope;
+	clientSeq: number;
+	done: Promise<void>;
+	timer: NodeJS.Timeout;
+	resolve(): void;
+	reject(error: Error): void;
+};
+
 export class CopilotHost {
 	readonly options = new CopilotOptions();
 	private client?: AhpClient;
@@ -115,6 +127,7 @@ export class CopilotHost {
 	private turnStart?: number;
 	private clientId?: string;
 	private initialPermissionPending = false;
+	private readonly pendingInputs = new Map<string, PendingInput>();
 	private changingPermission?: { value: string; clientSeq: number; timer: NodeJS.Timeout; resolve(): void; reject(error: unknown): void };
 	state?: ChatState;
 
@@ -183,7 +196,12 @@ export class CopilotHost {
 					const isPermissionEcho = changing && actionChannel === this.session && action.type === protocol.ActionType.SessionConfigChanged
 						&& origin && origin.clientId === this.clientId && origin.clientSeq === changing.clientSeq;
 					if (rejectionReason) {
+						const input = action.type === protocol.ActionType.ChatInputCompleted && actionChannel === this.state?.resource
+							&& origin && origin.clientId === this.clientId
+							? [...this.pendingInputs].find(([, pending]) => pending.clientSeq === origin.clientSeq)
+							: undefined;
 						if (isPermissionEcho) this.finishPermission(new Error(rejectionReason));
+						else if (input) this.finishInput(input[0], new Error(rejectionReason));
 						else this.fail(new Error(rejectionReason));
 						continue;
 					}
@@ -195,6 +213,9 @@ export class CopilotHost {
 							? undefined : new Error('Copilot did not apply the requested permission.'));
 					} else if (isChatAction(action) && this.state) {
 						this.state = protocol.chatReducer(this.state, action);
+						for (const [key, pending] of this.pendingInputs) {
+							if (!this.openInputRequest(pending.requestId, pending.scope)) this.finishInput(key);
+						}
 					} else {
 						continue;
 					}
@@ -222,6 +243,9 @@ export class CopilotHost {
 		} finally {
 			this.initialPermissionPending = false;
 			this.finishPermission(new Error('Copilot Agent Host disconnected before applying permissions.'));
+			for (const key of this.pendingInputs.keys()) {
+				this.finishInput(key, new Error('Copilot Agent Host disconnected before acknowledging the answer.'));
+			}
 			if (!this.closed) this.state = undefined;
 			if (this.client === client) this.client = undefined;
 			await client.shutdown().catch(() => {});
@@ -297,31 +321,60 @@ export class CopilotHost {
 		}
 	}
 
-	openInputRequest(requestId: string): ChatInputRequest | undefined {
+	openInputRequest(requestId: string, scope?: CopilotInputScope): ChatInputRequest | undefined {
 		const turn = this.state?.activeTurn;
-		if (!turn) return undefined;
-		const part = turn.responseParts.find(item => item.kind === 'inputRequest' && item.request.id === requestId && item.response === undefined);
-		return part?.kind === 'inputRequest' ? part.request : undefined;
+		if (!turn || (scope && turn.id !== scope.turnId)) return undefined;
+		const part = scope ? turn.responseParts[scope.partIndex] : turn.responseParts.find(item =>
+			item.kind === 'inputRequest' && item.request.id === requestId && item.response === undefined);
+		return part?.kind === 'inputRequest' && part.request.id === requestId && part.response === undefined ? part.request : undefined;
 	}
 
-	completeInput(requestId: string, response: ChatInputResponseKind, answers?: Record<string, ChatInputAnswer>) {
+	completeInput(requestId: string, response: ChatInputResponseKind, answers?: Record<string, ChatInputAnswer>, scope?: CopilotInputScope): Promise<void> {
 		const turn = this.state?.activeTurn;
-		if (!turn || !this.client || !this.protocol || !this.state) return;
+		if (!turn || !this.client || !this.protocol || !this.state) throw new Error('Copilot is not ready.');
 		if (this.client.connectionState.status !== 'connected') throw new Error('Copilot Agent Host disconnected.');
-		const part = turn.responseParts.find(item => item.kind === 'inputRequest' && item.request.id === requestId && item.response === undefined);
-		if (part?.kind !== 'inputRequest') return;
-		this.client.dispatch(this.state.resource, {
+		const target = scope ?? {
+			turnId: turn.id,
+			partIndex: turn.responseParts.findIndex(item => item.kind === 'inputRequest' && item.request.id === requestId && item.response === undefined),
+		};
+		if (!this.openInputRequest(requestId, target)) throw new Error('This question is no longer waiting for an answer.');
+		const key = JSON.stringify([target.turnId, target.partIndex, requestId]);
+		const inFlight = this.pendingInputs.get(key);
+		if (inFlight) return inFlight.done;
+		const { clientSeq } = this.client.dispatch(this.state.resource, {
 			type: this.protocol.ActionType.ChatInputCompleted,
 			requestId,
 			response,
 			...(answers ? { answers } : {}),
 		});
+		let resolve!: () => void;
+		let reject!: (error: Error) => void;
+		const done = new Promise<void>((ok, fail) => {
+			resolve = ok;
+			reject = fail;
+		});
+		const timer = setTimeout(() => this.finishInput(key, new Error('Copilot did not confirm receipt. The answer may already have been received.')), 15000);
+		timer.unref();
+		this.pendingInputs.set(key, { requestId, scope: target, clientSeq, timer, done, resolve, reject });
+		return done;
+	}
+
+	private finishInput(key: string, error?: Error): void {
+		const pending = this.pendingInputs.get(key);
+		if (!pending) return;
+		this.pendingInputs.delete(key);
+		clearTimeout(pending.timer);
+		if (error) pending.reject(error);
+		else pending.resolve();
 	}
 
 	async dispose() {
 		if (this.closed) return;
 		this.closed = true;
 		this.finishPermission(new Error('Copilot session closed before applying permissions.'));
+		for (const key of this.pendingInputs.keys()) {
+			this.finishInput(key, new Error('Copilot session closed before acknowledging the answer.'));
+		}
 		const client = this.client;
 		if (!client) return;
 		try {

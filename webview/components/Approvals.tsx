@@ -1,11 +1,11 @@
 import { createSignal, For, Show } from 'solid-js';
 import type { JSX } from '@solidjs/web';
-import { AlertIcon } from '../icons';
+import { AlertIcon, ArrowUpIcon, ProgressIcon, QuestionIcon } from '../icons';
 import { useChat } from '../store/chatStore';
 import type { ApprovalForm, ApprovalFormField, ApprovalFormFieldAnswer, ApprovalFormSubmission, ApprovalRequest } from '../types';
 
 function initialFieldValues(form: ApprovalForm): Record<string, string | number | boolean | string[] | undefined> {
-	const values: Record<string, string | number | boolean | string[] | undefined> = {};
+	const values: Record<string, string | number | boolean | string[] | undefined> = Object.create(null);
 	for (const field of form.fields) {
 		if (field.defaultValue !== undefined) {
 			values[field.id] = Array.isArray(field.defaultValue) ? [...field.defaultValue] : field.defaultValue;
@@ -16,33 +16,56 @@ function initialFieldValues(form: ApprovalForm): Record<string, string | number 
 	return values;
 }
 
+function displayUrlHost(raw: string): string | undefined {
+	try {
+		return new URL(raw).host || undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 function ApprovalFormCard(props: { request: () => ApprovalRequest; form: () => ApprovalForm }): JSX.Element {
 	const chat = useChat();
 	const [values, setValues] = createSignal<Record<string, string | number | boolean | string[] | undefined>>(
 		initialFieldValues(props.form()),
 	);
 	const [customTexts, setCustomTexts] = createSignal<Record<string, string>>({});
-	const [customActive, setCustomActive] = createSignal<Record<string, boolean>>({});
-	const [customReply, setCustomReply] = createSignal('');
+	const customText = (id: string) => Object.hasOwn(customTexts(), id) ? customTexts()[id] : '';
 	const [error, setError] = createSignal('');
+	const [invalidId, setInvalidId] = createSignal('');
+	let formEl!: HTMLFormElement;
 
 	const disabled = () => Boolean(chat.disabledApprovals()[props.request().key]);
 
-	function setFieldValue(id: string, value: string | number | boolean | string[] | undefined): void {
+	function clearError(): void {
 		setError('');
+		setInvalidId('');
+		chat.clearApprovalError(props.request().key);
+	}
+
+	function fieldError(field: ApprovalFormField, message: string): void {
+		setError(message);
+		setInvalidId(field.id);
+		const group = Array.from(formEl.querySelectorAll<HTMLElement>('[data-question-field]'))
+			.find(element => element.dataset.questionField === field.id);
+		group?.querySelector<HTMLElement>('textarea, input, button')?.focus();
+	}
+
+	function setFieldValue(id: string, value: string | number | boolean | string[] | undefined): void {
+		clearError();
 		setValues(prev => ({ ...prev, [id]: value }));
 	}
 
 	function selectSingleOption(field: ApprovalFormField, optionValue: string): void {
-		setError('');
+		clearError();
 		const current = values()[field.id];
-		const next = !field.required && !customActive()[field.id] && current === optionValue ? undefined : optionValue;
+		const next = !field.required && current === optionValue ? undefined : optionValue;
 		setValues(prev => ({ ...prev, [field.id]: next }));
-		setCustomActive(prev => ({ ...prev, [field.id]: false }));
+		setCustomTexts(prev => ({ ...prev, [field.id]: '' }));
 	}
 
 	function toggleMultiOption(field: ApprovalFormField, optionValue: string): void {
-		setError('');
+		clearError();
 		setValues(prev => {
 			const list = Array.isArray(prev[field.id]) ? [...(prev[field.id] as string[])] : [];
 			const idx = list.indexOf(optionValue);
@@ -56,22 +79,18 @@ function ApprovalFormCard(props: { request: () => ApprovalRequest; form: () => A
 	}
 
 	function setBoolOption(field: ApprovalFormField, value: boolean): void {
-		setError('');
+		clearError();
 		const current = values()[field.id];
-		const next = !field.required && !customActive()[field.id] && current === value ? undefined : value;
+		const next = !field.required && current === value ? undefined : value;
 		setValues(prev => ({ ...prev, [field.id]: next }));
-		setCustomActive(prev => ({ ...prev, [field.id]: false }));
+		setCustomTexts(prev => ({ ...prev, [field.id]: '' }));
 	}
 
 	function onCustomInput(field: ApprovalFormField, text: string): void {
-		setError('');
+		clearError();
 		setCustomTexts(prev => ({ ...prev, [field.id]: text }));
-		if (field.kind === 'single-select' || field.kind === 'boolean') {
-			const hasText = text.trim().length > 0;
-			setCustomActive(prev => ({ ...prev, [field.id]: hasText }));
-			if (hasText) {
-				setValues(prev => ({ ...prev, [field.id]: undefined }));
-			}
+		if (field.kind === 'single-select' && text.trim()) {
+			setValues(prev => ({ ...prev, [field.id]: undefined }));
 		}
 	}
 
@@ -80,32 +99,35 @@ function ApprovalFormCard(props: { request: () => ApprovalRequest; form: () => A
 		if (disabled()) return;
 		const form = props.form();
 		const currentValues = values();
-		const currentCustom = customTexts();
-		const currentCustomActive = customActive();
-		const answers: Record<string, ApprovalFormFieldAnswer> = {};
+		const answers: Record<string, ApprovalFormFieldAnswer> = Object.create(null);
 
 		for (const field of form.fields) {
 			const label = field.title || field.description || field.id;
 			const rawVal = currentValues[field.id];
-			const custom = (currentCustom[field.id] ?? '').trim();
+			const custom = field.allowCustom === true ? customText(field.id).trim() : '';
 
 			switch (field.kind) {
 				case 'text': {
 					const text = typeof rawVal === 'string' ? rawVal : '';
-					if (!text.trim()) {
+					if (!text.length && field.allowEmpty && field.required) {
+						answers[field.id] = { value: '' };
+						break;
+					}
+					if (!text.length || (!field.allowEmpty && !text.trim())) {
 						if (field.required) {
-							setError(`Please fill in "${label}".`);
+							fieldError(field, `Please fill in "${label}".`);
 							return;
 						}
 						answers[field.id] = { skipped: true };
 						break;
 					}
-					if (field.min !== undefined && text.length < field.min) {
-						setError(`"${label}" must be at least ${field.min} characters.`);
+					const length = [...text].length;
+					if (field.min !== undefined && length < field.min) {
+						fieldError(field, `"${label}" must be at least ${field.min} characters.`);
 						return;
 					}
-					if (field.max !== undefined && text.length > field.max) {
-						setError(`"${label}" must be at most ${field.max} characters.`);
+					if (field.max !== undefined && length > field.max) {
+						fieldError(field, `"${label}" must be at most ${field.max} characters.`);
 						return;
 					}
 					answers[field.id] = { value: text };
@@ -114,9 +136,15 @@ function ApprovalFormCard(props: { request: () => ApprovalRequest; form: () => A
 				case 'number':
 				case 'integer': {
 					const rawStr = typeof rawVal === 'number' ? String(rawVal) : (typeof rawVal === 'string' ? rawVal.trim() : '');
+					const badInput = Array.from(formEl.querySelectorAll<HTMLInputElement>('input[data-question-number]'))
+						.some(input => input.dataset.questionNumber === field.id && input.validity.badInput);
+					if (badInput) {
+						fieldError(field, `"${label}" must be a valid number.`);
+						return;
+					}
 					if (!rawStr) {
 						if (field.required) {
-							setError(`Please enter a number for "${label}".`);
+							fieldError(field, `Please enter a number for "${label}".`);
 							return;
 						}
 						answers[field.id] = { skipped: true };
@@ -124,33 +152,29 @@ function ApprovalFormCard(props: { request: () => ApprovalRequest; form: () => A
 					}
 					const parsed = Number(rawStr);
 					if (!Number.isFinite(parsed)) {
-						setError(`"${label}" must be a valid number.`);
+						fieldError(field, `"${label}" must be a valid number.`);
 						return;
 					}
 					if (field.kind === 'integer' && !Number.isInteger(parsed)) {
-						setError(`"${label}" must be a whole number.`);
+						fieldError(field, `"${label}" must be a whole number.`);
 						return;
 					}
 					if (field.min !== undefined && parsed < field.min) {
-						setError(`"${label}" must be at least ${field.min}.`);
+						fieldError(field, `"${label}" must be at least ${field.min}.`);
 						return;
 					}
 					if (field.max !== undefined && parsed > field.max) {
-						setError(`"${label}" must be at most ${field.max}.`);
+						fieldError(field, `"${label}" must be at most ${field.max}.`);
 						return;
 					}
 					answers[field.id] = { value: parsed };
 					break;
 				}
 				case 'boolean': {
-					if (currentCustomActive[field.id] && custom) {
-						answers[field.id] = { custom };
-					} else if (typeof rawVal === 'boolean') {
+					if (typeof rawVal === 'boolean') {
 						answers[field.id] = { value: rawVal };
-					} else if (custom) {
-						answers[field.id] = { custom };
 					} else if (field.required) {
-						setError(`Please choose an answer for "${label}".`);
+						fieldError(field, `Please choose an answer for "${label}".`);
 						return;
 					} else {
 						answers[field.id] = { skipped: true };
@@ -158,15 +182,13 @@ function ApprovalFormCard(props: { request: () => ApprovalRequest; form: () => A
 					break;
 				}
 				case 'single-select': {
-					const selected = typeof rawVal === 'string' ? rawVal : '';
-					if (currentCustomActive[field.id] && custom) {
+					const selected = typeof rawVal === 'string' ? rawVal : undefined;
+					if (custom) {
 						answers[field.id] = { custom };
-					} else if (selected) {
+					} else if (selected !== undefined) {
 						answers[field.id] = { value: selected };
-					} else if (custom) {
-						answers[field.id] = { custom };
 					} else if (field.required) {
-						setError(`Please select or enter an answer for "${label}".`);
+						fieldError(field, `Please select or enter an answer for "${label}".`);
 						return;
 					} else {
 						answers[field.id] = { skipped: true };
@@ -176,20 +198,16 @@ function ApprovalFormCard(props: { request: () => ApprovalRequest; form: () => A
 				case 'multi-select': {
 					const selected = Array.isArray(rawVal) ? rawVal : [];
 					const count = selected.length + (custom ? 1 : 0);
-					if (count === 0) {
-						if (field.required) {
-							setError(`Please select or enter at least one answer for "${label}".`);
-							return;
-						}
+					if (count === 0 && !field.required) {
 						answers[field.id] = { skipped: true };
 						break;
 					}
 					if (field.min !== undefined && count < field.min) {
-						setError(`Select at least ${field.min} option(s) for "${label}".`);
+						fieldError(field, `Select at least ${field.min} option(s) for "${label}".`);
 						return;
 					}
 					if (field.max !== undefined && count > field.max) {
-						setError(`Select at most ${field.max} option(s) for "${label}".`);
+						fieldError(field, `Select at most ${field.max} option(s) for "${label}".`);
 						return;
 					}
 					answers[field.id] = {
@@ -204,7 +222,6 @@ function ApprovalFormCard(props: { request: () => ApprovalRequest; form: () => A
 		const submission: ApprovalFormSubmission = {
 			action: form.url && form.fields.length === 0 ? 'openUrl' : 'accept',
 			...(form.fields.length ? { answers } : {}),
-			...(customReply().trim() ? { customReply: customReply().trim() } : {}),
 		};
 		chat.submitApprovalForm(props.request().key, submission);
 	}
@@ -214,273 +231,290 @@ function ApprovalFormCard(props: { request: () => ApprovalRequest; form: () => A
 		chat.submitApprovalForm(props.request().key, { action: 'decline' });
 	}
 
-	function onTextareaKeyDown(event: KeyboardEvent): void {
+	function onFormKeyDown(event: KeyboardEvent): void {
+		if (event.isComposing || event.keyCode === 229) return;
 		if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
 			event.preventDefault();
+			event.stopPropagation();
 			submitForm();
+		} else if (event.key === 'Enter' && (event.target as HTMLElement).matches('input')) {
+			// Enter in a free-text field should not implicitly submit the whole card.
+			event.preventDefault();
 		}
 	}
 
+	function onRadioKeyDown(event: KeyboardEvent): void {
+		const target = event.target as HTMLElement;
+		if (!target.matches('[role="radio"]') || event.isComposing) return;
+		const buttons = Array.from((event.currentTarget as HTMLElement).querySelectorAll<HTMLButtonElement>('[role="radio"]:not(:disabled)'));
+		const index = buttons.indexOf(target as HTMLButtonElement);
+		if (index < 0 || !['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return;
+		const next = event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1
+			: (index + (event.key === 'ArrowLeft' || event.key === 'ArrowUp' ? -1 : 1) + buttons.length) % buttons.length;
+		event.preventDefault();
+		if (next === index) return;
+		buttons[next].focus();
+		if (buttons[next].getAttribute('aria-checked') !== 'true') buttons[next].click();
+	}
+
 	return (
-		<form class="approval approval-form" onSubmit={submitForm}>
-			<div class="approval-header">
-				<AlertIcon />
-				<strong>{props.request().title}</strong>
-			</div>
+		<form ref={formEl} class="approval approval-form" novalidate onSubmit={submitForm} onKeyDown={onFormKeyDown}>
+			<header class="approval-question-header">
+				<span class="approval-question-icon"><QuestionIcon /></span>
+				<div class="approval-question-heading">
+					<span class="approval-question-eyebrow" title={props.form().source}>
+						{props.form().url ? 'External step' : 'Agent question'} · {props.form().source ?? chat.activeAgentLabel()}
+					</span>
+					<strong title={props.request().title}>{props.request().title}</strong>
+				</div>
+				<Show when={props.form().fields.length > 1}>
+					<span class="approval-question-count" title={`${props.form().fields.length} questions`}>{props.form().fields.length}</span>
+				</Show>
+			</header>
 
-			<Show when={props.form().message}>
-				{message => <p class="approval-form-message">{message()}</p>}
-			</Show>
+			<div class="approval-question-body">
+				<Show when={props.form().message}>
+					{message => <p class="approval-form-message">{message()}</p>}
+				</Show>
 
-			<Show when={props.form().url}>
-				{url => (
-					<div class="approval-form-url">
-						<button
-							type="button"
-							class="approval-link-btn"
-							onClick={() => chat.postMessage({ type: 'openLink', href: url() })}
-						>
-							{url()}
-						</button>
-					</div>
-				)}
-			</Show>
+				<Show when={props.form().url}>
+					{url => (
+						<div class="approval-form-url">
+							<Show when={displayUrlHost(url())}>
+								{host => <strong class="approval-question-domain">{host()}</strong>}
+							</Show>
+							<span class="approval-question-url-host">{url()}</span>
+						</div>
+					)}
+				</Show>
 
-			<Show when={props.form().fields.length > 0}>
-				<div class="approval-form-fields">
-					<For each={props.form().fields}>
-						{(field) => {
-							const heading = field.title || field.description || field.id;
-							const showSubDescription = Boolean(field.title && field.description && field.title !== field.description);
-							const fieldDisabled = () => disabled();
+				<Show when={props.form().fields.length > 0}>
+					<div class="approval-form-fields">
+						<For each={props.form().fields} keyed={field => field.id}>
+							{(field, index) => {
+								const heading = () => field().title || field().description || field().id;
+								const showSubDescription = () => Boolean(field().title && field().description && field().title !== field().description);
+								const fieldDisabled = () => disabled();
 
-							return (
-								<div class="approval-field">
-									<div class="approval-field-label">
-										<span>{heading}</span>
-										<Show when={field.required}>
-											<span class="approval-required" aria-hidden="true">*</span>
+								return (
+									<fieldset class="approval-field" data-question-field={field().id}
+										data-invalid={invalidId() === field().id ? 'true' : undefined}
+									>
+										<legend class="approval-field-label">
+											<Show when={props.form().fields.length > 1}><span class="approval-field-index" aria-hidden="true">{index() + 1}</span></Show>
+											<span>{heading()}</span>
+											<Show when={field().required}>
+												<span class="approval-required" title="Required" aria-label="Required">*</span>
+											</Show>
+										</legend>
+										<Show when={showSubDescription()}>
+											<div class="approval-field-desc">{field().description}</div>
 										</Show>
-									</div>
-									<Show when={showSubDescription}>
-										<div class="approval-field-desc">{field.description}</div>
-									</Show>
 
-									<Show when={field.kind === 'single-select'}>
-										<div class="approval-options" role="radiogroup" aria-label={heading}>
-											<For each={field.options ?? []}>
-												{(option) => {
-													const selected = () => !customActive()[field.id] && values()[field.id] === option.value;
-													return (
-														<button
-															type="button"
-															role="radio"
-															aria-checked={selected() ? 'true' : 'false'}
-															class="approval-option"
-															data-selected={String(selected())}
-															disabled={fieldDisabled()}
-															onClick={() => selectSingleOption(field, option.value)}
-														>
-															<span class="approval-option-indicator radio" aria-hidden="true" />
-															<span class="approval-option-body">
-																<span class="approval-option-title">
-																	<span>{option.label}</span>
-																	<Show when={option.recommended}>
-																		<span class="approval-badge">Recommended</span>
+										<Show when={field().kind === 'single-select'}>
+											<div class="approval-options" role="radiogroup" aria-label={heading()} onKeyDown={onRadioKeyDown}>
+												<For each={field().options ?? []} keyed={option => option.value}>
+													{(option) => {
+														const selected = () => values()[field().id] === option().value;
+														return (
+															<button
+																type="button"
+																role="radio"
+																aria-checked={selected() ? 'true' : 'false'}
+																class="approval-option"
+																data-selected={String(selected())}
+																disabled={fieldDisabled()}
+																onClick={() => selectSingleOption(field(), option().value)}
+															>
+																<span class="approval-option-indicator radio" aria-hidden="true" />
+																<span class="approval-option-body">
+																	<span class="approval-option-title">
+																		<span>{option().label}</span>
+																		<Show when={option().recommended}>
+																			<span class="approval-badge">Recommended</span>
+																		</Show>
+																	</span>
+																	<Show when={option().description}>
+																		<span class="approval-option-desc">{option().description}</span>
 																	</Show>
 																</span>
-																<Show when={option.description}>
-																	<span class="approval-option-desc">{option.description}</span>
-																</Show>
-															</span>
-														</button>
-													);
-												}}
-											</For>
-											<Show when={field.allowCustom !== false}>
-												<div
-													class="approval-option approval-option-custom"
-													data-selected={String(Boolean(customActive()[field.id] && (customTexts()[field.id] ?? '').trim()))}
-												>
-													<span class="approval-option-indicator radio" aria-hidden="true" />
+															</button>
+														);
+													}}
+												</For>
+												<Show when={field().allowCustom === true}>
+													<div
+														class="approval-option approval-option-custom"
+														data-selected={String(Boolean((customText(field().id)).trim()))}
+													>
+														<span class="approval-custom-label" aria-hidden="true">Other</span>
+														<input
+															type="text"
+															class="approval-inline-input"
+															placeholder="Type another answer…"
+															aria-label={`Custom answer for ${heading()}`}
+															disabled={fieldDisabled()}
+															value={customText(field().id)}
+															onInput={(e) => onCustomInput(field(), e.currentTarget.value)}
+														/>
+													</div>
+												</Show>
+											</div>
+										</Show>
+
+										<Show when={field().kind === 'multi-select'}>
+											<div class="approval-options" role="group" aria-label={heading()}>
+												<For each={field().options ?? []} keyed={option => option.value}>
+													{(option) => {
+														const selected = () => {
+															const list = values()[field().id];
+															return Array.isArray(list) && list.includes(option().value);
+														};
+														return (
+															<button
+																type="button"
+																role="checkbox"
+																aria-checked={selected() ? 'true' : 'false'}
+																class="approval-option"
+																data-selected={String(selected())}
+																disabled={fieldDisabled()}
+																onClick={() => toggleMultiOption(field(), option().value)}
+															>
+																<span class="approval-option-indicator checkbox" aria-hidden="true" />
+																<span class="approval-option-body">
+																	<span class="approval-option-title">
+																		<span>{option().label}</span>
+																		<Show when={option().recommended}>
+																			<span class="approval-badge">Recommended</span>
+																		</Show>
+																	</span>
+																	<Show when={option().description}>
+																		<span class="approval-option-desc">{option().description}</span>
+																	</Show>
+																</span>
+															</button>
+														);
+													}}
+												</For>
+												<Show when={field().allowCustom === true}>
 													<input
 														type="text"
-														class="approval-inline-input"
-														placeholder="Or type a custom answer…"
-														aria-label={`Custom answer for ${heading}`}
+														class="approval-text-input"
+														placeholder="Add custom answer (optional)…"
+														aria-label={`Custom answer for ${heading()}`}
 														disabled={fieldDisabled()}
-														value={customTexts()[field.id] ?? ''}
-														onInput={(e) => onCustomInput(field, e.currentTarget.value)}
+														value={customText(field().id)}
+														onInput={(e) => onCustomInput(field(), e.currentTarget.value)}
 													/>
-												</div>
-											</Show>
-										</div>
-									</Show>
-
-									<Show when={field.kind === 'multi-select'}>
-										<div class="approval-options" role="group" aria-label={heading}>
-											<For each={field.options ?? []}>
-												{(option) => {
-													const selected = () => {
-														const list = values()[field.id];
-														return Array.isArray(list) && list.includes(option.value);
-													};
-													return (
-														<button
-															type="button"
-															role="checkbox"
-															aria-checked={selected() ? 'true' : 'false'}
-															class="approval-option"
-															data-selected={String(selected())}
-															disabled={fieldDisabled()}
-															onClick={() => toggleMultiOption(field, option.value)}
-														>
-															<span class="approval-option-indicator checkbox" aria-hidden="true" />
-															<span class="approval-option-body">
-																<span class="approval-option-title">
-																	<span>{option.label}</span>
-																	<Show when={option.recommended}>
-																		<span class="approval-badge">Recommended</span>
-																	</Show>
-																</span>
-																<Show when={option.description}>
-																	<span class="approval-option-desc">{option.description}</span>
-																</Show>
-															</span>
-														</button>
-													);
-												}}
-											</For>
-											<Show when={field.allowCustom !== false}>
-												<input
-													type="text"
-													class="approval-text-input"
-													placeholder="Add custom answer (optional)…"
-													aria-label={`Custom answer for ${heading}`}
-													disabled={fieldDisabled()}
-													value={customTexts()[field.id] ?? ''}
-													onInput={(e) => onCustomInput(field, e.currentTarget.value)}
-												/>
-											</Show>
-										</div>
-									</Show>
-
-									<Show when={field.kind === 'boolean'}>
-										<div class="approval-bool-group">
-											<div class="approval-bool-row" role="radiogroup" aria-label={heading}>
-												<button
-													type="button"
-													role="radio"
-													aria-checked={!customActive()[field.id] && values()[field.id] === true ? 'true' : 'false'}
-													class="approval-bool-btn"
-													data-selected={String(!customActive()[field.id] && values()[field.id] === true)}
-													disabled={fieldDisabled()}
-													onClick={() => setBoolOption(field, true)}
-												>
-													Yes
-												</button>
-												<button
-													type="button"
-													role="radio"
-													aria-checked={!customActive()[field.id] && values()[field.id] === false ? 'true' : 'false'}
-													class="approval-bool-btn"
-													data-selected={String(!customActive()[field.id] && values()[field.id] === false)}
-													disabled={fieldDisabled()}
-													onClick={() => setBoolOption(field, false)}
-												>
-													No
-												</button>
+												</Show>
 											</div>
-											<Show when={field.allowCustom !== false}>
+										</Show>
+
+										<Show when={field().kind === 'boolean'}>
+											<div class="approval-bool-group">
+												<div class="approval-bool-row" role="radiogroup" aria-label={heading()} onKeyDown={onRadioKeyDown}>
+													<button
+														type="button"
+														role="radio"
+														aria-checked={values()[field().id] === true ? 'true' : 'false'}
+														class="approval-bool-btn"
+														data-selected={String(values()[field().id] === true)}
+														disabled={fieldDisabled()}
+														onClick={() => setBoolOption(field(), true)}
+													>
+														Yes
+													</button>
+													<button
+														type="button"
+														role="radio"
+														aria-checked={values()[field().id] === false ? 'true' : 'false'}
+														class="approval-bool-btn"
+														data-selected={String(values()[field().id] === false)}
+														disabled={fieldDisabled()}
+														onClick={() => setBoolOption(field(), false)}
+													>
+														No
+													</button>
+												</div>
+											</div>
+										</Show>
+
+										<Show when={field().kind === 'text'}>
+											<Show
+												when={field().secret}
+												fallback={
+													<textarea
+														class="approval-textarea"
+														rows={2}
+														placeholder={field().required ? 'Type your answer…' : 'Optional…'}
+														aria-label={heading()}
+														aria-invalid={invalidId() === field().id ? 'true' : undefined}
+														aria-required={field().required ? 'true' : undefined}
+														disabled={fieldDisabled()}
+														value={typeof values()[field().id] === 'string' ? (values()[field().id] as string) : ''}
+														onInput={(e) => setFieldValue(field().id, e.currentTarget.value)}
+													/>
+												}
+											>
 												<input
-													type="text"
+													type="password"
+													autocomplete="off"
 													class="approval-text-input"
-													placeholder="Or type a custom answer…"
-													aria-label={`Custom answer for ${heading}`}
+													placeholder={field().required ? 'Type your answer…' : 'Optional…'}
+													aria-label={heading()}
+													aria-invalid={invalidId() === field().id ? 'true' : undefined}
+													aria-required={field().required ? 'true' : undefined}
 													disabled={fieldDisabled()}
-													value={customTexts()[field.id] ?? ''}
-													onInput={(e) => onCustomInput(field, e.currentTarget.value)}
+													value={typeof values()[field().id] === 'string' ? (values()[field().id] as string) : ''}
+													onInput={(e) => setFieldValue(field().id, e.currentTarget.value)}
 												/>
 											</Show>
-										</div>
-									</Show>
+										</Show>
 
-									<Show when={field.kind === 'text'}>
-										<Show
-											when={field.secret}
-											fallback={
-												<textarea
-													class="approval-textarea"
-													rows={2}
-													placeholder={field.required ? 'Type your answer…' : 'Optional…'}
-													aria-label={heading}
-													disabled={fieldDisabled()}
-													value={typeof values()[field.id] === 'string' ? (values()[field.id] as string) : ''}
-													onInput={(e) => setFieldValue(field.id, e.currentTarget.value)}
-													onKeyDown={onTextareaKeyDown}
-												/>
-											}
-										>
+										<Show when={field().kind === 'number' || field().kind === 'integer'}>
 											<input
-												type="password"
+												type="number"
+												data-question-number={field().id}
+												step={field().kind === 'integer' ? '1' : 'any'}
+												min={field().min}
+												max={field().max}
 												class="approval-text-input"
-												placeholder={field.required ? 'Type your answer…' : 'Optional…'}
-												aria-label={heading}
+												placeholder={field().required ? 'Enter a number…' : 'Optional…'}
+												aria-label={heading()}
+												aria-invalid={invalidId() === field().id ? 'true' : undefined}
+												aria-required={field().required ? 'true' : undefined}
 												disabled={fieldDisabled()}
-												value={typeof values()[field.id] === 'string' ? (values()[field.id] as string) : ''}
-												onInput={(e) => setFieldValue(field.id, e.currentTarget.value)}
+												value={values()[field().id] !== undefined ? String(values()[field().id]) : ''}
+												onInput={(e) => setFieldValue(field().id, e.currentTarget.value)}
 											/>
 										</Show>
-									</Show>
+									</fieldset>
+								);
+							}}
+						</For>
+					</div>
+				</Show>
 
-									<Show when={field.kind === 'number' || field.kind === 'integer'}>
-										<input
-											type="number"
-											step={field.kind === 'integer' ? '1' : 'any'}
-											min={field.min}
-											max={field.max}
-											class="approval-text-input"
-											placeholder={field.required ? 'Enter a number…' : 'Optional…'}
-											aria-label={heading}
-											disabled={fieldDisabled()}
-											value={values()[field.id] !== undefined ? String(values()[field.id]) : ''}
-											onInput={(e) => setFieldValue(field.id, e.currentTarget.value)}
-										/>
-									</Show>
-								</div>
-							);
-						}}
-					</For>
-				</div>
-			</Show>
-
-			<Show when={props.form().fields.length === 0 && !props.form().url}>
-				<div class="approval-field">
-					<textarea
-						class="approval-textarea"
-						rows={2}
-						placeholder="Type your answer (optional)…"
-						aria-label="Custom answer"
-						disabled={disabled()}
-						value={customReply()}
-						onInput={(e) => { setError(''); setCustomReply(e.currentTarget.value); }}
-						onKeyDown={onTextareaKeyDown}
-					/>
-				</div>
-			</Show>
-
-			<Show when={error()}>
-				{msg => <div class="approval-form-error" role="alert">{msg()}</div>}
-			</Show>
-
-			<div class="approval-actions">
-				<button type="submit" class="primary" disabled={disabled()}>
-					{props.form().submitLabel || 'Submit'}
-				</button>
-				<button type="button" class="secondary" disabled={disabled()} onClick={dismiss}>
-					{props.form().dismissLabel || 'Dismiss'}
-				</button>
 			</div>
+			<footer class="approval-question-footer">
+				<Show when={error() || chat.approvalErrors()[props.request().key]}>
+					{msg => <div class="approval-form-error" role="alert">{msg()}</div>}
+				</Show>
+				<div class="approval-actions approval-question-actions">
+					<button type="button" class="secondary" disabled={disabled()} onClick={dismiss}>
+						{props.form().dismissLabel || 'Dismiss'}
+					</button>
+					<button type="submit" class="primary" disabled={disabled()}
+						aria-keyshortcuts="Control+Enter Meta+Enter"
+						title={props.form().url ? 'Open the link in your browser' : 'Submit answer (Ctrl/⌘ + Enter)'}
+					>
+						<Show when={disabled()} fallback={<ArrowUpIcon />}>
+							<ProgressIcon class="icon home-spin" />
+						</Show>
+						{disabled() ? 'Sending…' : (props.form().submitLabel || 'Submit')}
+					</button>
+				</div>
+			</footer>
 		</form>
 	);
 }
@@ -495,9 +529,11 @@ export function Approvals(): JSX.Element {
 					<Show
 						when={Boolean(request().form)}
 						fallback={
-							<section class="approval">
+							<section class={['approval', { 'approval-question-choice': request().kind === 'question' }]}>
 								<div class="approval-header">
-									<AlertIcon />
+									<Show when={request().kind === 'question'} fallback={<AlertIcon />}>
+										<QuestionIcon />
+									</Show>
 									<strong>{request().title}</strong>
 								</div>
 								<Show when={request().detail}>

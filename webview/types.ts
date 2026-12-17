@@ -147,6 +147,7 @@ export type ApprovalFormField = {
 	title?: string;
 	description?: string;
 	required?: boolean;
+	allowEmpty?: boolean;
 	secret?: boolean;
 	allowCustom?: boolean;
 	options?: ApprovalFormOption[];
@@ -156,6 +157,7 @@ export type ApprovalFormField = {
 };
 
 export type ApprovalForm = {
+	source?: string;
 	message?: string;
 	url?: string;
 	fields: ApprovalFormField[];
@@ -177,6 +179,7 @@ export type ApprovalFormSubmission = {
 
 export type ApprovalRequest = {
 	key: string;
+	kind?: 'question';
 	title: string;
 	detail?: string;
 	decisions: ApprovalDecision[];
@@ -248,6 +251,7 @@ export type HostMessage =
 	| {
 		type: 'approvalReset';
 		key?: string;
+		error?: string;
 	}
 	| { type: 'homeSessionOpened'; id: string; error?: string }
 	| {

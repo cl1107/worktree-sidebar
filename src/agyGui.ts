@@ -38,7 +38,7 @@ const HISTORY_RPC_TIMEOUT_MS = 12_000;
 type AgyPrompt = QueuedPrompt<{ files: string[]; images: DraftImage[] }>;
 
 type Decision = { id: string; label: string };
-type Approval = { key: string; title: string; detail: string; decisions: Decision[]; form?: ApprovalForm };
+type Approval = { key: string; title: string; detail: string; decisions: Decision[]; form?: ApprovalForm; kind?: 'question' };
 type PendingApproval = { id: RpcId; kind: 'permission' | 'elicitation'; view: Approval; params?: Record<string, unknown> };
 
 export class AgyGui implements vscode.Disposable {
@@ -1186,10 +1186,14 @@ class AgySession {
 			case 'approve': {
 				const key = string(input.key);
 				const decision = string(input.decision);
-				const submission = readApprovalFormSubmission(input.submission);
 				const approval = key ? this.approvals.get(key) : undefined;
+				const submission = approval?.view.form ? readApprovalFormSubmission(input.submission) : undefined;
+				if (key && approval?.view.form && input.submission !== undefined && !submission) {
+					void this.panel.webview.postMessage({ type: 'approvalReset', key, error: 'The answer could not be read. Please try again.' });
+					break;
+				}
 				if (this.rpc && key && decision && approval
-					&& ((approval.view.form && submission) || approval.view.decisions.some(option => option.id === decision))) {
+					&& (submission || approval.view.decisions.some(option => option.id === decision))) {
 					if (approval.kind === 'elicitation') {
 						void this.answerElicitation(this.rpc, key, approval, decision, submission).catch(error => {
 							this.error = this.gui.report(error);
@@ -1542,12 +1546,16 @@ class AgySession {
 			if (this.closed || this.rpc !== rpc || this.approvals.get(key) !== approval) {
 				return;
 			}
-			this.approvals.delete(key);
 			rpc.reply(
 				approval.id,
 				outcome.content !== undefined ? { action: outcome.action, content: outcome.content } : { action: outcome.action },
 			);
+			this.approvals.delete(key);
 			this.flushNow();
+		} catch (error) {
+			if (!this.closed && this.approvals.get(key) === approval) {
+				void this.panel.webview.postMessage({ type: 'approvalReset', key, error: message(error) });
+			}
 		} finally {
 			this.answering.delete(key);
 		}
@@ -1731,7 +1739,8 @@ class AgySession {
 
 	private elicitation(id: RpcId, params: Record<string, unknown>): void {
 		const key = JSON.stringify(id);
-		const view = elicitationApprovalView(key, 'Antigravity', params);
+		const serverName = string(params.serverName)?.trim();
+		const view = elicitationApprovalView(key, serverName ? `Antigravity (${serverName})` : 'Antigravity', params);
 		this.approvals.set(key, { id, kind: 'elicitation', view, params });
 		if (!this.closed && !this.loadingSession) {
 			this.gui.notify('question');
@@ -1766,7 +1775,10 @@ class AgySession {
 		this.approvals.set(key, {
 			id,
 			kind: 'permission',
-			view: { key, title: isQuestion ? 'Antigravity needs input' : 'Antigravity requests permission', detail, decisions },
+			view: {
+				key, title: isQuestion ? 'Antigravity needs input' : 'Antigravity requests permission', detail, decisions,
+				kind: isQuestion ? 'question' : undefined,
+			},
 		});
 		if (!this.closed && !this.loadingSession) {
 			this.gui.notify(isQuestion ? 'question' : 'approval');

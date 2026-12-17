@@ -56,7 +56,7 @@ const vscode = {
 
 const load = Module._load;
 let codexUserInputApprovalView, resolveCodexUserInputDecision, resolveCodexUserInputSubmission;
-let elicitationApprovalView, resolveElicitationDecision, resolveElicitationSubmission;
+let elicitationApprovalView, resolveElicitationDecision, resolveElicitationSubmission, openApprovalUrl, validateApprovalFormSubmission;
 let CodexGui, AgyGui, ChatDrafts, formatCopilotTranscript, buildCopilotInputAnswers;
 try {
 	Module._load = function (name, ...args) {
@@ -69,6 +69,8 @@ try {
 		elicitationApprovalView,
 		resolveElicitationDecision,
 		resolveElicitationSubmission,
+		openApprovalUrl,
+		validateApprovalFormSubmission,
 	} = require('../out/chatQuestions'));
 	({ CodexGui } = require('../out/codexGui'));
 	({ AgyGui } = require('../out/agyGui'));
@@ -256,6 +258,11 @@ test('CodexSession handles requestUserInput retry on Esc and mcpServer/elicitati
 	assert.equal(replies.length, 0);
 	assert.equal(posted.some(m => m.type === 'approvalReset' && m.key === key10), true);
 
+	await session.answer(session.pending.get(key10), 'accept', { action: 'accept', answers: {} });
+	assert.equal(session.pending.has(key10), true);
+	assert.equal(replies.length, 0);
+	assert.match(posted.findLast(m => m.type === 'approvalReset').error, /Confirm/);
+
 	await session.answer(session.pending.get(key10), 'option:0');
 	assert.equal(session.pending.has(key10), false);
 	assert.deepEqual(replies[0], { id: 10, result: { answers: { q1: { answers: ['Yes'] } } } });
@@ -334,6 +341,13 @@ test('AgySession handles elicitation/create, Esc reset, stop cancellation, and q
 	assert.equal(replies.length, 0);
 	assert.equal(posted.some(m => m.type === 'approvalReset' && m.key === key20), true);
 
+	await session.answerElicitation(rpc, key20, session.approvals.get(key20), 'accept', {
+		action: 'accept', answers: { branch: { value: false } },
+	});
+	assert.equal(session.approvals.has(key20), true);
+	assert.equal(replies.length, 0);
+	assert.match(posted.findLast(m => m.type === 'approvalReset').error, /Branch/);
+
 	nextInputBox = 'feat/ask-user';
 	await session.answerElicitation(rpc, key20, session.approvals.get(key20), 'answer');
 	assert.equal(session.approvals.has(key20), false);
@@ -370,6 +384,7 @@ test('AgySession handles elicitation/create, Esc reset, stop cancellation, and q
 		},
 	});
 	assert.equal(session.approvals.get(JSON.stringify(22))?.view.title, 'Antigravity needs input');
+	assert.equal(session.approvals.get(JSON.stringify(22))?.view.kind, 'question');
 });
 
 test('inline webview form submissions work without VS Code popups for Copilot, Codex, and Agy', async () => {
@@ -387,6 +402,7 @@ test('inline webview form submissions work without VS Code popups for Copilot, C
 				title: '恢复方式',
 				message: '恢复方式',
 				required: true,
+				allowFreeformInput: true,
 				options: [
 					{ id: 'restore', label: '使用有效许可证恢复' },
 					{ id: 'pause', label: '暂停操作' },
@@ -434,7 +450,7 @@ test('inline webview form submissions work without VS Code popups for Copilot, C
 		id: 'q1',
 		header: 'Strategy',
 		question: 'How to proceed?',
-		isOther: false,
+		isOther: true,
 		options: [{ label: 'Option A' }, { label: 'Option B' }],
 	}];
 	const codexView = codexUserInputApprovalView('c-1', codexQuestions);
@@ -447,7 +463,7 @@ test('inline webview form submissions work without VS Code popups for Copilot, C
 		{ q1: { answers: ['My custom strategy'] } },
 	);
 
-	// 3. Agy / MCP elicitation inline submission with custom answer
+	// 3. Agy / MCP elicitation inline submission preserves the enum value
 	const elicitParams = {
 		mode: 'form',
 		message: 'Pick mode',
@@ -459,12 +475,129 @@ test('inline webview form submissions work without VS Code popups for Copilot, C
 		},
 	};
 	const elicitView = elicitationApprovalView('a-1', 'Antigravity', elicitParams);
-	assert.equal(elicitView.form?.fields[0].allowCustom, true);
+	assert.equal(elicitView.form?.fields[0].allowCustom, false);
 	assert.deepEqual(
 		await resolveElicitationSubmission(elicitParams, {
 			action: 'accept',
-			answers: { mode: { custom: 'custom-hybrid' } },
+			answers: { mode: { value: 'safe' } },
 		}),
-		{ action: 'accept', content: { mode: 'custom-hybrid' } },
+		{ action: 'accept', content: { mode: 'safe' } },
 	);
+});
+
+test('inline elicitation validates required fields, enums, cardinality, and bounds against the host schema', async () => {
+	const params = {
+		mode: 'form',
+		requestedSchema: {
+			required: ['message', 'count', 'mode', 'targets', 'confirm'],
+			properties: {
+				message: { type: 'string', minLength: 0, maxLength: 1 },
+				count: { type: 'integer', minimum: 0, maximum: 2 },
+				mode: { type: 'string', enum: ['', 'fast'] },
+				targets: { type: 'array', minItems: 0, maxItems: 2, items: { enum: ['test', 'prod'] } },
+				confirm: { type: 'boolean' },
+			},
+		},
+	};
+	const values = { message: { value: '' }, count: { value: 0 }, mode: { value: '' }, targets: { value: [] }, confirm: { value: false } };
+	const accept = answers => resolveElicitationSubmission(params, { action: 'accept', answers });
+	assert.deepEqual(await accept(values), {
+		action: 'accept', content: { message: '', count: 0, mode: '', targets: [], confirm: false },
+	});
+	assert.deepEqual(await accept({ ...values, message: { value: '😀' } }), {
+		action: 'accept', content: { message: '😀', count: 0, mode: '', targets: [], confirm: false },
+	});
+	for (const [id, answer] of [
+		['message', { skipped: true }],
+		['message', { value: 'ab' }],
+		['count', { value: 0.5 }],
+		['count', { value: 3 }],
+		['mode', { value: 'bogus' }],
+		['mode', { custom: 'fast' }],
+		['targets', { value: ['test', 'test'] }],
+		['targets', { value: ['other'] }],
+		['confirm', { custom: 'yes' }],
+	]) await assert.rejects(accept({ ...values, [id]: answer }), new RegExp(id));
+	assert.deepEqual(await resolveElicitationSubmission(params, { action: 'cancel' }), { action: 'cancel' });
+});
+
+test('Codex question custom answers obey isOther and required questions remain pending when invalid', () => {
+	const questions = [{ id: 'choice', question: 'Choose', options: [{ label: 'first' }], isOther: false }];
+	const submit = answers => resolveCodexUserInputSubmission(questions, { action: 'accept', answers });
+	assert.throws(() => submit({ choice: { custom: 'not an option' } }), /Choose/);
+	assert.throws(() => submit({ choice: { value: 'not an option' } }), /Choose/);
+	assert.throws(() => submit({}), /Choose/);
+	assert.deepEqual(submit({ choice: { value: 'first' } }), { choice: { answers: ['first'] } });
+	assert.deepEqual(resolveCodexUserInputSubmission(questions, { action: 'decline' }), {});
+});
+
+test('inline question validator preserves permitted custom Copilot answers and exact typed defaults', () => {
+	const form = {
+		fields: [
+			{ id: 'choice', kind: 'single-select', allowCustom: true, options: [{ value: 'first' }] },
+			{ id: 'enabled', kind: 'boolean' },
+			{ id: 'count', kind: 'integer' },
+			{ id: 'optional', kind: 'text' },
+		],
+	};
+	const answers = { choice: { custom: ' by request ' }, enabled: { value: false }, count: { value: 0 }, optional: { skipped: true } };
+	assert.deepEqual(validateApprovalFormSubmission(form, { action: 'accept', answers }), {
+		choice: { value: undefined, custom: 'by request' }, enabled: { value: false }, count: { value: 0 },
+	});
+	assert.throws(() => validateApprovalFormSubmission(form, {
+		action: 'accept', answers: { ...answers, choice: { value: 'first', custom: 'ambiguous' } },
+	}), /choice/);
+});
+
+test('question URLs require an explicit HTTPS browser launch and success to accept', async () => {
+	openedUrls = [];
+	const params = { mode: 'url', url: 'https://example.com/auth' };
+	for (const url of ['command:workbench.action.reloadWindow', 'http://example.com', 'file:///tmp/file', 'https://user:pass@example.com']) {
+		await assert.rejects(openApprovalUrl(url), /Only HTTPS/);
+		await assert.rejects(resolveElicitationSubmission({ mode: 'url', url }, { action: 'openUrl' }), /Only HTTPS/);
+	}
+	await assert.rejects(resolveElicitationSubmission(params, { action: 'accept' }), /Open the indicated page/);
+	assert.deepEqual(openedUrls, []);
+	const openExternal = vscode.env.openExternal;
+	try {
+		vscode.env.openExternal = async () => false;
+		await assert.rejects(resolveElicitationSubmission(params, { action: 'openUrl' }), /Could not open/);
+	} finally {
+		vscode.env.openExternal = openExternal;
+	}
+	assert.deepEqual(await resolveElicitationSubmission(params, { action: 'openUrl' }), { action: 'accept' });
+	assert.deepEqual(openedUrls, ['https://example.com/auth']);
+});
+
+test('Copilot question forms honor advertised freeform support and preserve required empty selections when allowed', () => {
+	const request = {
+		id: 'repeated',
+		questions: [
+			{ id: 'choice', kind: 'single-select', message: 'Pick one', options: [{ id: 'first' }] },
+			{ id: 'topics', kind: 'multi-select', message: 'Topics', required: true, min: 0, allowFreeformInput: true, options: [{ id: 'one' }] },
+			{ id: 'flag', kind: 'boolean', required: true, message: 'Flag' },
+		],
+	};
+	const state = {
+		turns: [],
+		activeTurn: {
+			id: 't2', message: { text: 'Review', origin: { kind: 'user' } },
+			responseParts: [
+				{ kind: 'inputRequest', request, response: 'decline' },
+				{ kind: 'inputRequest', request },
+			],
+		},
+	};
+	const approval = formatCopilotTranscript(state, true).approvals[0];
+	assert.equal(approval.key, 'input:["t2",1,"repeated"]');
+	assert.deepEqual(approval.form.fields.map(field => field.allowCustom), [false, true, false]);
+	const answers = { choice: { value: 'first' }, topics: { value: [] }, flag: { value: false } };
+	const submit = values => buildCopilotInputAnswers(request, { action: 'accept', answers: values });
+	assert.deepEqual(submit(answers), {
+		choice: { state: 'submitted', value: { kind: 'selected', value: 'first' } },
+		topics: { state: 'submitted', value: { kind: 'selected-many', value: [] } },
+		flag: { state: 'submitted', value: { kind: 'boolean', value: false } },
+	});
+	assert.throws(() => submit({ ...answers, choice: { custom: 'outside the list' } }), /Pick one/);
+	assert.throws(() => submit({ ...answers, flag: { custom: 'maybe' } }), /Flag/);
 });

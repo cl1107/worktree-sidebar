@@ -754,7 +754,7 @@ test('formatCopilotTranscript renders open inputRequest approvals and resolved a
 	};
 	const openOut = formatCopilotTranscript(openState, true);
 	assert.equal(openOut.approvals.length, 1);
-	assert.equal(openOut.approvals[0].key, 'input:req-1');
+	assert.equal(openOut.approvals[0].key, 'input:["turn-1",0,"req-1"]');
 	assert.equal(openOut.approvals[0].title, '恢复方式');
 	assert.match(openOut.approvals[0].detail, /Witness_BES/);
 	assert.deepEqual(openOut.approvals[0].decisions, [
@@ -832,4 +832,49 @@ test('session browser streams active and history across available worktrees, fil
 	assert.deepEqual(search.items.map(item => item.nativeId), ['first-/wt/b']);
 	assert.deepEqual(calls.at(-1), ['/wt/b', 'build', undefined]);
 	manager.dispose();
+});
+
+test('Copilot question submissions report invalid answers and rejected dispatches to the same inline card', async () => {
+	const context = createContext();
+	const dock = new agentPanelMod.AgentDock(context);
+	const extension = { toString: () => 'ext' };
+	const gui = new copilotGuiMod.CopilotGui(extension, dock, () => {}, { error: assert.fail }, context.workspaceState, () => undefined);
+	const panel = new agentPanelMod.AgentPanel('/wt', copilotGuiMod.copilotWebviewType, 'Copilot', {});
+	const session = gui.attachSurface(panel, '/wt', 'main');
+	const request = { id: 'same', questions: [
+		{ id: 'retries', kind: 'integer', required: true, message: 'Retries', min: 0, max: 3 },
+	] };
+	let completed = 0;
+	let rejectAnswer;
+	session.host = {
+		openInputRequest(requestId, scope) {
+			return requestId === request.id && scope.turnId === 'turn' && scope.partIndex === 2 ? request : undefined;
+		},
+		dispose: async () => {},
+		completeInput(_requestId, response, answers) {
+			completed++;
+			assert.equal(response, 'accept');
+			assert.deepEqual(answers, {
+				retries: { state: 'submitted', value: { kind: 'number', value: 0 } },
+			});
+			return new Promise((_, reject) => { rejectAnswer = reject; });
+		},
+	};
+	const key = 'input:["turn",2,"same"]';
+	const submit = retries => panel.webview.emit({ type: 'approve', key, decision: 'accept', submission: {
+		action: 'accept', answers: { retries: { value: retries } },
+	} });
+	submit(0.5);
+	await new Promise(resolve => setImmediate(resolve));
+	assert.equal(completed, 0);
+	assert.equal(panel.webview.posted.at(-1).type, 'approvalReset');
+	assert.equal(panel.webview.posted.at(-1).key, key);
+	assert.match(panel.webview.posted.at(-1).error, /Retries/);
+	submit(0);
+	submit(0);
+	assert.equal(completed, 1);
+	rejectAnswer(new Error('Agent Host rejected the answer.'));
+	await new Promise(resolve => setImmediate(resolve));
+	assert.deepEqual(panel.webview.posted.at(-1), { type: 'approvalReset', key, error: 'Agent Host rejected the answer.' });
+	gui.dispose();
 });
