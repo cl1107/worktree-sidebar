@@ -17,12 +17,14 @@ export type ApprovalFormField = {
 	required?: boolean;
 	secret?: boolean;
 	allowCustom?: boolean;
+	allowEmpty?: boolean;
 	options?: ApprovalFormOption[];
 	min?: number;
 	max?: number;
 	defaultValue?: string | number | boolean | string[];
 };
 export type ApprovalForm = {
+	source?: string;
 	message?: string;
 	url?: string;
 	fields: ApprovalFormField[];
@@ -57,15 +59,15 @@ export function readApprovalFormSubmission(raw: unknown): ApprovalFormSubmission
 	let answers: Record<string, ApprovalFormFieldAnswer> | undefined;
 	const rawAnswers = record(input.answers);
 	if (rawAnswers) {
-		answers = {};
+		answers = Object.create(null) as Record<string, ApprovalFormFieldAnswer>;
 		for (const [id, entry] of Object.entries(rawAnswers)) {
 			const item = record(entry);
 			if (!item) continue;
 			const parsed: ApprovalFormFieldAnswer = {};
 			if (typeof item.value === 'string' || typeof item.value === 'boolean' || (typeof item.value === 'number' && Number.isFinite(item.value))) {
 				parsed.value = item.value;
-			} else if (Array.isArray(item.value)) {
-				parsed.value = item.value.filter((v): v is string => typeof v === 'string');
+			} else if (Array.isArray(item.value) && item.value.every((v): v is string => typeof v === 'string')) {
+				parsed.value = item.value;
 			}
 			if (typeof item.custom === 'string') {
 				parsed.custom = item.custom;
@@ -78,6 +80,74 @@ export function readApprovalFormSubmission(raw: unknown): ApprovalFormSubmission
 	}
 	const customReply = typeof input.customReply === 'string' ? input.customReply : undefined;
 	return { action, answers, customReply };
+}
+
+/** The WebView form is untrusted input. Validate against the request still pending on the host. */
+export function validateApprovalFormSubmission(
+	form: ApprovalForm,
+	submission: ApprovalFormSubmission,
+): Record<string, ApprovalFormFieldAnswer> {
+	if (submission.action === 'decline' || submission.action === 'cancel') return {};
+	if (submission.action === 'openUrl' && (!form.url || form.fields.length)) {
+		throw new Error('This request does not accept an external URL response.');
+	}
+	if (submission.action === 'accept' && form.url && !form.fields.length) {
+		throw new Error('Open the indicated page to accept this request.');
+	}
+	const answers = new Map<string, ApprovalFormFieldAnswer>();
+	const within = (value: number, field: ApprovalFormField): boolean =>
+		(field.min === undefined || value >= field.min) && (field.max === undefined || value <= field.max);
+	for (const field of form.fields) {
+		const entry = submission.answers && Object.hasOwn(submission.answers, field.id) ? submission.answers[field.id] : undefined;
+		const label = field.title || field.description || field.id;
+		const invalid = (): never => { throw new Error(`Check the answer for “${label}”.`); };
+		if (!entry || entry.skipped) {
+			if (field.required) invalid();
+			continue;
+		}
+		const value = entry.value;
+		const custom = entry.custom?.trim() || undefined;
+		if (custom && !field.allowCustom) invalid();
+		const isOption = (candidate: string): boolean => Boolean(field.options?.some(option => option.value === candidate));
+		switch (field.kind) {
+			case 'text':
+				if (typeof value !== 'string' || (!field.allowEmpty && !value.trim())
+					|| !within(typeof value === 'string' ? [...value].length : 0, field)) invalid();
+				break;
+			case 'number':
+			case 'integer':
+				if (typeof value !== 'number' || !Number.isFinite(value)
+					|| (field.kind === 'integer' && !Number.isInteger(value)) || !within(value, field)) invalid();
+				break;
+			case 'boolean':
+				if (typeof value !== 'boolean' || custom) invalid();
+				break;
+			case 'single-select':
+				if (custom ? value !== undefined : typeof value !== 'string' || !isOption(value)) invalid();
+				break;
+			case 'multi-select':
+				if (!Array.isArray(value) || !value.every(item => typeof item === 'string' && isOption(item))
+					|| new Set(value).size !== value.length || !within(value.length + (custom ? 1 : 0), field)) invalid();
+				break;
+		}
+		answers.set(field.id, { value, ...(custom ? { custom } : {}) });
+	}
+	return Object.fromEntries(answers);
+}
+
+export async function openApprovalUrl(raw: string): Promise<void> {
+	let url: URL;
+	try {
+		url = new URL(raw);
+	} catch {
+		throw new Error('The request contains an invalid URL.');
+	}
+	if (url.protocol !== 'https:' || !url.hostname || url.username || url.password) {
+		throw new Error('Only HTTPS URLs without embedded credentials can be opened.');
+	}
+	if (!(await vscode.env.openExternal(vscode.Uri.parse(url.href, true)))) {
+		throw new Error('Could not open the requested URL.');
+	}
 }
 
 export type SelectOption = {
@@ -280,8 +350,8 @@ export function parseElicitationParams(params: Record<string, unknown>): ParsedE
 			});
 		}
 	}
-	const mode: 'form' | 'url' = rawMode === 'url' || (Boolean(url) && fields.length === 0) ? 'url' : 'form';
-	return { mode, message, url, fields };
+	const mode: 'form' | 'url' = rawMode === 'url' || (rawMode !== 'form' && Boolean(url) && fields.length === 0) ? 'url' : 'form';
+	return { mode, message, url: mode === 'url' ? url : undefined, fields: mode === 'form' ? fields : [] };
 }
 
 export function elicitationApprovalView(key: string, agentLabel: string, params: Record<string, unknown>): QuestionApprovalView {
@@ -336,6 +406,7 @@ export function elicitationApprovalView(key: string, agentLabel: string, params:
 					required: field.required,
 					min: field.minLength,
 					max: field.maxLength,
+					allowEmpty: !field.minLength,
 					defaultValue: field.defaultValue,
 				};
 			case 'number':
@@ -357,7 +428,7 @@ export function elicitationApprovalView(key: string, agentLabel: string, params:
 					title: field.title,
 					description: field.description,
 					required: field.required,
-					allowCustom: true,
+					allowCustom: false,
 					defaultValue: field.defaultValue,
 				};
 			case 'single-select':
@@ -367,7 +438,7 @@ export function elicitationApprovalView(key: string, agentLabel: string, params:
 					title: field.title,
 					description: field.description,
 					required: field.required,
-					allowCustom: true,
+					allowCustom: false,
 					options: field.options.map(option => ({
 						value: option.value,
 						label: option.label,
@@ -382,7 +453,7 @@ export function elicitationApprovalView(key: string, agentLabel: string, params:
 					title: field.title,
 					description: field.description,
 					required: field.required,
-					allowCustom: true,
+					allowCustom: false,
 					options: field.options.map(option => ({
 						value: option.value,
 						label: option.label,
@@ -395,10 +466,11 @@ export function elicitationApprovalView(key: string, agentLabel: string, params:
 		}
 	});
 	const form: ApprovalForm = {
+		source: agentLabel || undefined,
 		message: parsed.message || undefined,
 		url: parsed.url,
 		fields: formFields,
-		submitLabel: parsed.mode === 'url' && parsed.url ? 'Open URL & Accept' : (formFields.length ? 'Submit' : 'Accept'),
+		submitLabel: parsed.mode === 'url' && parsed.url ? 'Open in browser' : (formFields.length ? 'Submit' : 'Accept'),
 		dismissLabel: parsed.mode === 'url' && parsed.url ? 'Decline' : 'Dismiss',
 	};
 	const singleTitle = parsed.fields.length === 1 ? parsed.fields[0].title : undefined;
@@ -415,78 +487,18 @@ export async function resolveElicitationSubmission(
 	params: Record<string, unknown>,
 	submission: ApprovalFormSubmission,
 ): Promise<ElicitationOutcome> {
-	const parsed = parseElicitationParams(params);
 	if (submission.action === 'decline' || submission.action === 'cancel') {
 		return { action: submission.action };
 	}
-	if (submission.action === 'openUrl' && parsed.url) {
-		try {
-			await vscode.env.openExternal(vscode.Uri.parse(parsed.url));
-		} catch {
-			// Still allow accepting even if opening externally fails.
-		}
-		if (!parsed.fields.length) {
-			return { action: 'accept' };
-		}
-	}
-	if (parsed.mode === 'url' && !parsed.fields.length) {
+	const parsed = parseElicitationParams(params);
+	const form = elicitationApprovalView('', '', params).form!;
+	const answers = validateApprovalFormSubmission(form, submission);
+	if (parsed.mode === 'url') {
+		if (submission.action !== 'openUrl' || !parsed.url) throw new Error('The request does not contain an actionable URL.');
+		await openApprovalUrl(parsed.url);
 		return { action: 'accept' };
 	}
-	const content: Record<string, unknown> = {};
-	const answers = submission.answers ?? {};
-	for (const field of parsed.fields) {
-		const answer = answers[field.id];
-		if (!answer || answer.skipped) continue;
-		const custom = answer.custom?.trim();
-		switch (field.kind) {
-			case 'text': {
-				const text = typeof answer.value === 'string' ? answer.value : (custom ?? '');
-				if (text.trim() || field.required) {
-					content[field.id] = text;
-				}
-				break;
-			}
-			case 'number':
-			case 'integer': {
-				const num = typeof answer.value === 'number'
-					? answer.value
-					: (typeof answer.value === 'string' && answer.value.trim() ? Number(answer.value.trim()) : undefined);
-				if (num !== undefined && Number.isFinite(num)) {
-					content[field.id] = field.kind === 'integer' ? Math.trunc(num) : num;
-				}
-				break;
-			}
-			case 'boolean': {
-				if (typeof answer.value === 'boolean') {
-					content[field.id] = answer.value;
-				} else if (custom) {
-					content[field.id] = custom;
-				}
-				break;
-			}
-			case 'single-select': {
-				if (custom) {
-					content[field.id] = custom;
-				} else if (typeof answer.value === 'string' && answer.value) {
-					content[field.id] = answer.value;
-				}
-				break;
-			}
-			case 'multi-select': {
-				const selected = Array.isArray(answer.value) ? [...answer.value] : [];
-				if (custom) selected.push(custom);
-				if (selected.length || field.required) {
-					content[field.id] = selected;
-				}
-				break;
-			}
-		}
-	}
-	const customReply = submission.customReply?.trim();
-	if (customReply && !parsed.fields.length) {
-		content.response = customReply;
-	}
-	return { action: 'accept', content };
+	return { action: 'accept', content: Object.fromEntries(Object.entries(answers).map(([id, answer]) => [id, answer.value])) };
 }
 
 async function promptElicitationField(
@@ -592,12 +604,8 @@ export async function resolveElicitationDecision(
 	if (decision === 'decline' || decision === 'cancel') {
 		return { action: decision };
 	}
-	if (decision === 'openUrl' && parsed.url) {
-		try {
-			await vscode.env.openExternal(vscode.Uri.parse(parsed.url));
-		} catch {
-			// Still allow accepting even if the OS browser open returns an error.
-		}
+	if (decision === 'openUrl' && parsed.mode === 'url' && parsed.url) {
+		await openApprovalUrl(parsed.url);
 		return { action: 'accept' };
 	}
 	if (decision.startsWith('option:') && parsed.fields.length === 1 && parsed.fields[0].kind === 'single-select') {
@@ -609,9 +617,7 @@ export async function resolveElicitationDecision(
 	if ((decision === 'bool:true' || decision === 'bool:false') && parsed.fields.length === 1 && parsed.fields[0].kind === 'boolean') {
 		return { action: 'accept', content: { [parsed.fields[0].id]: decision === 'bool:true' } };
 	}
-	if (parsed.mode === 'url') {
-		return { action: 'accept' };
-	}
+	if (parsed.mode === 'url') return undefined;
 	const content: Record<string, unknown> = {};
 	for (let i = 0; i < parsed.fields.length; i++) {
 		if (token.isCancellationRequested) return undefined;
@@ -690,7 +696,7 @@ export function codexUserInputApprovalView(key: string, value: unknown): Questio
 				title: question.header || question.question,
 				description: question.header && question.header !== question.question ? question.question : undefined,
 				required: true,
-				allowCustom: true,
+				allowCustom: question.isOther,
 				options: question.options.map(option => ({
 					value: option.label,
 					label: option.label,
@@ -725,28 +731,14 @@ export function resolveCodexUserInputSubmission(
 	value: unknown,
 	submission: ApprovalFormSubmission,
 ): Record<string, { answers: string[] }> {
-	if (submission.action !== 'accept') {
-		return {};
-	}
-	const questions = parseCodexUserInputQuestions(value);
-	const answers = submission.answers ?? {};
-	const result: [string, { answers: string[] }][] = [];
-	for (const question of questions) {
-		const entry = answers[question.id];
-		if (!entry || entry.skipped) continue;
-		const custom = entry.custom?.trim();
-		const picked = typeof entry.value === 'string' ? entry.value : '';
-		const values: string[] = [];
-		if (custom) {
-			values.push(custom);
-		} else if (picked) {
-			values.push(picked);
-		}
-		if (values.length) {
-			result.push([question.id, { answers: values }]);
-		}
-	}
-	return Object.fromEntries(result);
+
+	if (submission.action === 'decline' || submission.action === 'cancel') return {};
+	const form = codexUserInputApprovalView('', value).form!;
+	const answers = validateApprovalFormSubmission(form, submission);
+	return Object.fromEntries(Object.entries(answers).flatMap(([id, answer]) => {
+		const text = answer.custom ?? answer.value;
+		return typeof text === 'string' ? [[id, { answers: [text] }]] : [];
+	}));
 }
 
 export async function resolveCodexUserInputDecision(

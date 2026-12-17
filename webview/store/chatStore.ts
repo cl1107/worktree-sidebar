@@ -146,6 +146,8 @@ export function createChatStore(boot: BootConfig, options?: { sendAckTimeoutMs?:
 	const [optimisticModel, setOptimisticModel] = createSignal<{ value: string; label: string } | null>(null);
 	const [optimisticEffort, setOptimisticEffort] = createSignal<{ value: string; label: string } | null>(null);
 	const [disabledApprovals, setDisabledApprovals] = createSignal<Record<string, boolean>>({});
+	const [approvalErrors, setApprovalErrors] = createSignal<Record<string, string>>({});
+	const inFlightApprovals = new Set<string>();
 	const [pendingSubmission, setPendingSubmission] = createSignal<PendingSubmission | undefined>(undefined);
 	const [danglingOptimisticEntry, setDanglingOptimisticEntry] = createSignal<{ turnId: string; entryId: string } | undefined>(undefined);
 	const [clientError, setClientError] = createSignal('');
@@ -611,6 +613,18 @@ export function createChatStore(boot: BootConfig, options?: { sendAckTimeoutMs?:
 			return;
 		}
 		if (update.type === 'approvalReset') {
+			if (update.key) {
+				inFlightApprovals.delete(update.key);
+				const { key, error } = update;
+				if (error) {
+					setApprovalErrors(prev => ({ ...prev, [key]: error }));
+				} else {
+					clearApprovalError(update.key);
+				}
+			} else {
+				inFlightApprovals.clear();
+				setApprovalErrors({});
+			}
 			setDisabledApprovals((prev) => {
 				if (!update.key) return {};
 				if (!(update.key in prev)) return prev;
@@ -820,8 +834,13 @@ export function createChatStore(boot: BootConfig, options?: { sendAckTimeoutMs?:
 
 			if (update.approvals) {
 				const nextKeys = new Set(update.approvals.map(item => item.key));
+				for (const key of inFlightApprovals) {
+					if (!nextKeys.has(key)) inFlightApprovals.delete(key);
+				}
+				setApprovalErrors(prev => Object.fromEntries(Object.entries(prev).filter(([key]) => nextKeys.has(key))));
 				draft.approvals = update.approvals.map(item => ({
 					key: item.key,
+					kind: item.kind,
 					title: item.title,
 					detail: item.detail,
 					decisions: item.decisions.map(d => ({ ...d })),
@@ -892,6 +911,7 @@ export function createChatStore(boot: BootConfig, options?: { sendAckTimeoutMs?:
 				}
 
 				if (update.state.error) {
+					inFlightApprovals.clear();
 					setDisabledApprovals({});
 				}
 				if (!update.state.canStop || update.state.error) {
@@ -1088,14 +1108,29 @@ export function createChatStore(boot: BootConfig, options?: { sendAckTimeoutMs?:
 		postMessage({ type: 'queue', action, id, text });
 	}
 
-	function decideApproval(key: string, decision: string): void {
+	function clearApprovalError(key: string): void {
+		setApprovalErrors(prev => {
+			if (!Object.hasOwn(prev, key)) return prev;
+			const next = { ...prev };
+			delete next[key];
+			return next;
+		});
+	}
+
+	function beginApproval(key: string): boolean {
+		if (inFlightApprovals.has(key)) return false;
+		inFlightApprovals.add(key);
+		clearApprovalError(key);
 		setDisabledApprovals(prev => ({ ...prev, [key]: true }));
-		postMessage({ type: 'approve', key, decision });
+		return true;
+	}
+
+	function decideApproval(key: string, decision: string): void {
+		if (beginApproval(key)) postMessage({ type: 'approve', key, decision });
 	}
 
 	function submitApprovalForm(key: string, submission: ApprovalFormSubmission): void {
-		setDisabledApprovals(prev => ({ ...prev, [key]: true }));
-		postMessage({ type: 'approve', key, decision: submission.action, submission });
+		if (beginApproval(key)) postMessage({ type: 'approve', key, decision: submission.action, submission });
 	}
 
 	function chooseAgent(agent: ChatAgentId): void {
@@ -1313,6 +1348,8 @@ export function createChatStore(boot: BootConfig, options?: { sendAckTimeoutMs?:
 		displayError,
 		chatTitle,
 		disabledApprovals,
+		approvalErrors,
+		clearApprovalError,
 		nowMs,
 		postMessage,
 		submit,

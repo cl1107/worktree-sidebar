@@ -179,6 +179,16 @@ export function CloseIcon(props: IconProps): JSX.Element {
 	);
 }
 
+export function QuestionIcon(props: IconProps): JSX.Element {
+	return (
+		<svg class={props.class ?? 'icon'} viewBox="0 0 16 16" aria-hidden="true">
+			<path d="M13.6 8A5.6 5.6 0 0 1 8 13.6H2.7l.85-2.45A5.6 5.6 0 1 1 13.6 8Z" />
+			<path d="M6.65 6.45a1.4 1.4 0 1 1 2 1.25c-.4.22-.65.42-.65.95" />
+			<circle cx="8" cy="10.4" r=".65" fill="currentColor" stroke="none" />
+		</svg>
+	);
+}
+
 export function AlertIcon(props: IconProps): JSX.Element {
 	return (
 		<svg class={props.class ?? 'icon approval-icon'} viewBox="0 0 16 16" aria-hidden="true">

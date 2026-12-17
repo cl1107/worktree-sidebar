@@ -1412,13 +1412,17 @@ class CodexSession {
 			case 'approve': {
 				const key = string(input.key);
 				const decision = string(input.decision);
-				const submission = readApprovalFormSubmission(input.submission);
 				const request = key ? this.pending.get(key) : undefined;
-				if (request && decision && ((request.view.form && submission) || request.view.decisions.some(option => option.id === decision))) {
-					void this.answer(request, decision, submission).catch(error => {
-						this.error = this.gui.report(error);
-						this.schedule();
-					});
+				if (request && key && decision) {
+					const submission = request.view.form ? readApprovalFormSubmission(input.submission) : undefined;
+					if (request.view.form && input.submission !== undefined && !submission) {
+						void this.panel.webview.postMessage({ type: 'approvalReset', key, error: 'The answer could not be read. Please try again.' });
+					} else if (submission || request.view.decisions.some(option => option.id === decision)) {
+						void this.answer(request, decision, submission).catch(error => {
+							this.error = this.gui.report(error);
+							this.schedule();
+						});
+					}
 				}
 				break;
 			}
@@ -1826,10 +1830,10 @@ class CodexSession {
 					if (this.closed || this.server !== server || this.pending.get(key) !== request) {
 						return;
 					}
+					server.rpc.reply(request.id, { answers });
 					this.pending.delete(key);
 					this.approvalsChanged = true;
 					this.flushNow();
-					server.rpc.reply(request.id, { answers });
 				} else {
 					const outcome = submission
 						? await resolveElicitationSubmission(request.event.params, submission)
@@ -1847,14 +1851,18 @@ class CodexSession {
 					if (this.closed || this.server !== server || this.pending.get(key) !== request) {
 						return;
 					}
-					this.pending.delete(key);
-					this.approvalsChanged = true;
-					this.flushNow();
 					server.rpc.reply(request.id, {
 						action: outcome.action,
 						content: outcome.content ?? null,
 						_meta: null,
 					});
+					this.pending.delete(key);
+					this.approvalsChanged = true;
+					this.flushNow();
+				}
+			} catch (error) {
+				if (!this.closed && this.pending.get(key) === request) {
+					void this.panel.webview.postMessage({ type: 'approvalReset', key, error: message(error) });
 				}
 			} finally {
 				this.answering.delete(key);

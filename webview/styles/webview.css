@@ -100,8 +100,8 @@ header, #scroll, #approvals, #composer, #composer-box {
 	min-width: 0;
 }
 
-/* Header */
-header {
+/* Chat header: WebView subpages and inline cards set their own spacing. */
+.chat-header {
 	display: flex;
 	align-items: center;
 	justify-content: space-between;
@@ -820,8 +820,150 @@ button.primary:hover:not(:disabled) {
 	color: var(--warn);
 }
 
+.approval-form {
+	--question-accent: var(--vscode-textLink-foreground, var(--accent));
+	display: flex;
+	flex-direction: column;
+	max-height: min(53vh, 550px);
+	padding: 0;
+	border: 1px solid color-mix(in srgb, var(--question-accent) 34%, var(--border-default));
+	box-shadow: var(--shadow-composer);
+}
+
+.approval-question-header {
+	display: flex;
+	align-items: center;
+	gap: 9px;
+	flex: none;
+	padding: 8px clamp(8px, 2.4vw, 12px);
+	border-bottom: 1px solid var(--border-default);
+	background: color-mix(in srgb, var(--question-accent) 7%, var(--surface-elevated));
+	border-radius: var(--radius-md) var(--radius-md) 0 0;
+}
+
+.approval-question-icon {
+	display: grid;
+	place-items: center;
+	flex: none;
+	width: 28px;
+	height: 28px;
+	border-radius: var(--radius-sm);
+	background: color-mix(in srgb, var(--question-accent) 16%, var(--surface-elevated));
+	color: var(--question-accent);
+}
+
+.approval-question-icon .icon {
+	width: 16px;
+	height: 16px;
+}
+
+.approval-question-heading {
+	display: flex;
+	flex: 1;
+	min-width: 0;
+	flex-direction: column;
+	gap: 2px;
+	line-height: 1.3;
+}
+
+.approval-question-heading strong {
+	display: -webkit-box;
+	-webkit-box-orient: vertical;
+	-webkit-line-clamp: 2;
+	overflow: hidden;
+	font-size: 0.93em;
+}
+
+.approval-question-eyebrow {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	color: var(--question-accent);
+	font-size: 0.73em;
+	font-weight: 650;
+}
+
+.approval-question-count {
+	flex: none;
+	padding-inline: 6px;
+	border: 1px solid var(--border-default);
+	border-radius: var(--radius-pill);
+	color: var(--fg-secondary);
+	font-size: 0.76em;
+	font-variant-numeric: tabular-nums;
+}
+
+.approval-question-body {
+	min-height: 0;
+	overflow-y: auto;
+	overscroll-behavior: auto;
+	padding: 8px clamp(8px, 2.4vw, 12px) 9px;
+}
+
+.approval-question-body:empty {
+	display: none;
+}
+
+.approval-question-footer {
+	flex: none;
+	padding: 7px clamp(8px, 2.4vw, 12px);
+	border-top: 1px solid var(--border-default);
+	background: var(--surface-elevated);
+	border-radius: 0 0 var(--radius-md) var(--radius-md);
+}
+
+.approval-question-actions.approval-actions {
+	flex-wrap: wrap;
+	gap: 5px;
+	margin-top: 0;
+}
+
+.approval-question-actions button {
+	min-height: 26px;
+	max-width: 100%;
+	padding: 4px 8px;
+	white-space: normal;
+	line-height: 1.15;
+}
+
+.approval-question-actions .icon {
+	width: 12px;
+	height: 12px;
+}
+
+.approval-question-footer .approval-form-error {
+	max-height: 3.2em;
+	overflow-y: auto;
+	margin: 0 0 6px;
+}
+
+.approval-question-domain {
+	display: block;
+	margin-bottom: 3px;
+	font-size: 0.85em;
+}
+
+.approval-question-choice {
+	border-color: color-mix(in srgb, var(--accent) 40%, var(--border-default));
+	border-inline-start-color: var(--accent);
+}
+
+.approval-question-choice .approval-header .icon {
+	color: var(--vscode-textLink-foreground, var(--accent));
+}
+
+.approval-question-url-host {
+	display: block;
+	padding: 5px 7px;
+	border: 1px solid var(--border-default);
+	border-radius: var(--radius-xs);
+	color: var(--question-accent);
+	font-size: 0.8em;
+	overflow-wrap: anywhere;
+}
+
 .approval-form-message {
-	margin: 8px 0 0;
+	margin: 0;
 	color: var(--fg-secondary);
 	font-size: 0.92em;
 	line-height: 1.5;
@@ -832,35 +974,50 @@ button.primary:hover:not(:disabled) {
 	margin-top: 8px;
 }
 
-.approval-link-btn {
-	padding: 0;
-	border: 0;
-	background: transparent;
-	color: var(--vscode-textLink-foreground, var(--accent));
-	font-size: 0.9em;
-	text-align: left;
-	text-decoration: underline;
-	word-break: break-all;
-	cursor: pointer;
-}
-
 .approval-form-fields {
 	display: flex;
 	flex-direction: column;
-	gap: 12px;
-	margin-top: 10px;
+	gap: 11px;
+}
+
+.approval-form-message + .approval-form-fields,
+.approval-form-url + .approval-form-fields {
+	margin-top: 9px;
 }
 
 .approval-field {
 	display: flex;
 	flex-direction: column;
-	gap: 6px;
+	gap: 5px;
+	min-inline-size: 0;
+	padding: 0;
+	margin: 0;
+	border: 0;
+}
+
+.approval-field[data-invalid="true"] .approval-field-label {
+	color: var(--danger);
+}
+
+.approval-field-index {
+	display: inline-grid;
+	place-items: center;
+	flex: none;
+	min-width: 16px;
+	height: 16px;
+	border-radius: var(--radius-xs);
+	background: color-mix(in srgb, var(--question-accent) 13%, var(--surface-elevated));
+	color: var(--question-accent);
+	font-size: 0.8em;
+	font-variant-numeric: tabular-nums;
 }
 
 .approval-field-label {
 	display: flex;
 	align-items: baseline;
 	gap: 4px;
+	padding: 0;
+	margin-bottom: 4px;
 	font-size: 0.9em;
 	font-weight: 600;
 	color: var(--fg);
@@ -887,9 +1044,10 @@ button.primary:hover:not(:disabled) {
 .approval-option {
 	display: flex;
 	align-items: flex-start;
-	gap: 8px;
+	justify-content: flex-start;
+	gap: 7px;
 	width: 100%;
-	padding: 7px 10px;
+	padding: 6px 8px;
 	border: 1px solid var(--border-default);
 	border-radius: var(--radius-sm);
 	background: var(--composer-bg);
@@ -935,8 +1093,11 @@ button.primary:hover:not(:disabled) {
 	transition: border-color 120ms var(--ease), background 120ms var(--ease);
 }
 
-.approval-option-custom .approval-option-indicator {
-	margin-top: 0;
+.approval-custom-label {
+	flex: none;
+	color: var(--question-accent);
+	font-size: 0.78em;
+	font-weight: 600;
 }
 
 .approval-option-indicator.radio {
@@ -1039,7 +1200,7 @@ button.primary:hover:not(:disabled) {
 
 .approval-textarea {
 	resize: vertical;
-	min-height: 48px;
+	min-height: 44px;
 }
 
 .approval-text-input:focus,
@@ -1099,6 +1260,32 @@ button.primary:hover:not(:disabled) {
 	justify-content: flex-end;
 	gap: 6px;
 	margin-top: 10px;
+}
+
+@media (max-width: 280px) {
+	#approvals:has(.approval-form) {
+		padding-inline: 6px;
+	}
+
+	.approval-question-count {
+		display: none;
+	}
+
+	.approval-question-icon {
+		width: 24px;
+		height: 24px;
+	}
+
+	.approval-option,
+	.approval-bool-btn,
+	.approval-text-input,
+	.approval-textarea {
+		padding-inline: 6px;
+	}
+
+	.approval-question-actions .icon:not(.home-spin) {
+		display: none;
+	}
 }
 
 /* Composer Dock */
@@ -2375,12 +2562,12 @@ button.home-section-toggle[aria-expanded="true"]:not(:hover) {
 	cursor: pointer;
 }
 
-.home-recent-item:hover:not(:disabled) {
+.home-recent-item:hover:not([aria-disabled="true"]) {
 	background: var(--vscode-list-hoverBackground, var(--surface-hover));
 	color: var(--vscode-list-hoverForeground, var(--fg));
 }
 
-.home-recent-item:disabled {
+.home-recent-item[aria-disabled="true"] {
 	opacity: 0.6;
 	cursor: default;
 }
@@ -2390,7 +2577,7 @@ button.home-section-toggle[aria-expanded="true"]:not(:hover) {
 	outline-offset: -1px;
 }
 
-.home-recent-item:active:not(:disabled) {
+.home-recent-item:active:not([aria-disabled="true"]) {
 	transform: none;
 }
 
@@ -2808,4 +2995,86 @@ button.permission-confirm-button:hover:not(:disabled) {
 	.home-recent-section .home-spin {
 		animation: none !important;
 	}
+}
+
+/* Session browser stays in the Agent view so the composer and draft stay mounted. */
+.session-browser {
+	height: 100vh;
+	min-height: 0;
+	gap: 7px;
+}
+.session-browser-header {
+	display: flex;
+	align-items: center;
+	gap: 7px;
+	min-height: 27px;
+}
+.session-browser-header h2 {
+	flex: 1;
+	min-width: 0;
+	margin: 0;
+	font-size: 13px;
+	font-weight: 600;
+}
+.session-browser-back {
+	display: inline-flex;
+	align-items: center;
+	gap: 3px;
+	padding: 2px 0;
+	white-space: nowrap;
+}
+.session-browser-search {
+	position: relative;
+	display: flex;
+	align-items: center;
+}
+.session-browser-search .icon {
+	position: absolute;
+	left: 8px;
+	pointer-events: none;
+	color: var(--muted);
+}
+.session-browser-search input,
+.session-browser-scope {
+	width: 100%;
+	min-width: 0;
+	height: 30px;
+	padding: 3px 7px;
+	border: 1px solid var(--vscode-input-border, var(--border));
+	border-radius: var(--radius-sm);
+	background: var(--vscode-input-background, var(--surface));
+	color: var(--vscode-input-foreground, var(--fg));
+}
+.session-browser-search input {
+	padding-left: 28px;
+}
+.session-browser-scope option {
+	background: var(--vscode-dropdown-background, var(--vscode-input-background, var(--surface)));
+	color: var(--vscode-dropdown-foreground, var(--fg));
+}
+.session-browser-status {
+	color: var(--muted);
+	font-size: 11px;
+}
+.session-browser-status:empty {
+	display: none;
+}
+.session-browser-results {
+	flex: 1;
+	overflow: auto;
+	min-height: 0;
+}
+.session-browser-results h3 {
+	margin: 8px 6px 3px;
+	color: var(--muted);
+	font-size: 11px;
+	font-weight: 600;
+}
+.session-browser-notice {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 6px;
+	padding: 6px;
+	color: var(--muted);
 }

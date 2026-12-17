@@ -754,7 +754,7 @@ test('formatCopilotTranscript renders open inputRequest approvals and resolved a
 	};
 	const openOut = formatCopilotTranscript(openState, true);
 	assert.equal(openOut.approvals.length, 1);
-	assert.equal(openOut.approvals[0].key, 'input:req-1');
+	assert.equal(openOut.approvals[0].key, 'input:["turn-1",0,"req-1"]');
 	assert.equal(openOut.approvals[0].title, '恢复方式');
 	assert.match(openOut.approvals[0].detail, /Witness_BES/);
 	assert.deepEqual(openOut.approvals[0].decisions, [
@@ -785,4 +785,96 @@ test('formatCopilotTranscript renders open inputRequest approvals and resolved a
 	const row = resolvedOut.rows.find(r => r.label === 'Ask User');
 	assert.equal(row.status, 'completed');
 	assert.match(row.text, /恢复方式: 提供许可证路径/);
+});
+
+test('session browser streams active and history across available worktrees, filters and pages Codex', async () => {
+	const calls = [];
+	const nodes = ['/wt/a', '/wt/b', '/wt/stale'].map((cwd, i) => ({
+		location: cwd, available: i < 2,
+		entry: { path: cwd, branch: `refs/heads/${cwd.split('/').at(-1)}` },
+	}));
+	const terminal = { name: 'Local shell' };
+	let copilotCalls = 0;
+	const manager = new sessionManagerMod.SessionManager(
+		{ toString: () => 'ext' }, new agentPanelMod.AgentDock(createContext()),
+		{ openTerminals: node => node.location === '/wt/a' ? [terminal] : [] },
+		{
+			listCodex: async (cwd, search, cursor) => {
+				calls.push([cwd, search, cursor]);
+				return {
+					items: [{ sessionId: cursor ?? `first-${cwd}`, label: cursor ? 'Older build' : 'Build session', cwd, updatedAt: cursor ? 100 : 200 }],
+					nextCursor: cwd === '/wt/a' && !cursor ? 'older' : undefined,
+				};
+			},
+			listAgy: async () => ({ items: [] }),
+			listCopilotAll: async () => {
+				copilotCalls++;
+				return { items: [{ sessionId: 'copilot', label: 'Review', cwd: '/wt/b', updatedAt: 300 }] };
+			},
+		},
+		{ worktrees: () => nodes, resume: async () => {} },
+		{ warn: () => {}, error: () => {} },
+	);
+	const signal = new AbortController().signal;
+	const updates = [];
+	const all = await manager.browseSessions({ query: '', signal }, result => updates.push(result));
+	assert.equal(updates[0].items[0].terminal, terminal);
+	assert.equal(all.items[0].state, 'active');
+	assert.deepEqual(all.items.slice(1).map(item => item.nativeId), ['copilot', 'first-/wt/a', 'first-/wt/b']);
+	assert.equal(all.hasMore, true);
+	assert.equal(copilotCalls, 1);
+	assert.equal(calls.length, 2);
+	const older = await manager.browseSessions({ query: '', loadMore: true, cwd: '/wt/a', signal }, () => {});
+	assert.deepEqual(older.items.slice(1).map(item => item.nativeId), ['first-/wt/a', 'older']);
+	assert.equal(older.hasMore, false);
+	assert.deepEqual(calls.at(-1), ['/wt/a', '', 'older']);
+	const search = await manager.browseSessions({ query: 'build', cwd: '/wt/b', signal }, () => {});
+	assert.deepEqual(search.items.map(item => item.nativeId), ['first-/wt/b']);
+	assert.deepEqual(calls.at(-1), ['/wt/b', 'build', undefined]);
+	manager.dispose();
+});
+
+test('Copilot question submissions report invalid answers and rejected dispatches to the same inline card', async () => {
+	const context = createContext();
+	const dock = new agentPanelMod.AgentDock(context);
+	const extension = { toString: () => 'ext' };
+	const gui = new copilotGuiMod.CopilotGui(extension, dock, () => {}, { error: assert.fail }, context.workspaceState, () => undefined);
+	const panel = new agentPanelMod.AgentPanel('/wt', copilotGuiMod.copilotWebviewType, 'Copilot', {});
+	const session = gui.attachSurface(panel, '/wt', 'main');
+	const request = { id: 'same', questions: [
+		{ id: 'retries', kind: 'integer', required: true, message: 'Retries', min: 0, max: 3 },
+	] };
+	let completed = 0;
+	let rejectAnswer;
+	session.host = {
+		openInputRequest(requestId, scope) {
+			return requestId === request.id && scope.turnId === 'turn' && scope.partIndex === 2 ? request : undefined;
+		},
+		dispose: async () => {},
+		completeInput(_requestId, response, answers) {
+			completed++;
+			assert.equal(response, 'accept');
+			assert.deepEqual(answers, {
+				retries: { state: 'submitted', value: { kind: 'number', value: 0 } },
+			});
+			return new Promise((_, reject) => { rejectAnswer = reject; });
+		},
+	};
+	const key = 'input:["turn",2,"same"]';
+	const submit = retries => panel.webview.emit({ type: 'approve', key, decision: 'accept', submission: {
+		action: 'accept', answers: { retries: { value: retries } },
+	} });
+	submit(0.5);
+	await new Promise(resolve => setImmediate(resolve));
+	assert.equal(completed, 0);
+	assert.equal(panel.webview.posted.at(-1).type, 'approvalReset');
+	assert.equal(panel.webview.posted.at(-1).key, key);
+	assert.match(panel.webview.posted.at(-1).error, /Retries/);
+	submit(0);
+	submit(0);
+	assert.equal(completed, 1);
+	rejectAnswer(new Error('Agent Host rejected the answer.'));
+	await new Promise(resolve => setImmediate(resolve));
+	assert.deepEqual(panel.webview.posted.at(-1), { type: 'approvalReset', key, error: 'Agent Host rejected the answer.' });
+	gui.dispose();
 });

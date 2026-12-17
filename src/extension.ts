@@ -961,13 +961,15 @@ export async function activate(context: vscode.ExtensionContext) {
 			}
 			if (item.nativeId && (item.agent === 'codex' || item.agent === 'agy' || item.agent === 'copilot')) {
 				await sessionManager.resumeHistory(item.agent, item.cwd, item.nativeId, 'sidebar');
+				return;
 			}
+			throw new Error('This session is no longer available.');
 		},
-		async searchSessions(cwd) {
-			await sessionManager.pickSessionSearch({
-				cwd,
-				target: 'sidebar',
+		async browseSessions(options, onUpdate) {
+			const serialize = (result: Awaited<ReturnType<typeof sessionManager.browseSessions>>) => ({
+				...result, items: result.items.map(toSidebarRecentItem),
 			});
+			return serialize(await sessionManager.browseSessions(options, result => onUpdate(serialize(result))));
 		},
 		async openTui(cwd) {
 			const node = tree.activeWorktree(cwd);

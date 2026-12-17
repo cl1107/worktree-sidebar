@@ -6,7 +6,7 @@ export function Header(): JSX.Element {
 	const chat = useChat();
 
 	return (
-		<header>
+		<header class="chat-header">
 			<div class="worktree" title={chat.boot.cwd}>
 				<span class="agent-name">{chat.activeAgentLabel()}</span>
 				<span class="worktree-sep" aria-hidden="true">·</span>

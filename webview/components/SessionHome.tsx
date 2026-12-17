@@ -2,14 +2,12 @@ import { createEffect, createMemo, createSignal, For, onSettled, Show } from 'so
 import type { JSX } from '@solidjs/web';
 import {
 	AgentBrandIcon,
-	AlertIcon,
 	ArrowUpIcon,
 	BranchIcon,
 	CheckIcon,
 	CloseIcon,
 	ChevronDownIcon,
 	ChevronRightIcon,
-	ProgressIcon,
 	ImageIcon,
 	RefreshIcon,
 	SearchIcon,
@@ -32,6 +30,7 @@ import type {
 import { IMAGE_ACCEPT, imageDataUrl, isImageFile, normalizeEffortTier, readFileAsBase64, restoreValidImages, supportedImageMime } from '../utils';
 import { ImagePreview } from './ImagePreviewDialog';
 import { PermissionPicker } from './PermissionPicker';
+import { SessionBrowser, SessionRow, sessionAgentLabel } from './SessionBrowser';
 
 const recentPlaceholders = [0, 1, 2];
 
@@ -76,6 +75,10 @@ export function SessionHome(): JSX.Element {
 	const [previewImage, setPreviewImage] = createSignal<{ src: string; name: string } | null>(null);
 	const [submitting, setSubmitting] = createSignal(false);
 	const [openingId, setOpeningId] = createSignal('');
+	const [browser, setBrowser] = createSignal<{ cwd?: string } | null>(null);
+	let browserRequest = 0;
+	let browserTrigger: HTMLButtonElement | undefined;
+	let homeScroll = 0;
 	const [openMenu, setOpenMenu] = createSignal<'agent' | 'model' | 'effort' | 'permission' | null>(null);
 	const [modelQuery, setModelQuery] = createSignal('');
 
@@ -369,19 +372,30 @@ export function SessionHome(): JSX.Element {
 		});
 	}
 
-	function agentLabel(id: string): string {
-		switch (id) {
-			case 'codex': return 'Codex';
-			case 'agy': return 'Antigravity';
-			case 'copilot': return 'Copilot';
-			case 'freehand': return 'Freehand';
-			default: return 'Terminal';
-		}
+	function showSessionBrowser(trigger: HTMLButtonElement, cwd?: string) {
+		browserTrigger = trigger;
+		homeScroll = window.scrollY;
+		if (draftTimer !== undefined) persistDraft(draft(), images());
+		setOpenMenu(null);
+		setBrowser({ cwd });
+	}
+
+	function closeSessionBrowser() {
+		post({ type: 'closeHomeSessions' });
+		setBrowser(null);
+		requestAnimationFrame(() => {
+			browserTrigger?.focus({ preventScroll: true });
+			window.scrollTo(0, homeScroll);
+		});
 	}
 
 	onSettled(() => {
 		const handleMessage = (event: MessageEvent<HostMessage>) => {
 			const data = event.data;
+			if (data?.type === 'homeSessionOpened' && openingId() === data.id) {
+				setOpeningId('');
+				setError(data.error ?? '');
+			}
 			if (!data || data.type !== 'homeState') return;
 			const nextWorktrees = Array.isArray(data.worktrees) ? data.worktrees : [];
 			setWorktrees(nextWorktrees);
@@ -456,7 +470,6 @@ export function SessionHome(): JSX.Element {
 				setSubmitting(false);
 				if (data.taskResult === 'rejected') requestAnimationFrame(() => promptEl?.focus());
 			}
-			setOpeningId('');
 		};
 
 		const onPointerDown = (event: PointerEvent) => {
@@ -493,8 +506,17 @@ export function SessionHome(): JSX.Element {
 		};
 	});
 
-	return (
-		<div class="home-shell" id="session-home">
+	return [
+		<Show when={browser()} keyed>
+			{scope => <SessionBrowser
+				initialCwd={scope.cwd}
+				worktrees={worktrees()}
+				nextRequest={() => ++browserRequest}
+				post={post}
+				close={closeSessionBrowser}
+			/>}
+		</Show>,
+		<div class="home-shell" id="session-home" hidden={Boolean(browser())}>
 			<ImagePreview image={previewImage()} close={() => setPreviewImage(null)} />
 			<section class="home-section">
 				<Show
@@ -880,8 +902,9 @@ export function SessionHome(): JSX.Element {
 								type="button"
 								class="ghost home-inline-action"
 								aria-label="Search sessions"
+								disabled={Boolean(openingId()) || submitting()}
 								title="Search sessions"
-								onClick={() => post({ type: 'searchSessions', cwd: selectedCwd() })}
+								onClick={event => showSessionBrowser(event.currentTarget, selectedCwd())}
 							>
 								<SearchIcon />
 							</button>
@@ -914,38 +937,7 @@ export function SessionHome(): JSX.Element {
 							<div class="home-recent-list">
 								<For each={recent()} keyed={item => item.id}>
 									{item => (
-										<button
-											type="button"
-											class="home-recent-item"
-											disabled={Boolean(openingId())}
-											data-state={item().state}
-											title={`${item().title} · ${item().cwd}`}
-											onClick={() => openRecentItem(item())}
-										>
-											<AgentBrandIcon agent={item().agent} class="home-recent-icon" />
-											<span class="home-recent-body">
-												<span class="home-recent-title">
-													{openingId() === item().id ? 'Opening…' : item().title}
-												</span>
-												<span class="home-recent-meta">
-													{item().worktreeLabel} · {agentLabel(item().agent)}
-												</span>
-											</span>
-											<span class="home-recent-status">
-												<Show when={item().waitingApproval}>
-													<span class="home-badge home-badge-warn" role="img" aria-label="Waiting for approval" title="Waiting for approval"><AlertIcon class="icon" /></span>
-												</Show>
-												<Show when={!item().waitingApproval && item().working}>
-													<span class="home-badge home-badge-working" role="img" aria-label="Working" title="Working"><ProgressIcon class="icon home-spin" /></span>
-												</Show>
-												<Show when={!item().waitingApproval && !item().working && item().unread}>
-													<span class="home-badge home-badge-unread" role="img" aria-label="Unread" title="Unread" />
-												</Show>
-												<Show when={item().state === 'history' && item().timeLabel}>
-													<span class="home-time">{item().timeLabel}</span>
-												</Show>
-											</span>
-										</button>
+										<SessionRow item={item()} openingId={openingId()} open={() => openRecentItem(item())} />
 									)}
 								</For>
 							</div>
@@ -960,7 +952,7 @@ export function SessionHome(): JSX.Element {
 												title={err}
 												onClick={() => post({ type: 'retryHomeHistory', cwd: selectedCwd(), agent })}
 											>
-												Retry {agentLabel(agent)}
+												Retry {sessionAgentLabel(agent)}
 											</button>
 										)}
 									</For>
@@ -970,7 +962,8 @@ export function SessionHome(): JSX.Element {
 							<button
 								type="button"
 								class="ghost home-view-all"
-								onClick={() => post({ type: 'viewAllSessions' })}
+								disabled={Boolean(openingId()) || submitting()}
+								onClick={event => showSessionBrowser(event.currentTarget)}
 							>
 								<span>View all sessions</span>
 								<span aria-hidden="true">→</span>
@@ -999,5 +992,5 @@ export function SessionHome(): JSX.Element {
 				</footer>
 			</Show>
 		</div>
-	);
+	];
 }

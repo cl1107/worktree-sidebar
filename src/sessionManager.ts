@@ -557,6 +557,51 @@ export class SessionManager implements vscode.Disposable {
 		return buildResult();
 	}
 
+	/** Query the same cached history as Recent Sessions, without opening a QuickPick. */
+	async browseSessions(
+		options: { cwd?: string; query: string; force?: boolean; loadMore?: boolean; signal: AbortSignal },
+		onUpdate: (state: HistoryBatchResult) => void,
+	): Promise<HistoryBatchResult> {
+		const { cwd, query, force, loadMore, signal } = options;
+		const targets = [...new Set(this.actions.worktrees()
+			.filter(node => node.available && (!cwd || node.location === cwd)).map(node => node.location))];
+		const allowed = new Set(targets);
+		const batches = new Map<string, HistoryBatchResult>();
+		const snapshot = (): HistoryBatchResult => {
+			const allActive = this.activeSessions(cwd).filter(item => allowed.has(item.cwd));
+			const activeIds = new Set(allActive.map(item => item.id));
+			const errors: HistoryBatchResult['errors'] = {};
+			const history = [...batches.values()].flatMap(batch => {
+				Object.assign(errors, batch.errors);
+				return batch.items;
+			}).filter(item => allowed.has(item.cwd) && !activeIds.has(item.id))
+				.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0) || a.title.localeCompare(b.title));
+			const unique = new Map(history.map(item => [item.id, item]));
+			return {
+				items: [...allActive.filter(item => matchesSessionSearch(item, query)), ...unique.values()],
+				errors,
+				hasMore: [...batches.values()].some(batch => batch.hasMore),
+			};
+		};
+		const update = (target: string, batch: HistoryBatchResult) => {
+			if (signal.aborted) return;
+			batches.set(target, batch);
+			onUpdate(snapshot());
+		};
+		if (!signal.aborted && !loadMore && !force) onUpdate(snapshot());
+		// Bound simultaneous worktrees; grouped Antigravity/Copilot and Codex pages use the existing cache.
+		const limiter = new ConcurrencyLimiter(4);
+		await Promise.all(targets.map(target => limiter.run(async () => {
+			if (signal.aborted) return;
+			const result = await this.listHistory(target, {
+				search: query, force, loadMoreCodex: loadMore, signal,
+				onProgress: loadMore || force ? undefined : partial => update(target, partial),
+			});
+			if (loadMore || force) batches.set(target, result);
+		})));
+		return snapshot();
+	}
+
 	async recentSessions(
 		cwd: string,
 		limit = 5,

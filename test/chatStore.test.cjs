@@ -269,3 +269,27 @@ test('approvalReset re-enables an approval card after cancelling an input prompt
 	receive({ type: 'approvalReset', key: 'input:req-1' });
 	assert.equal(store.disabledApprovals()['input:req-1'], undefined);
 });
+
+test('question submissions are single-flight and rejection only unlocks the matching card', t => {
+	const { receive, state, store, messages } = mount(t);
+	const a = { key: 'question-a', title: 'First question', decisions: [], form: { fields: [] } };
+	const b = { key: 'question-b', title: 'Second question', decisions: [], form: { fields: [] } };
+	state(true, 'copilot', 'a', { approvals: [a, b] });
+	const response = { action: 'accept', answers: { value: { value: false } } };
+	store.submitApprovalForm(a.key, response);
+	store.submitApprovalForm(a.key, response);
+	store.submitApprovalForm(b.key, response);
+	client.flush();
+	assert.equal(messages('approve').length, 2);
+	receive({ type: 'approvalReset', key: a.key, error: 'Please retry the first answer.' });
+	assert.equal(store.disabledApprovals()[a.key], undefined);
+	assert.equal(store.disabledApprovals()[b.key], true);
+	assert.match(store.approvalErrors()[a.key], /retry/);
+	store.submitApprovalForm(a.key, response);
+	client.flush();
+	assert.equal(messages('approve').length, 3);
+	assert.equal(store.approvalErrors()[a.key], undefined);
+	state(true, 'copilot', 'a', { approvals: [] });
+	assert.deepEqual(store.approvalErrors(), {});
+	assert.deepEqual(store.disabledApprovals(), {});
+});

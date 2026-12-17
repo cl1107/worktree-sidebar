@@ -147,6 +147,7 @@ export type ApprovalFormField = {
 	title?: string;
 	description?: string;
 	required?: boolean;
+	allowEmpty?: boolean;
 	secret?: boolean;
 	allowCustom?: boolean;
 	options?: ApprovalFormOption[];
@@ -156,6 +157,7 @@ export type ApprovalFormField = {
 };
 
 export type ApprovalForm = {
+	source?: string;
 	message?: string;
 	url?: string;
 	fields: ApprovalFormField[];
@@ -177,6 +179,7 @@ export type ApprovalFormSubmission = {
 
 export type ApprovalRequest = {
 	key: string;
+	kind?: 'question';
 	title: string;
 	detail?: string;
 	decisions: ApprovalDecision[];
@@ -248,6 +251,17 @@ export type HostMessage =
 	| {
 		type: 'approvalReset';
 		key?: string;
+		error?: string;
+	}
+	| { type: 'homeSessionOpened'; id: string; error?: string }
+	| {
+		type: 'homeSessionResults';
+		request: number;
+		items: HomeRecentItem[];
+		errors: Partial<Record<ChatAgentId, string>>;
+		hasMore: boolean;
+		loading: boolean;
+		error?: string;
 	}
 	| {
 		type: 'homeState';
@@ -287,8 +301,9 @@ export type WebviewMessage =
 	| { type: 'refreshRecent' }
 	| { type: 'startTask'; cwd: string; agent: ChatAgentId; text: string; images?: DraftImage[]; model?: string; effort?: string; permission?: string }
 	| { type: 'openRecent'; id: string; state: 'active' | 'history'; agent: SessionAgentId; cwd: string; nativeId?: string }
-	| { type: 'searchSessions'; cwd?: string }
-	| { type: 'viewAllSessions' }
+	| { type: 'queryHomeSessions'; request: number; cwd?: string; query: string; force?: boolean; loadMore?: boolean }
+	| { type: 'openHomeSession'; request: number; id: string }
+	| { type: 'closeHomeSessions' }
 	| { type: 'openTui'; cwd: string }
 	| { type: 'openFreehand'; cwd: string }
 	| { type: 'retryHomeHistory'; cwd: string; agent: ChatAgentId }

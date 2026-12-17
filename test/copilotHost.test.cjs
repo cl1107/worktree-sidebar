@@ -220,7 +220,7 @@ test('Copilot completes input requests and clears state on unexpected disconnect
 	await setImmediate();
 	assert.equal(host.connected, true);
 	let serverSeq = 0;
-	const emit = action => server.send({ jsonrpc: '2.0', method: 'action', params: { channel: chat, action, serverSeq: ++serverSeq } });
+	const emit = (action, extra) => server.send({ jsonrpc: '2.0', method: 'action', params: { channel: chat, action, serverSeq: ++serverSeq, ...extra } });
 	emit({
 		type: 'chat/turnStarted',
 		turnId: 't1',
@@ -242,11 +242,21 @@ test('Copilot completes input requests and clears state on unexpected disconnect
 		},
 	});
 	await setImmediate();
-	const openReq = host.openInputRequest('req-1');
+	const scope = { turnId: 't1', partIndex: 0 };
+	const openReq = host.openInputRequest('req-1', scope);
 	assert.equal(openReq?.id, 'req-1');
-	host.completeInput('req-1', 'accept', {
-		recovery: { state: 'submitted', value: { kind: 'selected', value: 'opt-a' } },
+	const rejected = host.completeInput('req-1', 'decline', undefined, scope);
+	assert.equal(host.completeInput('req-1', 'decline', undefined, scope), rejected);
+	const first = JSON.parse((await server.recv()).text);
+	emit(first.params.action, {
+		rejectionReason: 'Please try again',
+		origin: { clientId: init.params.clientId, clientSeq: first.params.clientSeq },
 	});
+	await assert.rejects(rejected, /try again/);
+	assert.equal(host.openInputRequest('req-1', scope)?.id, 'req-1');
+	const accepted = host.completeInput('req-1', 'accept', {
+		recovery: { state: 'submitted', value: { kind: 'selected', value: 'opt-a' } },
+	}, scope);
 	const completed = JSON.parse((await server.recv()).text);
 	assert.equal(completed.method, 'dispatchAction');
 	assert.equal(completed.params.action.type, 'chat/inputCompleted');
@@ -256,11 +266,25 @@ test('Copilot completes input requests and clears state on unexpected disconnect
 		recovery: { state: 'submitted', value: { kind: 'selected', value: 'opt-a' } },
 	});
 	emit(completed.params.action);
+	await accepted;
 	await setImmediate();
 	assert.equal(host.openInputRequest('req-1'), undefined);
 
+	// Reusing an ID in the same turn creates a distinct response part.
+	emit({ type: 'chat/inputRequested', request: openReq });
+	await setImmediate();
+	assert.equal(host.openInputRequest('req-1', scope), undefined);
+	const newScope = { turnId: 't1', partIndex: 1 };
+	assert.equal(host.openInputRequest('req-1', newScope)?.id, 'req-1');
+	assert.throws(() => host.completeInput('req-1', 'decline', undefined, scope), /no longer waiting/);
+	assert.equal(host.openInputRequest('req-1', { turnId: 'different', partIndex: 1 }), undefined);
+	const outstanding = host.completeInput('req-1', 'cancel', undefined, newScope);
+	assert.equal(JSON.parse((await server.recv()).text).params.action.response, 'cancel');
+
 	// Unexpected server disconnect clears state and rejects sends instead of hanging silently.
+	const waiting = assert.rejects(outstanding, /disconnected/);
 	server.close();
+	await waiting;
 	await assert.rejects(running, /disconnected/i);
 	assert.equal(host.connected, false);
 	assert.equal(host.state, undefined);

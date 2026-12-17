@@ -554,3 +554,57 @@ test('recent sessions render progressive partial updates while slow agents are s
 	assert.equal(view.webview.posted.at(-1).recentLoading, false);
 	assert.deepEqual(view.webview.posted.at(-1).recentErrors, { agy: 'timed out' });
 });
+
+test('AgentDock browses sessions inside the WebView, rejects stale selections and reports open errors inline', async () => {
+	const dock = new AgentDock(createContext());
+	const requests = [];
+	const opened = [];
+	const item = {
+		id: 'saved', cwd: '/repo/b', agent: 'copilot', nativeId: 'native', title: 'Saved',
+		worktreeLabel: 'b', state: 'history', working: false, waitingApproval: false, unread: false,
+	};
+	dock.setLauncher({
+		restore: async () => false,
+		worktrees: () => [{ cwd: '/repo/a', label: 'a' }, { cwd: '/repo/b', label: 'b' }],
+		agents: () => [],
+		browseSessions: (options, update) => new Promise(resolve => requests.push({ options, update, resolve })),
+		openRecent: async selection => {
+			opened.push(selection);
+			throw new Error('This session is offline.');
+		},
+	});
+	const view = createFakeView();
+	dock.resolveWebviewView(view);
+	const webview = view.webview;
+	webview.emit({ type: 'ready' });
+	webview.emit({ type: 'queryHomeSessions', request: 1, cwd: '/repo/a', query: '' });
+	webview.emit({ type: 'queryHomeSessions', request: 2, query: ' Saved ' });
+	assert.equal(requests[0].options.signal.aborted, true);
+	assert.equal(requests[1].options.cwd, undefined);
+	assert.equal(requests[1].options.query, 'Saved');
+	const batch = { items: [item], hasMore: true, errors: {} };
+	requests[0].update(batch);
+	requests[0].resolve(batch);
+	requests[1].update(batch);
+	requests[1].resolve(batch);
+	await new Promise(resolve => setImmediate(resolve));
+	const states = () => webview.posted.filter(msg => msg.type === 'homeSessionResults');
+	assert.deepEqual(states().map(msg => [msg.request, msg.loading]), [[2, true], [2, false]]);
+	webview.emit({ type: 'openHomeSession', request: 1, id: item.id });
+	assert.equal(opened.length, 0);
+	webview.emit({ type: 'openHomeSession', request: 2, id: item.id, cwd: '/arbitrary/path', nativeId: 'bad' });
+	webview.emit({ type: 'openHomeSession', request: 2, id: item.id });
+	await new Promise(resolve => setImmediate(resolve));
+	assert.deepEqual(opened, [item]);
+	assert.equal(webview.posted.at(-1).error, 'This session is offline.');
+	webview.emit({ type: 'queryHomeSessions', request: 3, cwd: '/unavailable', query: '' });
+	assert.equal(requests.length, 2);
+	assert.match(states().at(-1).error, /no longer available/);
+	webview.emit({ type: 'queryHomeSessions', request: 4, query: 'Saved', loadMore: true });
+	assert.equal(requests[2].options.loadMore, true);
+	webview.emit({ type: 'closeHomeSessions' });
+	assert.equal(requests[2].options.signal.aborted, true);
+	requests[2].resolve(batch);
+	await new Promise(resolve => setImmediate(resolve));
+	assert.equal(states().at(-1).request, 3);
+});
