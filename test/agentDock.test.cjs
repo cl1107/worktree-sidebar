@@ -519,3 +519,38 @@ test('recent refresh keeps same-worktree rows, isolates switches, and reloads an
 	assert.equal(view.webview.posted.at(-1).recentLoading, true);
 	await settle();
 });
+
+test('recent sessions render progressive partial updates while slow agents are still loading', async () => {
+	const dock = new AgentDock(createContext());
+	const fastItem = { id: 'c1', cwd: '/a', worktreeLabel: 'A', state: 'history', agent: 'codex', nativeId: 't1', title: 'Fast Codex', working: false, waitingApproval: false, unread: false };
+	let emitUpdate;
+	let finishAll;
+	dock.setLauncher({
+		restore: async () => false,
+		worktrees: () => [{ cwd: '/a', label: 'A' }],
+		agents: () => [{ id: 'codex', label: 'Codex' }, { id: 'agy', label: 'Antigravity' }],
+		activeRecent: () => [],
+		recentSessions: (cwd, signal, onUpdate) => {
+			emitUpdate = onUpdate;
+			return new Promise(resolve => { finishAll = resolve; });
+		},
+	});
+	const settle = () => new Promise(resolve => setImmediate(resolve));
+	const view = createFakeView();
+	dock.resolveWebviewView(view);
+	await settle();
+	view.webview.emit({ type: 'ready' });
+	view.webview.emit({ type: 'toggleRecent', expanded: true });
+	assert.equal(view.webview.posted.at(-1).recentLoading, true);
+	assert.deepEqual(view.webview.posted.at(-1).recent, []);
+
+	emitUpdate({ items: [fastItem], errors: {} });
+	assert.deepEqual(view.webview.posted.at(-1).recent, [fastItem]);
+	assert.equal(view.webview.posted.at(-1).recentLoading, true);
+
+	finishAll({ items: [fastItem], errors: { agy: 'timed out' } });
+	await settle();
+	assert.deepEqual(view.webview.posted.at(-1).recent, [fastItem]);
+	assert.equal(view.webview.posted.at(-1).recentLoading, false);
+	assert.deepEqual(view.webview.posted.at(-1).recentErrors, { agy: 'timed out' });
+});

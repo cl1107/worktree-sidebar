@@ -52,7 +52,11 @@ export type SidebarLauncher = {
 	modelPicker?(agent: ChatAgent, cwd: string, signal: AbortSignal, selection?: ChatModel): Promise<ModelPickerState | undefined>;
 	permissionPicker?(agent: ChatAgent, cwd: string, signal: AbortSignal): Promise<PermissionPickerState | undefined>;
 	activeRecent?(cwd: string): SidebarRecentItem[];
-	recentSessions?(cwd: string, signal: AbortSignal): Promise<{ items: SidebarRecentItem[]; errors: Partial<Record<ChatAgent, string>> }>;
+	recentSessions?(
+		cwd: string,
+		signal: AbortSignal,
+		onUpdate?: (partial: { items: SidebarRecentItem[]; errors: Partial<Record<ChatAgent, string>> }) => void,
+	): Promise<{ items: SidebarRecentItem[]; errors: Partial<Record<ChatAgent, string>> }>;
 	startTask?(cwd: string, agent: ChatAgent, text: string, model?: string, effort?: string, images?: DraftImage[], initialPermission?: string): Promise<void>;
 	openRecent?(item: { id: string; state: 'active' | 'history'; agent: SessionAgent; cwd: string; nativeId?: string }): Promise<void>;
 	searchSessions?(cwd?: string): Promise<void>;
@@ -541,7 +545,12 @@ export class AgentDock implements vscode.WebviewViewProvider {
 		this.homeRecentLoading = true;
 		this.postHomeState();
 
-		void this.launcher.recentSessions(cwd, controller.signal).then(result => {
+		void this.launcher.recentSessions(cwd, controller.signal, partial => {
+			if (this.recentRequest !== request || this.current || !this.homeRecentExpanded || controller.signal.aborted) return;
+			this.homeRecent = partial.items.slice(0, 5);
+			this.homeRecentErrors = partial.errors;
+			this.postHomeState();
+		}).then(result => {
 			if (this.recentRequest !== request || this.current || !this.homeRecentExpanded || controller.signal.aborted) return;
 			this.homeRecentLoadedCwd = cwd;
 			this.homeRecent = result.items.slice(0, 5);

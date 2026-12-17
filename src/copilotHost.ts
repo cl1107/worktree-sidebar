@@ -4,7 +4,7 @@ import { on, once } from 'node:events';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import WebSocket = require('ws');
-import type { SessionState, MessageEmbeddedResourceAttachment, SessionAction, ChatAction, ChatState, Snapshot, StateAction } from '@microsoft/agent-host-protocol' with { 'resolution-mode': 'import' };
+import type { SessionState, MessageEmbeddedResourceAttachment, SessionAction, ChatAction, ChatInputAnswer, ChatInputRequest, ChatInputResponseKind, ChatState, Snapshot, StateAction } from '@microsoft/agent-host-protocol' with { 'resolution-mode': 'import' };
 import type { AhpClient, AhpTransport } from '@microsoft/agent-host-protocol/client' with { 'resolution-mode': 'import' };
 import type { ChatImage } from './chatImages';
 import { CopilotOptions } from './copilotOptions';
@@ -124,6 +124,10 @@ export class CopilotHost {
 		return this.session;
 	}
 
+	get connected() {
+		return Boolean(!this.closed && this.client?.connectionState.status === 'connected' && this.state);
+	}
+
 	get permissionBusy() {
 		return this.initialPermissionPending || Boolean(this.changingPermission);
 	}
@@ -140,66 +144,66 @@ export class CopilotHost {
 		if (this.closed) return transport.close();
 		const client = this.client = new AhpClient(transport);
 		client.connect();
-		const root = 'ahp-root://';
-		const updates = client.attachSubscription(root);
-		this.clientId = randomUUID();
-		const init = await client.initialize({
-			clientId: this.clientId, protocolVersions: [protocol.PROTOCOL_VERSION], initialSubscriptions: [root],
-		});
-		for (const { state } of init.snapshots) {
-			if ('agents' in state) this.options.catalog(state.agents);
-		}
-		const channel = existing ?? 'copilotcli:/' + randomUUID();
-		if (!existing) {
-			await client.request('createSession', {
-				channel, provider: 'copilotcli', workingDirectories: [pathToFileURL(cwd).href], config: { isolation: 'folder' },
-			});
-			this.unused = true;
-		}
-		this.session = channel;
-		const sessionUpdates = await client.subscribe(channel);
-		const session = sessionUpdates.result.snapshot?.state;
-		if (!session || !isSession(session) || session.provider !== 'copilotcli' || !session.defaultChat || session.workingDirectories?.length !== 1
-			|| fileURLToPath(session.workingDirectories[0]) !== cwd) {
-			throw new Error('Copilot did not open the requested worktree.');
-		}
-		const { result, subscription } = await client.subscribe(session.defaultChat);
-		const state = result.snapshot?.state;
-		if (!state || !isChatState(state)) throw new Error('Missing Copilot chat snapshot.');
-		this.options.session = session;
-		this.state = state;
-		this.initialPermissionPending = !existing && Boolean(initialPermission);
-		const listening = Promise.all([updates, sessionUpdates.subscription, subscription].map(async stream => {
-			for await (const event of stream) {
-				if (event.type === 'authRequired') throw new Error('Sign in to GitHub Copilot in VS Code.');
-				if (event.type !== 'action') continue;
-				const { action, channel: actionChannel, rejectionReason, origin } = event.params;
-				const changing = this.changingPermission;
-				const isPermissionEcho = changing && actionChannel === this.session && action.type === protocol.ActionType.SessionConfigChanged
-					&& origin && origin.clientId === this.clientId && origin.clientSeq === changing.clientSeq;
-				if (rejectionReason) {
-					if (isPermissionEcho) this.finishPermission(new Error(rejectionReason));
-					else this.fail(new Error(rejectionReason));
-					continue;
-				}
-				if (action.type === 'root/agentsChanged') {
-					this.options.catalog(action.agents);
-				} else if (isSessionAction(action) && this.options.session) {
-					this.options.session = protocol.sessionReducer(this.options.session, action);
-					if (isPermissionEcho) this.finishPermission(this.options.session.config?.values.autoApprove === changing.value
-						? undefined : new Error('Copilot did not apply the requested permission.'));
-				} else if (isChatAction(action) && this.state) {
-					this.state = protocol.chatReducer(this.state, action);
-				} else {
-					continue;
-				}
-				if (this.state) {
-					if (this.state.activeTurn || this.state.turns.length) this.unused = false;
-					if (!this.initialPermissionPending) this.update(this.state);
-				}
-			}
-		}));
 		try {
+			const root = 'ahp-root://';
+			const updates = client.attachSubscription(root);
+			this.clientId = randomUUID();
+			const init = await client.initialize({
+				clientId: this.clientId, protocolVersions: [protocol.PROTOCOL_VERSION], initialSubscriptions: [root],
+			});
+			for (const { state } of init.snapshots) {
+				if ('agents' in state) this.options.catalog(state.agents);
+			}
+			const channel = existing ?? 'copilotcli:/' + randomUUID();
+			if (!existing) {
+				await client.request('createSession', {
+					channel, provider: 'copilotcli', workingDirectories: [pathToFileURL(cwd).href], config: { isolation: 'folder' },
+				});
+				this.unused = true;
+			}
+			this.session = channel;
+			const sessionUpdates = await client.subscribe(channel);
+			const session = sessionUpdates.result.snapshot?.state;
+			if (!session || !isSession(session) || session.provider !== 'copilotcli' || !session.defaultChat || session.workingDirectories?.length !== 1
+				|| fileURLToPath(session.workingDirectories[0]) !== cwd) {
+				throw new Error('Copilot did not open the requested worktree.');
+			}
+			const { result, subscription } = await client.subscribe(session.defaultChat);
+			const state = result.snapshot?.state;
+			if (!state || !isChatState(state)) throw new Error('Missing Copilot chat snapshot.');
+			this.options.session = session;
+			this.state = state;
+			this.initialPermissionPending = !existing && Boolean(initialPermission);
+			const listening = Promise.all([updates, sessionUpdates.subscription, subscription].map(async stream => {
+				for await (const event of stream) {
+					if (event.type === 'authRequired') throw new Error('Sign in to GitHub Copilot in VS Code.');
+					if (event.type !== 'action') continue;
+					const { action, channel: actionChannel, rejectionReason, origin } = event.params;
+					const changing = this.changingPermission;
+					const isPermissionEcho = changing && actionChannel === this.session && action.type === protocol.ActionType.SessionConfigChanged
+						&& origin && origin.clientId === this.clientId && origin.clientSeq === changing.clientSeq;
+					if (rejectionReason) {
+						if (isPermissionEcho) this.finishPermission(new Error(rejectionReason));
+						else this.fail(new Error(rejectionReason));
+						continue;
+					}
+					if (action.type === 'root/agentsChanged') {
+						this.options.catalog(action.agents);
+					} else if (isSessionAction(action) && this.options.session) {
+						this.options.session = protocol.sessionReducer(this.options.session, action);
+						if (isPermissionEcho) this.finishPermission(this.options.session.config?.values.autoApprove === changing.value
+							? undefined : new Error('Copilot did not apply the requested permission.'));
+					} else if (isChatAction(action) && this.state) {
+						this.state = protocol.chatReducer(this.state, action);
+					} else {
+						continue;
+					}
+					if (this.state) {
+						if (this.state.activeTurn || this.state.turns.length) this.unused = false;
+						if (!this.initialPermissionPending) this.update(this.state);
+					}
+				}
+			}));
 			if (this.initialPermissionPending && initialPermission) {
 				try {
 					await Promise.race([this.setPermission(initialPermission), listening.then(() => {
@@ -216,7 +220,11 @@ export class CopilotHost {
 			await listening;
 			if (!this.closed) throw new Error('Copilot Agent Host disconnected.');
 		} finally {
+			this.initialPermissionPending = false;
 			this.finishPermission(new Error('Copilot Agent Host disconnected before applying permissions.'));
+			if (!this.closed) this.state = undefined;
+			if (this.client === client) this.client = undefined;
+			await client.shutdown().catch(() => {});
 		}
 	}
 
@@ -244,6 +252,7 @@ export class CopilotHost {
 
 	send(text: string, turnId: string, images: ChatImage[] = []) {
 		if (!this.client || !this.protocol || !this.state || this.state.activeTurn) throw new Error('Copilot is not ready.');
+		if (this.client.connectionState.status !== 'connected') throw new Error('Copilot Agent Host disconnected.');
 		if (this.permissionBusy) throw new Error('Copilot is still applying permissions.');
 		if (images.length && !this.options.canImages) throw new Error('Choose a model that supports images.');
 		const { MessageAttachmentKind } = this.protocol;
@@ -286,6 +295,27 @@ export class CopilotHost {
 				? { ...fields, type: ActionType.ChatToolCallConfirmed, approved, confirmed: ToolCallConfirmationReason.UserAction }
 				: { ...fields, type: ActionType.ChatToolCallConfirmed, approved, reason: ToolCallCancellationReason.Denied });
 		}
+	}
+
+	openInputRequest(requestId: string): ChatInputRequest | undefined {
+		const turn = this.state?.activeTurn;
+		if (!turn) return undefined;
+		const part = turn.responseParts.find(item => item.kind === 'inputRequest' && item.request.id === requestId && item.response === undefined);
+		return part?.kind === 'inputRequest' ? part.request : undefined;
+	}
+
+	completeInput(requestId: string, response: ChatInputResponseKind, answers?: Record<string, ChatInputAnswer>) {
+		const turn = this.state?.activeTurn;
+		if (!turn || !this.client || !this.protocol || !this.state) return;
+		if (this.client.connectionState.status !== 'connected') throw new Error('Copilot Agent Host disconnected.');
+		const part = turn.responseParts.find(item => item.kind === 'inputRequest' && item.request.id === requestId && item.response === undefined);
+		if (part?.kind !== 'inputRequest') return;
+		this.client.dispatch(this.state.resource, {
+			type: this.protocol.ActionType.ChatInputCompleted,
+			requestId,
+			response,
+			...(answers ? { answers } : {}),
+		});
 	}
 
 	async dispose() {

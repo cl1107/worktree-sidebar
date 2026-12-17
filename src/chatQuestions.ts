@@ -1,0 +1,803 @@
+import * as vscode from 'vscode';
+import { string } from './codexTranscript';
+import { record } from './stdioRpc';
+
+export type QuestionApprovalDecision = { id: string; label: string };
+export type ApprovalFormOption = {
+	value: string;
+	label: string;
+	description?: string;
+	recommended?: boolean;
+};
+export type ApprovalFormField = {
+	id: string;
+	kind: 'text' | 'number' | 'integer' | 'boolean' | 'single-select' | 'multi-select';
+	title?: string;
+	description?: string;
+	required?: boolean;
+	secret?: boolean;
+	allowCustom?: boolean;
+	options?: ApprovalFormOption[];
+	min?: number;
+	max?: number;
+	defaultValue?: string | number | boolean | string[];
+};
+export type ApprovalForm = {
+	message?: string;
+	url?: string;
+	fields: ApprovalFormField[];
+	submitLabel?: string;
+	dismissLabel?: string;
+};
+export type ApprovalFormFieldAnswer = {
+	value?: string | number | boolean | string[];
+	custom?: string;
+	skipped?: boolean;
+};
+export type ApprovalFormSubmission = {
+	action: 'accept' | 'decline' | 'cancel' | 'openUrl';
+	answers?: Record<string, ApprovalFormFieldAnswer>;
+	customReply?: string;
+};
+export type QuestionApprovalView = {
+	key: string;
+	title: string;
+	detail: string;
+	decisions: QuestionApprovalDecision[];
+	form?: ApprovalForm;
+};
+
+export function readApprovalFormSubmission(raw: unknown): ApprovalFormSubmission | undefined {
+	const input = record(raw);
+	if (!input) return undefined;
+	const action = input.action;
+	if (action !== 'accept' && action !== 'decline' && action !== 'cancel' && action !== 'openUrl') {
+		return undefined;
+	}
+	let answers: Record<string, ApprovalFormFieldAnswer> | undefined;
+	const rawAnswers = record(input.answers);
+	if (rawAnswers) {
+		answers = {};
+		for (const [id, entry] of Object.entries(rawAnswers)) {
+			const item = record(entry);
+			if (!item) continue;
+			const parsed: ApprovalFormFieldAnswer = {};
+			if (typeof item.value === 'string' || typeof item.value === 'boolean' || (typeof item.value === 'number' && Number.isFinite(item.value))) {
+				parsed.value = item.value;
+			} else if (Array.isArray(item.value)) {
+				parsed.value = item.value.filter((v): v is string => typeof v === 'string');
+			}
+			if (typeof item.custom === 'string') {
+				parsed.custom = item.custom;
+			}
+			if (typeof item.skipped === 'boolean') {
+				parsed.skipped = item.skipped;
+			}
+			answers[id] = parsed;
+		}
+	}
+	const customReply = typeof input.customReply === 'string' ? input.customReply : undefined;
+	return { action, answers, customReply };
+}
+
+export type SelectOption = {
+	value: string;
+	label: string;
+	description?: string;
+};
+
+export type ElicitationField =
+	| {
+		id: string;
+		kind: 'text';
+		title?: string;
+		description?: string;
+		required: boolean;
+		minLength?: number;
+		maxLength?: number;
+		defaultValue?: string;
+	}
+	| {
+		id: string;
+		kind: 'number' | 'integer';
+		title?: string;
+		description?: string;
+		required: boolean;
+		minimum?: number;
+		maximum?: number;
+		defaultValue?: number;
+	}
+	| {
+		id: string;
+		kind: 'boolean';
+		title?: string;
+		description?: string;
+		required: boolean;
+		defaultValue?: boolean;
+	}
+	| {
+		id: string;
+		kind: 'single-select';
+		title?: string;
+		description?: string;
+		required: boolean;
+		options: SelectOption[];
+		defaultValue?: string;
+	}
+	| {
+		id: string;
+		kind: 'multi-select';
+		title?: string;
+		description?: string;
+		required: boolean;
+		options: SelectOption[];
+		minItems?: number;
+		maxItems?: number;
+		defaultValue?: string[];
+	};
+
+export type ParsedElicitation = {
+	mode: 'form' | 'url';
+	message: string;
+	url?: string;
+	fields: ElicitationField[];
+};
+
+export type ElicitationOutcome = {
+	action: 'accept' | 'decline' | 'cancel';
+	content?: Record<string, unknown>;
+};
+
+export type CodexUserInputQuestion = {
+	id: string;
+	header?: string;
+	question: string;
+	isOther: boolean;
+	isSecret: boolean;
+	options: { label: string; description?: string }[];
+};
+
+function finiteNumber(value: unknown): number | undefined {
+	return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+function parseTitledOptions(list: unknown): SelectOption[] {
+	if (!Array.isArray(list)) return [];
+	const options: SelectOption[] = [];
+	for (const raw of list) {
+		const item = record(raw);
+		const value = string(item?.const);
+		if (value === undefined) continue;
+		const label = string(item?.title)?.trim() || value;
+		const description = string(item?.description)?.trim() || undefined;
+		options.push({ value, label, description });
+	}
+	return options;
+}
+
+function parseEnumOptions(values: unknown, names?: unknown): SelectOption[] {
+	if (!Array.isArray(values)) return [];
+	const labels = Array.isArray(names) ? names : [];
+	const options: SelectOption[] = [];
+	for (let i = 0; i < values.length; i++) {
+		const value = string(values[i]);
+		if (value === undefined) continue;
+		const label = string(labels[i])?.trim() || value;
+		options.push({ value, label });
+	}
+	return options;
+}
+
+export function parseElicitationParams(params: Record<string, unknown>): ParsedElicitation {
+	const rawMode = string(params.mode);
+	const url = string(params.url)?.trim() || undefined;
+	const message = string(params.message)?.trim() || '';
+	const schema = record(params.requestedSchema);
+	const props = record(schema?.properties);
+	const requiredSet = new Set(
+		Array.isArray(schema?.required)
+			? schema.required.filter((item): item is string => typeof item === 'string')
+			: [],
+	);
+	const fields: ElicitationField[] = [];
+	if (props) {
+		for (const [id, rawProp] of Object.entries(props)) {
+			const prop = record(rawProp);
+			if (!prop) continue;
+			const type = string(prop.type);
+			const title = string(prop.title)?.trim() || undefined;
+			const description = string(prop.description)?.trim() || undefined;
+			const required = requiredSet.has(id);
+
+			if (type === 'boolean') {
+				fields.push({
+					id,
+					kind: 'boolean',
+					title,
+					description,
+					required,
+					defaultValue: typeof prop.default === 'boolean' ? prop.default : undefined,
+				});
+				continue;
+			}
+			if (type === 'number' || type === 'integer') {
+				fields.push({
+					id,
+					kind: type,
+					title,
+					description,
+					required,
+					minimum: finiteNumber(prop.minimum),
+					maximum: finiteNumber(prop.maximum),
+					defaultValue: finiteNumber(prop.default),
+				});
+				continue;
+			}
+			if (type === 'array') {
+				const items = record(prop.items);
+				const titled = parseTitledOptions(items?.anyOf ?? items?.oneOf);
+				const options = titled.length ? titled : parseEnumOptions(items?.enum, items?.enumNames);
+				if (options.length) {
+					fields.push({
+						id,
+						kind: 'multi-select',
+						title,
+						description,
+						required,
+						options,
+						minItems: finiteNumber(prop.minItems),
+						maxItems: finiteNumber(prop.maxItems),
+						defaultValue: Array.isArray(prop.default)
+							? prop.default.filter((item): item is string => typeof item === 'string')
+							: undefined,
+					});
+					continue;
+				}
+			}
+			const oneOfOptions = parseTitledOptions(prop.oneOf);
+			const enumOptions = oneOfOptions.length ? oneOfOptions : parseEnumOptions(prop.enum, prop.enumNames);
+			if (enumOptions.length) {
+				fields.push({
+					id,
+					kind: 'single-select',
+					title,
+					description,
+					required,
+					options: enumOptions,
+					defaultValue: string(prop.default),
+				});
+				continue;
+			}
+			fields.push({
+				id,
+				kind: 'text',
+				title,
+				description,
+				required,
+				minLength: finiteNumber(prop.minLength),
+				maxLength: finiteNumber(prop.maxLength),
+				defaultValue: string(prop.default),
+			});
+		}
+	}
+	const mode: 'form' | 'url' = rawMode === 'url' || (Boolean(url) && fields.length === 0) ? 'url' : 'form';
+	return { mode, message, url, fields };
+}
+
+export function elicitationApprovalView(key: string, agentLabel: string, params: Record<string, unknown>): QuestionApprovalView {
+	const parsed = parseElicitationParams(params);
+	const lines: string[] = [];
+	if (parsed.message) lines.push(parsed.message);
+	if (parsed.url) lines.push(parsed.url);
+	for (const field of parsed.fields) {
+		const heading = field.title && field.description && field.title !== field.description
+			? `${field.title}: ${field.description}`
+			: (field.title || field.description || field.id);
+		if (heading) lines.push(heading);
+		if (field.kind === 'single-select' || field.kind === 'multi-select') {
+			for (const option of field.options) {
+				const suffix = option.description ? ` — ${option.description}` : '';
+				lines.push(`• ${option.label}${suffix}`);
+			}
+		}
+	}
+	let decisions: QuestionApprovalDecision[];
+	if (parsed.mode === 'url' && parsed.url) {
+		decisions = [
+			{ id: 'openUrl', label: 'Open URL & Accept' },
+			{ id: 'decline', label: 'Decline' },
+		];
+	} else if (parsed.fields.length === 1 && parsed.fields[0].kind === 'single-select'
+		&& parsed.fields[0].options.length > 0 && parsed.fields[0].options.length <= 4) {
+		decisions = [
+			...parsed.fields[0].options.map((option, index) => ({ id: `option:${index}`, label: option.label })),
+			{ id: 'decline', label: 'Dismiss' },
+		];
+	} else if (parsed.fields.length === 1 && parsed.fields[0].kind === 'boolean') {
+		decisions = [
+			{ id: 'bool:true', label: 'Yes' },
+			{ id: 'bool:false', label: 'No' },
+			{ id: 'decline', label: 'Dismiss' },
+		];
+	} else {
+		decisions = [
+			{ id: 'answer', label: parsed.fields.length ? 'Answer' : 'Accept' },
+			{ id: 'decline', label: 'Dismiss' },
+		];
+	}
+	const formFields: ApprovalFormField[] = parsed.fields.map(field => {
+		switch (field.kind) {
+			case 'text':
+				return {
+					id: field.id,
+					kind: 'text',
+					title: field.title,
+					description: field.description,
+					required: field.required,
+					min: field.minLength,
+					max: field.maxLength,
+					defaultValue: field.defaultValue,
+				};
+			case 'number':
+			case 'integer':
+				return {
+					id: field.id,
+					kind: field.kind,
+					title: field.title,
+					description: field.description,
+					required: field.required,
+					min: field.minimum,
+					max: field.maximum,
+					defaultValue: field.defaultValue,
+				};
+			case 'boolean':
+				return {
+					id: field.id,
+					kind: 'boolean',
+					title: field.title,
+					description: field.description,
+					required: field.required,
+					allowCustom: true,
+					defaultValue: field.defaultValue,
+				};
+			case 'single-select':
+				return {
+					id: field.id,
+					kind: 'single-select',
+					title: field.title,
+					description: field.description,
+					required: field.required,
+					allowCustom: true,
+					options: field.options.map(option => ({
+						value: option.value,
+						label: option.label,
+						description: option.description,
+					})),
+					defaultValue: field.defaultValue,
+				};
+			case 'multi-select':
+				return {
+					id: field.id,
+					kind: 'multi-select',
+					title: field.title,
+					description: field.description,
+					required: field.required,
+					allowCustom: true,
+					options: field.options.map(option => ({
+						value: option.value,
+						label: option.label,
+						description: option.description,
+					})),
+					min: field.minItems,
+					max: field.maxItems,
+					defaultValue: field.defaultValue,
+				};
+		}
+	});
+	const form: ApprovalForm = {
+		message: parsed.message || undefined,
+		url: parsed.url,
+		fields: formFields,
+		submitLabel: parsed.mode === 'url' && parsed.url ? 'Open URL & Accept' : (formFields.length ? 'Submit' : 'Accept'),
+		dismissLabel: parsed.mode === 'url' && parsed.url ? 'Decline' : 'Dismiss',
+	};
+	const singleTitle = parsed.fields.length === 1 ? parsed.fields[0].title : undefined;
+	return {
+		key,
+		title: singleTitle || `${agentLabel} needs input`,
+		detail: lines.join('\n'),
+		decisions,
+		form,
+	};
+}
+
+export async function resolveElicitationSubmission(
+	params: Record<string, unknown>,
+	submission: ApprovalFormSubmission,
+): Promise<ElicitationOutcome> {
+	const parsed = parseElicitationParams(params);
+	if (submission.action === 'decline' || submission.action === 'cancel') {
+		return { action: submission.action };
+	}
+	if (submission.action === 'openUrl' && parsed.url) {
+		try {
+			await vscode.env.openExternal(vscode.Uri.parse(parsed.url));
+		} catch {
+			// Still allow accepting even if opening externally fails.
+		}
+		if (!parsed.fields.length) {
+			return { action: 'accept' };
+		}
+	}
+	if (parsed.mode === 'url' && !parsed.fields.length) {
+		return { action: 'accept' };
+	}
+	const content: Record<string, unknown> = {};
+	const answers = submission.answers ?? {};
+	for (const field of parsed.fields) {
+		const answer = answers[field.id];
+		if (!answer || answer.skipped) continue;
+		const custom = answer.custom?.trim();
+		switch (field.kind) {
+			case 'text': {
+				const text = typeof answer.value === 'string' ? answer.value : (custom ?? '');
+				if (text.trim() || field.required) {
+					content[field.id] = text;
+				}
+				break;
+			}
+			case 'number':
+			case 'integer': {
+				const num = typeof answer.value === 'number'
+					? answer.value
+					: (typeof answer.value === 'string' && answer.value.trim() ? Number(answer.value.trim()) : undefined);
+				if (num !== undefined && Number.isFinite(num)) {
+					content[field.id] = field.kind === 'integer' ? Math.trunc(num) : num;
+				}
+				break;
+			}
+			case 'boolean': {
+				if (typeof answer.value === 'boolean') {
+					content[field.id] = answer.value;
+				} else if (custom) {
+					content[field.id] = custom;
+				}
+				break;
+			}
+			case 'single-select': {
+				if (custom) {
+					content[field.id] = custom;
+				} else if (typeof answer.value === 'string' && answer.value) {
+					content[field.id] = answer.value;
+				}
+				break;
+			}
+			case 'multi-select': {
+				const selected = Array.isArray(answer.value) ? [...answer.value] : [];
+				if (custom) selected.push(custom);
+				if (selected.length || field.required) {
+					content[field.id] = selected;
+				}
+				break;
+			}
+		}
+	}
+	const customReply = submission.customReply?.trim();
+	if (customReply && !parsed.fields.length) {
+		content.response = customReply;
+	}
+	return { action: 'accept', content };
+}
+
+async function promptElicitationField(
+	field: ElicitationField,
+	prefix: string,
+	contextMessage: string,
+	token: vscode.CancellationToken,
+): Promise<{ skipped: boolean; value?: unknown } | undefined> {
+	const title = prefix + (field.title || field.id);
+	const prompt = field.description || contextMessage || field.title || field.id;
+	switch (field.kind) {
+		case 'text': {
+			const value = await vscode.window.showInputBox({
+				title,
+				prompt,
+				value: field.defaultValue,
+				placeHolder: field.required ? undefined : 'Optional (leave empty to skip)',
+				validateInput: text => {
+					if (!text.trim() && field.required) return 'This field is required.';
+					if (text && field.minLength !== undefined && text.length < field.minLength) return `Minimum length is ${field.minLength}.`;
+					if (text && field.maxLength !== undefined && text.length > field.maxLength) return `Maximum length is ${field.maxLength}.`;
+					return undefined;
+				},
+			}, token);
+			if (value === undefined) return undefined;
+			if (!value.trim() && !field.required) return { skipped: true };
+			return { skipped: false, value };
+		}
+		case 'number':
+		case 'integer': {
+			const value = await vscode.window.showInputBox({
+				title,
+				prompt,
+				value: field.defaultValue !== undefined ? String(field.defaultValue) : undefined,
+				placeHolder: field.required ? undefined : 'Optional (leave empty to skip)',
+				validateInput: text => {
+					const trimmed = text.trim();
+					if (!trimmed) return field.required ? 'Enter a number.' : undefined;
+					const parsed = Number(trimmed);
+					if (!Number.isFinite(parsed)) return 'Enter a valid number.';
+					if (field.kind === 'integer' && !Number.isInteger(parsed)) return 'Enter a whole number.';
+					if (field.minimum !== undefined && parsed < field.minimum) return `Must be at least ${field.minimum}.`;
+					if (field.maximum !== undefined && parsed > field.maximum) return `Must be at most ${field.maximum}.`;
+					return undefined;
+				},
+			}, token);
+			if (value === undefined) return undefined;
+			if (!value.trim() && !field.required) return { skipped: true };
+			return { skipped: false, value: Number(value.trim()) };
+		}
+		case 'boolean': {
+			const items: (vscode.QuickPickItem & { value?: boolean; skip?: boolean })[] = [
+				{ label: 'Yes', value: true, description: field.defaultValue === true ? 'Default' : undefined },
+				{ label: 'No', value: false, description: field.defaultValue === false ? 'Default' : undefined },
+			];
+			if (!field.required) items.push({ label: 'Skip', skip: true });
+			const choice = await vscode.window.showQuickPick(items, { title, placeHolder: prompt }, token);
+			if (!choice) return undefined;
+			if (choice.skip) return { skipped: true };
+			return { skipped: false, value: Boolean(choice.value) };
+		}
+		case 'single-select': {
+			const items: (vscode.QuickPickItem & { optionValue?: string; skip?: boolean })[] = field.options.map(option => ({
+				label: option.label,
+				description: option.value === field.defaultValue ? 'Default' : undefined,
+				detail: option.description,
+				optionValue: option.value,
+			}));
+			if (!field.required) items.push({ label: 'Skip', skip: true });
+			const choice = await vscode.window.showQuickPick(items, { title, placeHolder: prompt, matchOnDetail: true }, token);
+			if (!choice) return undefined;
+			if (choice.skip) return { skipped: true };
+			return { skipped: false, value: choice.optionValue };
+		}
+		case 'multi-select': {
+			const defaults = new Set(field.defaultValue ?? []);
+			const items: (vscode.QuickPickItem & { optionValue: string })[] = field.options.map(option => ({
+				label: option.label,
+				detail: option.description,
+				picked: defaults.has(option.value),
+				optionValue: option.value,
+			}));
+			const picked = await vscode.window.showQuickPick(items, {
+				title,
+				placeHolder: prompt,
+				canPickMany: true,
+				matchOnDetail: true,
+			}, token);
+			if (!picked) return undefined;
+			const values = picked.map(item => item.optionValue);
+			if (!values.length && !field.required) return { skipped: true };
+			return { skipped: false, value: values };
+		}
+	}
+}
+
+export async function resolveElicitationDecision(
+	params: Record<string, unknown>,
+	decision: string,
+	token: vscode.CancellationToken,
+): Promise<ElicitationOutcome | undefined> {
+	const parsed = parseElicitationParams(params);
+	if (decision === 'decline' || decision === 'cancel') {
+		return { action: decision };
+	}
+	if (decision === 'openUrl' && parsed.url) {
+		try {
+			await vscode.env.openExternal(vscode.Uri.parse(parsed.url));
+		} catch {
+			// Still allow accepting even if the OS browser open returns an error.
+		}
+		return { action: 'accept' };
+	}
+	if (decision.startsWith('option:') && parsed.fields.length === 1 && parsed.fields[0].kind === 'single-select') {
+		const index = Number(decision.slice('option:'.length));
+		const option = Number.isInteger(index) ? parsed.fields[0].options[index] : undefined;
+		if (!option) return undefined;
+		return { action: 'accept', content: { [parsed.fields[0].id]: option.value } };
+	}
+	if ((decision === 'bool:true' || decision === 'bool:false') && parsed.fields.length === 1 && parsed.fields[0].kind === 'boolean') {
+		return { action: 'accept', content: { [parsed.fields[0].id]: decision === 'bool:true' } };
+	}
+	if (parsed.mode === 'url') {
+		return { action: 'accept' };
+	}
+	const content: Record<string, unknown> = {};
+	for (let i = 0; i < parsed.fields.length; i++) {
+		if (token.isCancellationRequested) return undefined;
+		const field = parsed.fields[i];
+		const prefix = parsed.fields.length > 1 ? `(${i + 1}/${parsed.fields.length}) ` : '';
+		const answered = await promptElicitationField(field, prefix, parsed.message, token);
+		if (!answered) return undefined;
+		if (!answered.skipped) {
+			content[field.id] = answered.value;
+		}
+	}
+	return { action: 'accept', content };
+}
+
+export function parseCodexUserInputQuestions(value: unknown): CodexUserInputQuestion[] {
+	const questions: CodexUserInputQuestion[] = [];
+	for (const raw of Array.isArray(value) ? value : []) {
+		const q = record(raw);
+		const id = string(q?.id);
+		const question = string(q?.question);
+		if (!id || !question) continue;
+		const options: { label: string; description?: string }[] = [];
+		for (const item of Array.isArray(q?.options) ? q.options : []) {
+			const option = record(item);
+			const label = string(option?.label);
+			if (label) {
+				options.push({ label, description: string(option?.description)?.trim() || undefined });
+			}
+		}
+		questions.push({
+			id,
+			header: string(q?.header)?.trim() || undefined,
+			question,
+			isOther: q?.isOther === true,
+			isSecret: q?.isSecret === true,
+			options,
+		});
+	}
+	return questions;
+}
+
+export function codexUserInputApprovalView(key: string, value: unknown): QuestionApprovalView {
+	const questions = parseCodexUserInputQuestions(value);
+	const lines: string[] = [];
+	for (const question of questions) {
+		const heading = question.header && question.header !== question.question
+			? `${question.header}: ${question.question}`
+			: question.question;
+		lines.push(heading);
+		for (const option of question.options) {
+			const suffix = option.description ? ` — ${option.description}` : '';
+			lines.push(`• ${option.label}${suffix}`);
+		}
+	}
+	let decisions: QuestionApprovalDecision[];
+	if (questions.length === 1 && !questions[0].isSecret && questions[0].options.length > 0 && questions[0].options.length <= 4) {
+		decisions = questions[0].options.map((option, index) => ({
+			id: `option:${index}`,
+			label: option.label,
+		}));
+		if (questions[0].isOther) {
+			decisions.push({ id: 'custom', label: 'Other…' });
+		}
+		decisions.push({ id: 'decline', label: 'Dismiss' });
+	} else {
+		decisions = [
+			{ id: 'answer', label: 'Answer' },
+			{ id: 'decline', label: 'Dismiss' },
+		];
+	}
+	const formFields: ApprovalFormField[] = questions.map(question => {
+		if (question.options.length > 0 && !question.isSecret) {
+			return {
+				id: question.id,
+				kind: 'single-select',
+				title: question.header || question.question,
+				description: question.header && question.header !== question.question ? question.question : undefined,
+				required: true,
+				allowCustom: true,
+				options: question.options.map(option => ({
+					value: option.label,
+					label: option.label,
+					description: option.description,
+				})),
+			};
+		}
+		return {
+			id: question.id,
+			kind: 'text',
+			title: question.header || question.question,
+			description: question.header && question.header !== question.question ? question.question : undefined,
+			required: true,
+			secret: question.isSecret,
+		};
+	});
+	const singleTitle = questions.length === 1 ? questions[0].header : undefined;
+	return {
+		key,
+		title: singleTitle || 'Codex needs input',
+		detail: lines.join('\n'),
+		decisions,
+		form: {
+			fields: formFields,
+			submitLabel: 'Submit',
+			dismissLabel: 'Dismiss',
+		},
+	};
+}
+
+export function resolveCodexUserInputSubmission(
+	value: unknown,
+	submission: ApprovalFormSubmission,
+): Record<string, { answers: string[] }> {
+	if (submission.action !== 'accept') {
+		return {};
+	}
+	const questions = parseCodexUserInputQuestions(value);
+	const answers = submission.answers ?? {};
+	const result: [string, { answers: string[] }][] = [];
+	for (const question of questions) {
+		const entry = answers[question.id];
+		if (!entry || entry.skipped) continue;
+		const custom = entry.custom?.trim();
+		const picked = typeof entry.value === 'string' ? entry.value : '';
+		const values: string[] = [];
+		if (custom) {
+			values.push(custom);
+		} else if (picked) {
+			values.push(picked);
+		}
+		if (values.length) {
+			result.push([question.id, { answers: values }]);
+		}
+	}
+	return Object.fromEntries(result);
+}
+
+export async function resolveCodexUserInputDecision(
+	value: unknown,
+	decision: string,
+	token: vscode.CancellationToken,
+): Promise<Record<string, { answers: string[] }> | undefined> {
+	if (decision === 'decline') {
+		return {};
+	}
+	const questions = parseCodexUserInputQuestions(value);
+	if (decision.startsWith('option:') && questions.length === 1) {
+		const index = Number(decision.slice('option:'.length));
+		const option = Number.isInteger(index) ? questions[0].options[index] : undefined;
+		if (!option) return undefined;
+		return { [questions[0].id]: { answers: [option.label] } };
+	}
+	const answers: [string, { answers: string[] }][] = [];
+	const forceFreeform = decision === 'custom';
+	for (let i = 0; i < questions.length; i++) {
+		if (token.isCancellationRequested) return undefined;
+		const question = questions[i];
+		const prefix = questions.length > 1 ? `(${i + 1}/${questions.length}) ` : '';
+		const title = prefix + (question.header || question.question);
+		let answer: string | undefined;
+		if ((forceFreeform && i === 0) || !question.options.length) {
+			answer = await vscode.window.showInputBox({
+				title,
+				prompt: question.question,
+				password: question.isSecret,
+			}, token);
+		} else {
+			const items: (vscode.QuickPickItem & { other?: boolean })[] = question.options.map(option => ({
+				label: option.label,
+				detail: option.description,
+			}));
+			if (question.isOther) {
+				items.push({ label: 'Enter a different answer…', other: true });
+			}
+			const choice = await vscode.window.showQuickPick(items, {
+				title,
+				placeHolder: question.question,
+				matchOnDetail: true,
+			}, token);
+			if (!choice) return undefined;
+			answer = choice.other
+				? await vscode.window.showInputBox({ title, prompt: question.question, password: question.isSecret }, token)
+				: choice.label;
+		}
+		if (answer === undefined) return undefined;
+		answers.push([question.id, { answers: [answer] }]);
+	}
+	return Object.fromEntries(answers);
+}

@@ -662,3 +662,127 @@ test('launch intent waits for the final sidebar surface even if an intermediate 
 	assert.deepEqual(session.panel.webview.posted.filter(m => m.type === 'autoSend').map(m => m.text), ['Try this']);
 	gui.dispose();
 });
+
+test('SessionHistoryCache uses grouped listAgyAll cache across worktrees and streams progressive recentSessions updates', async () => {
+	let agyAllCalls = 0;
+	let releaseAgy;
+	const agyBlocker = new Promise((_, reject) => { releaseAgy = reject; });
+	const dock = new agentPanelMod.AgentDock(createContext());
+	const manager = new sessionManagerMod.SessionManager(
+		{ toString: () => 'ext' },
+		dock,
+		{ openTerminals: () => [] },
+		{
+			listCodex: async cwd => ({
+				items: [{ sessionId: 'c1', label: 'Codex task', updatedAt: 200, agent: 'codex', cwd }],
+			}),
+			listAgy: async () => assert.fail('listAgy should not be called when listAgyAll is provided'),
+			listAgyAll: async () => {
+				agyAllCalls++;
+				if (agyAllCalls === 1) return agyBlocker;
+				return {
+					items: [
+						{ sessionId: 'a1', label: 'Agy A', updatedAt: 300, agent: 'agy', cwd: '/wt/a' },
+						{ sessionId: 'a2', label: 'Agy B', updatedAt: 250, agent: 'agy', cwd: '/wt/b' },
+					],
+				};
+			},
+			listCopilotAll: async () => ({
+				items: [{ sessionId: 'p1', label: 'Copilot task', updatedAt: 150, agent: 'copilot', cwd: '/wt/a' }],
+			}),
+		},
+		{
+			worktrees: () => [
+				{ location: '/wt/a', entry: { path: '/wt/a', branch: 'refs/heads/a', main: true, bare: false, detached: false } },
+				{ location: '/wt/b', entry: { path: '/wt/b', branch: 'refs/heads/b', main: false, bare: false, detached: false } },
+			],
+			resume: async () => {},
+		},
+		{ warn: () => {}, error: () => {} },
+	);
+
+	const updates = [];
+	const pending = manager.recentSessions('/wt/a', 5, undefined, partial => updates.push(partial));
+	await new Promise(resolve => setTimeout(resolve, 10));
+	// Fast agents (codex + copilot) must be emitted before agy resolves/times out.
+	assert.ok(updates.length >= 2);
+	assert.deepEqual(updates.at(-1).items.map(i => i.nativeId), ['c1', 'p1']);
+	assert.deepEqual(updates.at(-1).errors, {});
+
+	releaseAgy(new Error('Antigravity ACP did not respond to session/list within 12s.'));
+	const final = await pending;
+	assert.deepEqual(final.items.map(i => i.nativeId), ['c1', 'p1']);
+	assert.match(final.errors.agy, /12s/);
+
+	// Second call caches all worktrees in one listAgyAll invocation.
+	const aItems = await manager.historyCache.getAgy('/wt/a');
+	const bItems = await manager.historyCache.getAgy('/wt/b');
+	assert.equal(agyAllCalls, 2);
+	assert.deepEqual(aItems.map(i => i.sessionId), ['a1']);
+	assert.deepEqual(bItems.map(i => i.sessionId), ['a2']);
+	manager.dispose();
+});
+
+test('formatCopilotTranscript renders open inputRequest approvals and resolved answers', () => {
+	const { formatCopilotTranscript } = require('../out/copilotGui');
+	const openState = {
+		resource: 'ahp-chat:/1',
+		turns: [],
+		activeTurn: {
+			id: 'turn-1',
+			startedAt: '2026-12-17T07:04:36Z',
+			message: { text: 'Check service', origin: { kind: 'user' } },
+			responseParts: [{
+				kind: 'inputRequest',
+				request: {
+					id: 'req-1',
+					message: 'Witness_BES 无法启动，请选择恢复方式。',
+					questions: [{
+						id: 'recovery',
+						kind: 'single-select',
+						title: '恢复方式',
+						message: '请选择恢复方式',
+						allowFreeformInput: true,
+						options: [
+							{ id: 'license', label: '提供许可证路径' },
+							{ id: 'wait', label: '暂不操作' },
+						],
+					}],
+				},
+			}],
+		},
+	};
+	const openOut = formatCopilotTranscript(openState, true);
+	assert.equal(openOut.approvals.length, 1);
+	assert.equal(openOut.approvals[0].key, 'input:req-1');
+	assert.equal(openOut.approvals[0].title, '恢复方式');
+	assert.match(openOut.approvals[0].detail, /Witness_BES/);
+	assert.deepEqual(openOut.approvals[0].decisions, [
+		{ id: 'option:0', label: '提供许可证路径' },
+		{ id: 'option:1', label: '暂不操作' },
+		{ id: 'custom', label: 'Other…' },
+		{ id: 'decline', label: 'Dismiss' },
+	]);
+
+	const resolvedState = {
+		...openState,
+		activeTurn: {
+			...openState.activeTurn,
+			responseParts: [{
+				...openState.activeTurn.responseParts[0],
+				response: 'accept',
+				request: {
+					...openState.activeTurn.responseParts[0].request,
+					answers: {
+						recovery: { state: 'submitted', value: { kind: 'selected', value: 'license' } },
+					},
+				},
+			}],
+		},
+	};
+	const resolvedOut = formatCopilotTranscript(resolvedState, true);
+	assert.equal(resolvedOut.approvals.length, 0);
+	const row = resolvedOut.rows.find(r => r.label === 'Ask User');
+	assert.equal(row.status, 'completed');
+	assert.match(row.text, /恢复方式: 提供许可证路径/);
+});

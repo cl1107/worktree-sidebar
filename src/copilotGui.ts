@@ -1,7 +1,16 @@
 import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import * as vscode from 'vscode';
-import type { ChatState, StringOrMarkdown } from '@microsoft/agent-host-protocol' with { 'resolution-mode': 'import' };
+import type {
+	ChatInputAnswer,
+	ChatInputAnswerState,
+	ChatInputAnswerValueKind,
+	ChatInputQuestion,
+	ChatInputRequest,
+	ChatInputResponseKind,
+	ChatState,
+	StringOrMarkdown,
+} from '@microsoft/agent-host-protocol' with { 'resolution-mode': 'import' };
 import { AgentDock, AgentPanel, Surface } from './agentPanel';
 import { agentEditorHtml, openTranscriptLink } from './agentEditor';
 import { agentIcon } from './agentIcons';
@@ -10,6 +19,7 @@ import { copyResponse, withFileReferences } from './chatComposer';
 import { parseChatImages } from './chatImages';
 import { droppedWorktreeFile, WorktreeForFile, WorktreeCompletion, filterChatCompletions } from './chatCompletion';
 import { ChatDrafts, ChatIdentity, ChatModel, DraftImage, newChatIdentity, readChatModel, readDraftImages } from './chatDrafts';
+import { ApprovalForm, ApprovalFormField, ApprovalFormSubmission, readApprovalFormSubmission } from './chatQuestions';
 import { CopilotHost, copilotAllHistory, copilotHistory, localTransport } from './copilotHost';
 import { available, canonical, contains } from './git';
 import { ChatDriver, HandoffMessage, HandoffSnapshot } from './handoff';
@@ -27,10 +37,295 @@ function plain(value: StringOrMarkdown) {
 }
 
 const turnStatus = { complete: 'completed', cancelled: 'interrupted', error: 'failed' };
+const INPUT_KEY_PREFIX = 'input:';
+const RECONNECT_DELAYS_MS = [800, 1500, 3000, 5000];
 
-function transcript(state: ChatState, reset: boolean) {
+function formatInputAnswer(answer: ChatInputAnswer, question?: ChatInputQuestion): string {
+	if (answer.state === 'skipped') {
+		return answer.freeformValues?.length ? answer.freeformValues.join(', ') : 'Skipped';
+	}
+	const val = answer.value;
+	switch (val.kind) {
+		case 'text':
+			return val.value;
+		case 'number':
+			return String(val.value);
+		case 'boolean':
+			return val.value ? 'Yes' : 'No';
+		case 'selected': {
+			const label = question && (question.kind === 'single-select' || question.kind === 'multi-select')
+				? question.options.find(item => item.id === val.value)?.label
+				: undefined;
+			const parts = [label || val.value, ...(val.freeformValues ?? [])].filter(Boolean);
+			return parts.join(', ');
+		}
+		case 'selected-many': {
+			const labels = val.value.map(id =>
+				question && (question.kind === 'single-select' || question.kind === 'multi-select')
+					? (question.options.find(item => item.id === id)?.label ?? id)
+					: id,
+			);
+			const parts = [...labels, ...(val.freeformValues ?? [])].filter(Boolean);
+			return parts.join(', ');
+		}
+		default:
+			return '';
+	}
+}
+
+function formatInputRequestDetail(request: ChatInputRequest): string {
+	const lines: string[] = [];
+	if (request.message?.trim()) lines.push(request.message.trim());
+	if (request.url) lines.push(request.url);
+	for (const question of request.questions ?? []) {
+		const heading = question.title && question.title !== question.message
+			? `${question.title}: ${question.message}`
+			: (question.message || question.title || question.id);
+		if (heading) lines.push(heading);
+		if ((question.kind === 'single-select' || question.kind === 'multi-select') && question.options.length) {
+			for (const option of question.options) {
+				const suffix = option.description ? ` — ${option.description}` : '';
+				lines.push(`• ${option.label}${suffix}`);
+			}
+		}
+	}
+	return lines.join('\n');
+}
+
+function inputApprovalDecisions(request: ChatInputRequest): { id: string; label: string }[] {
+	const questions = request.questions ?? [];
+	if (!request.url && questions.length === 1) {
+		const [only] = questions;
+		if (only.kind === 'single-select' && only.options.length > 0 && only.options.length <= 4) {
+			const decisions = only.options.map((option, index) => ({
+				id: `option:${index}`,
+				label: option.label,
+			}));
+			if (only.allowFreeformInput) {
+				decisions.push({ id: 'custom', label: 'Other…' });
+			}
+			decisions.push({ id: 'decline', label: 'Dismiss' });
+			return decisions;
+		}
+		if (only.kind === 'boolean') {
+			return [
+				{ id: 'bool:true', label: 'Yes' },
+				{ id: 'bool:false', label: 'No' },
+				{ id: 'decline', label: 'Dismiss' },
+			];
+		}
+	}
+	if (request.url && questions.length === 0) {
+		return [
+			{ id: 'openUrl', label: 'Open URL & Accept' },
+			{ id: 'decline', label: 'Decline' },
+		];
+	}
+	return [
+		{ id: 'answer', label: 'Answer' },
+		{ id: 'decline', label: 'Dismiss' },
+	];
+}
+
+function copilotInputApprovalForm(request: ChatInputRequest): ApprovalForm {
+	const fields: ApprovalFormField[] = (request.questions ?? []).map(question => {
+		const title = question.title?.trim() || question.message || question.id;
+		const description = question.title?.trim() && question.message && question.title.trim() !== question.message
+			? question.message
+			: undefined;
+		switch (question.kind) {
+			case 'text':
+				return {
+					id: question.id,
+					kind: 'text',
+					title,
+					description,
+					required: question.required,
+					min: question.min,
+					max: question.max,
+					defaultValue: question.defaultValue,
+				};
+			case 'number':
+			case 'integer':
+				return {
+					id: question.id,
+					kind: question.kind,
+					title,
+					description,
+					required: question.required,
+					min: question.min,
+					max: question.max,
+					defaultValue: question.defaultValue,
+				};
+			case 'boolean':
+				return {
+					id: question.id,
+					kind: 'boolean',
+					title,
+					description,
+					required: question.required,
+					allowCustom: true,
+					defaultValue: question.defaultValue,
+				};
+			case 'single-select':
+				return {
+					id: question.id,
+					kind: 'single-select',
+					title,
+					description,
+					required: question.required,
+					allowCustom: true,
+					options: question.options.map(option => ({
+						value: option.id,
+						label: option.label,
+						description: option.description,
+						recommended: option.recommended,
+					})),
+				};
+			case 'multi-select':
+				return {
+					id: question.id,
+					kind: 'multi-select',
+					title,
+					description,
+					required: question.required,
+					allowCustom: true,
+					min: question.min,
+					max: question.max,
+					options: question.options.map(option => ({
+						value: option.id,
+						label: option.label,
+						description: option.description,
+						recommended: option.recommended,
+					})),
+				};
+			default: {
+				const fallback = question as { id: string; required?: boolean };
+				return {
+					id: fallback.id,
+					kind: 'text',
+					title,
+					description,
+					required: fallback.required,
+				};
+			}
+		}
+	});
+	const isUrlOnly = Boolean(request.url) && fields.length === 0;
+	return {
+		message: request.message?.trim() || undefined,
+		url: request.url,
+		fields,
+		submitLabel: isUrlOnly ? 'Open URL & Accept' : (fields.length ? 'Submit' : 'Accept'),
+		dismissLabel: isUrlOnly ? 'Decline' : 'Dismiss',
+	};
+}
+
+export function buildCopilotInputAnswers(
+	request: ChatInputRequest,
+	submission: ApprovalFormSubmission,
+): Record<string, ChatInputAnswer> {
+	const submitted = 'submitted' as ChatInputAnswerState.Submitted;
+	const skipped = 'skipped' as ChatInputAnswerState.Skipped;
+	const answers: Record<string, ChatInputAnswer> = {};
+	const incoming = submission.answers ?? {};
+
+	for (const question of request.questions ?? []) {
+		const entry = incoming[question.id];
+		if (!entry || entry.skipped) {
+			answers[question.id] = { state: skipped };
+			continue;
+		}
+		const custom = entry.custom?.trim();
+		switch (question.kind) {
+			case 'text': {
+				const text = typeof entry.value === 'string' ? entry.value : (custom ?? '');
+				if (!text.trim() && !question.required) {
+					answers[question.id] = { state: skipped };
+				} else {
+					answers[question.id] = {
+						state: submitted,
+						value: { kind: 'text' as ChatInputAnswerValueKind.Text, value: text },
+					};
+				}
+				break;
+			}
+			case 'number':
+			case 'integer': {
+				const num = typeof entry.value === 'number'
+					? entry.value
+					: (typeof entry.value === 'string' && entry.value.trim() ? Number(entry.value.trim()) : undefined);
+				if (num === undefined || !Number.isFinite(num)) {
+					answers[question.id] = { state: skipped };
+				} else {
+					answers[question.id] = {
+						state: submitted,
+						value: {
+							kind: 'number' as ChatInputAnswerValueKind.Number,
+							value: question.kind === 'integer' ? Math.trunc(num) : num,
+						},
+					};
+				}
+				break;
+			}
+			case 'boolean': {
+				if (typeof entry.value === 'boolean') {
+					answers[question.id] = {
+						state: submitted,
+						value: { kind: 'boolean' as ChatInputAnswerValueKind.Boolean, value: entry.value },
+					};
+				} else if (custom) {
+					answers[question.id] = { state: skipped, freeformValues: [custom] };
+				} else {
+					answers[question.id] = { state: skipped };
+				}
+				break;
+			}
+			case 'single-select': {
+				const selected = typeof entry.value === 'string' ? entry.value : '';
+				if (custom && !selected) {
+					answers[question.id] = {
+						state: submitted,
+						value: { kind: 'selected' as ChatInputAnswerValueKind.Selected, value: '', freeformValues: [custom] },
+					};
+				} else if (selected) {
+					answers[question.id] = {
+						state: submitted,
+						value: {
+							kind: 'selected' as ChatInputAnswerValueKind.Selected,
+							value: selected,
+							...(custom ? { freeformValues: [custom] } : {}),
+						},
+					};
+				} else {
+					answers[question.id] = { state: skipped };
+				}
+				break;
+			}
+			case 'multi-select': {
+				const selected = Array.isArray(entry.value) ? entry.value : [];
+				if (selected.length || custom) {
+					answers[question.id] = {
+						state: submitted,
+						value: {
+							kind: 'selected-many' as ChatInputAnswerValueKind.SelectedMany,
+							value: selected,
+							...(custom ? { freeformValues: [custom] } : {}),
+						},
+					};
+				} else {
+					answers[question.id] = { state: skipped };
+				}
+				break;
+			}
+		}
+	}
+	return answers;
+}
+
+export function formatCopilotTranscript(state: ChatState, reset: boolean) {
 	const rows: { id: string; turnId: string; label: string; text: string; images?: string[]; folded?: boolean; status?: string }[] = [];
-	const approvals: { key: string; title: string; detail: string; decisions: { id: string; label: string }[] }[] = [];
+	const approvals: { key: string; title: string; detail: string; decisions: { id: string; label: string }[]; form?: ApprovalForm }[] = [];
 	const completed = reset ? state.turns : state.turns.slice(-1);
 	const visible = state.activeTurn ? [...completed, state.activeTurn] : completed;
 	const turns = visible.map(turn => ({
@@ -74,6 +369,37 @@ function transcript(state: ChatState, reset: boolean) {
 					}
 					break;
 				}
+				case 'inputRequest': {
+					const request = part.request;
+					const detail = formatInputRequestDetail(request);
+					const answerLines: string[] = [];
+					if (part.response === 'accept' && request.answers) {
+						for (const question of request.questions ?? []) {
+							const answer = request.answers[question.id];
+							if (!answer) continue;
+							const heading = question.title || question.message || question.id;
+							answerLines.push(`${heading}: ${formatInputAnswer(answer, question)}`);
+						}
+					} else if (part.response === 'decline' || part.response === 'cancel') {
+						answerLines.push(part.response === 'decline' ? 'Declined' : 'Cancelled');
+					}
+					const text = [detail || 'Copilot needs input', ...answerLines].filter(Boolean).join('\n');
+					const status = part.response === undefined
+						? 'pending-confirmation'
+						: part.response === 'accept' ? 'completed' : 'cancelled';
+					rows.push({ id, turnId, label: 'Ask User', text, folded: true, status });
+					if (turn === state.activeTurn && part.response === undefined) {
+						const singleTitle = request.questions?.length === 1 ? request.questions[0].title?.trim() : undefined;
+						approvals.push({
+							key: INPUT_KEY_PREFIX + request.id,
+							title: singleTitle || 'Copilot needs input',
+							detail,
+							decisions: inputApprovalDecisions(request),
+							form: copilotInputApprovalForm(request),
+						});
+					}
+					break;
+				}
 			}
 		}
 	}
@@ -101,6 +427,10 @@ export class CopilotGui {
 
 	notifyTitleChanged(cwd: string): void {
 		this.onTitleChanged?.(cwd);
+	}
+
+	reportError(error: unknown): void {
+		this.log.error(`Copilot: ${message(error)}`);
 	}
 
 	async renameSessionTitle(cwd: string, sessionId: string, title: string): Promise<void> {
@@ -296,8 +626,9 @@ export class CopilotGui {
 }
 
 class CopilotSession {
-	private readonly host = new CopilotHost(state => this.update(state), error => this.fail(error));
+	private host: CopilotHost;
 	private readonly completion;
+	private activeInputCts?: vscode.CancellationTokenSource;
 	private readonly files = new Set<string>();
 	private drops = Promise.resolve();
 	private restored = false;
@@ -310,7 +641,10 @@ class CopilotSession {
 	private autoNaming = false;
 	private pending?: { turn: string; submission: string; timer: NodeJS.Timeout; draft: string; images: DraftImage[] };
 	private error?: string;
-	private started = false;
+	private connecting?: Promise<void>;
+	private readyWaiters: { resolve(): void; reject(error: unknown): void }[] = [];
+	private retryTimer?: NodeJS.Timeout;
+	private retryAttempt = 0;
 	private closed = false;
 	private timer?: NodeJS.Timeout;
 
@@ -318,6 +652,7 @@ class CopilotSession {
 		private readonly worktreeForFile: WorktreeForFile, private readonly newChat: () => void,
 		private readonly history: (current?: string) => Promise<void>, private readonly initialModel?: ChatModel,
 		private readonly initialPermission?: string) {
+		this.host = this.createHost();
 		this.completion = new WorktreeCompletion(panel.cwd);
 		this.chatName = gui.drafts?.name('copilot', chat);
 		const saved = gui.drafts?.get('copilot', chat);
@@ -331,7 +666,101 @@ class CopilotSession {
 		};
 		panel.onMessage(value => void this.receive(value).catch(error => this.fail(error)));
 		panel.onDidChangeViewState(() => {
-			if (panel.visible) this.publish(true);
+			if (panel.visible) {
+				if (!this.host.connected && !this.connecting) {
+					this.retryAttempt = 0;
+					this.startConnection();
+				}
+				this.publish(true);
+			}
+		});
+	}
+
+	private createHost(): CopilotHost {
+		return new CopilotHost(state => this.update(state), error => this.fail(error));
+	}
+
+	private settleReadyWaiters(error?: unknown): void {
+		const waiters = this.readyWaiters.splice(0);
+		for (const waiter of waiters) {
+			if (error) waiter.reject(error);
+			else waiter.resolve();
+		}
+	}
+
+	private isRetryableConnectionError(error: unknown): boolean {
+		const text = message(error);
+		return !/worktree is no longer available|Sign in to GitHub Copilot|did not open the requested worktree/i.test(text);
+	}
+
+	private startConnection(): void {
+		if (this.closed || this.connecting || this.host.connected) return;
+		if (this.retryTimer) {
+			clearTimeout(this.retryTimer);
+			this.retryTimer = undefined;
+		}
+		const previous = this.host;
+		const existingId = this.chat.nativeId ?? previous.sessionId;
+		const host = this.createHost();
+		this.host = host;
+		this.restored = false;
+		this.loaded = false;
+		this.firstTurn = undefined;
+		void previous.dispose().catch(() => {});
+
+		const permission = existingId ? undefined : this.initialPermission;
+		this.connecting = (async () => {
+			try {
+				await this.verify();
+				if (this.closed || this.host !== host) return;
+				await host.start(await connectCopilot(), this.panel.cwd, existingId, permission);
+			} catch (error) {
+				if (this.closed || this.host !== host) return;
+				this.settleReadyWaiters(error);
+				this.fail(error);
+				if (this.isRetryableConnectionError(error) && this.retryAttempt < RECONNECT_DELAYS_MS.length) {
+					const delay = RECONNECT_DELAYS_MS[this.retryAttempt++];
+					this.retryTimer = setTimeout(() => {
+						this.retryTimer = undefined;
+						this.startConnection();
+						this.publish();
+					}, delay);
+				}
+			} finally {
+				if (this.host === host) {
+					this.connecting = undefined;
+					if (!host.connected) this.settleReadyWaiters(new Error(this.error || 'Copilot Agent Host disconnected.'));
+				}
+			}
+		})();
+	}
+
+	private async ensureConnected(): Promise<void> {
+		if (this.host.connected) return;
+		if (!this.connecting) {
+			this.retryAttempt = 0;
+			this.error = undefined;
+			this.publish();
+			this.startConnection();
+		}
+		if (this.host.connected) return;
+		await new Promise<void>((resolve, reject) => {
+			const timer = setTimeout(() => {
+				const idx = this.readyWaiters.findIndex(item => item === waiter);
+				if (idx >= 0) this.readyWaiters.splice(idx, 1);
+				reject(new Error('Copilot Agent Host did not respond in time.'));
+			}, 15000);
+			const waiter = {
+				resolve: () => {
+					clearTimeout(timer);
+					resolve();
+				},
+				reject: (error: unknown) => {
+					clearTimeout(timer);
+					reject(error);
+				},
+			};
+			this.readyWaiters.push(waiter);
 		});
 	}
 
@@ -536,12 +965,11 @@ class CopilotSession {
 		if (!input || this.closed) return;
 		switch (input.type) {
 			case 'ready':
-				this.publish(true);
-				if (!this.started) {
-					this.started = true;
-					await this.verify();
-					await this.host.start(await connectCopilot(), this.panel.cwd, this.chat.nativeId, this.initialPermission);
+				if (!this.host.connected && !this.connecting) {
+					this.retryAttempt = 0;
+					this.startConnection();
 				}
+				this.publish(true);
 				break;
 			case 'history':
 				try {
@@ -645,6 +1073,7 @@ class CopilotSession {
 				try {
 					await this.drops;
 					await this.verify();
+					await this.ensureConnected();
 					if (this.closed) return;
 					this.error = undefined;
 					const submitted = parseChatImages(input.images);
@@ -659,8 +1088,235 @@ class CopilotSession {
 			}
 			case 'stop': this.host.stop(); break;
 			case 'approve':
-				if (typeof input.key === 'string' && typeof input.decision === 'string') this.host.approve(input.key, input.decision);
+				if (typeof input.key === 'string' && typeof input.decision === 'string') {
+					if (input.key.startsWith(INPUT_KEY_PREFIX)) {
+						const submission = readApprovalFormSubmission(input.submission);
+						await this.answerInput(input.key.slice(INPUT_KEY_PREFIX.length), input.decision, submission);
+					} else {
+						this.host.approve(input.key, input.decision);
+					}
+				}
 				break;
+		}
+	}
+
+	private async answerInput(requestId: string, decision: string, submission?: ApprovalFormSubmission): Promise<void> {
+		const request = this.host.openInputRequest(requestId);
+		if (!request || this.closed) return;
+		const key = INPUT_KEY_PREFIX + requestId;
+		if (submission) {
+			if (submission.action === 'decline' || submission.action === 'cancel') {
+				this.host.completeInput(requestId, submission.action as ChatInputResponseKind);
+				return;
+			}
+			if (submission.action === 'openUrl' && request.url) {
+				try {
+					await vscode.env.openExternal(vscode.Uri.parse(request.url));
+				} catch (error) {
+					this.gui.reportError(error);
+				}
+				if (!this.closed && !(request.questions?.length)) {
+					this.host.completeInput(requestId, 'accept' as ChatInputResponseKind);
+					return;
+				}
+			}
+			const answers = buildCopilotInputAnswers(request, submission);
+			if (!this.closed) {
+				this.host.completeInput(
+					requestId,
+					'accept' as ChatInputResponseKind,
+					Object.keys(answers).length ? answers : undefined,
+				);
+			}
+			return;
+		}
+		if (decision === 'decline' || decision === 'cancel') {
+			this.host.completeInput(requestId, decision as ChatInputResponseKind);
+			return;
+		}
+		if (decision === 'openUrl' && request.url) {
+			try {
+				await vscode.env.openExternal(vscode.Uri.parse(request.url));
+			} catch (error) {
+				this.gui.reportError(error);
+			}
+			if (!this.closed) {
+				this.host.completeInput(requestId, 'accept' as ChatInputResponseKind);
+			}
+			return;
+		}
+		const questions = request.questions ?? [];
+		if (decision.startsWith('option:') && questions.length === 1 && questions[0].kind === 'single-select') {
+			const index = Number(decision.slice('option:'.length));
+			const option = Number.isInteger(index) ? questions[0].options[index] : undefined;
+			if (!option) {
+				void this.panel.webview.postMessage({ type: 'approvalReset', key });
+				return;
+			}
+			this.host.completeInput(requestId, 'accept' as ChatInputResponseKind, {
+				[questions[0].id]: {
+					state: 'submitted' as ChatInputAnswerState.Submitted,
+					value: { kind: 'selected' as ChatInputAnswerValueKind.Selected, value: option.id },
+				},
+			});
+			return;
+		}
+		if ((decision === 'bool:true' || decision === 'bool:false') && questions.length === 1 && questions[0].kind === 'boolean') {
+			this.host.completeInput(requestId, 'accept' as ChatInputResponseKind, {
+				[questions[0].id]: {
+					state: 'submitted' as ChatInputAnswerState.Submitted,
+					value: { kind: 'boolean' as ChatInputAnswerValueKind.Boolean, value: decision === 'bool:true' },
+				},
+			});
+			return;
+		}
+		const answers: Record<string, ChatInputAnswer> = {};
+		const forceFreeform = decision === 'custom';
+		this.activeInputCts?.cancel();
+		this.activeInputCts?.dispose();
+		const cts = new vscode.CancellationTokenSource();
+		this.activeInputCts = cts;
+		try {
+			for (let i = 0; i < questions.length; i++) {
+				if (this.closed) return;
+				const question = questions[i];
+				const stepPrefix = questions.length > 1 ? `(${i + 1}/${questions.length}) ` : '';
+				const result = await this.askInputQuestion(question, stepPrefix, forceFreeform && i === 0, cts.token);
+				if (result === undefined) {
+					if (!this.closed) {
+						void this.panel.webview.postMessage({ type: 'approvalReset', key });
+					}
+					return;
+				}
+				answers[question.id] = result;
+			}
+			if (!this.closed) {
+				this.host.completeInput(requestId, 'accept' as ChatInputResponseKind, Object.keys(answers).length ? answers : undefined);
+			}
+		} finally {
+			if (this.activeInputCts === cts) this.activeInputCts = undefined;
+			cts.dispose();
+		}
+	}
+
+	private async askInputQuestion(question: ChatInputQuestion, prefix: string, forceFreeform: boolean, token: vscode.CancellationToken): Promise<ChatInputAnswer | undefined> {
+		const title = prefix + (question.title?.trim() || question.message || question.id);
+		const prompt = question.message || question.title || question.id;
+		const submitted = 'submitted' as ChatInputAnswerState.Submitted;
+		const skipped = 'skipped' as ChatInputAnswerState.Skipped;
+
+		switch (question.kind) {
+			case 'text': {
+				const value = await vscode.window.showInputBox({
+					title,
+					prompt,
+					value: question.defaultValue,
+					placeHolder: question.required ? undefined : 'Optional (leave empty to skip)',
+					validateInput: text => {
+						if (!text.trim() && question.required) return 'This field is required.';
+						if (text && question.min !== undefined && text.length < question.min) return `Minimum length is ${question.min}.`;
+						if (text && question.max !== undefined && text.length > question.max) return `Maximum length is ${question.max}.`;
+						return undefined;
+					},
+				}, token);
+				if (value === undefined) return undefined;
+				if (!value.trim() && !question.required) return { state: skipped };
+				return { state: submitted, value: { kind: 'text' as ChatInputAnswerValueKind.Text, value } };
+			}
+			case 'number':
+			case 'integer': {
+				const value = await vscode.window.showInputBox({
+					title,
+					prompt,
+					value: question.defaultValue !== undefined ? String(question.defaultValue) : undefined,
+					placeHolder: question.required ? undefined : 'Optional (leave empty to skip)',
+					validateInput: text => {
+						const trimmed = text.trim();
+						if (!trimmed) return question.required ? 'Enter a number.' : undefined;
+						const parsed = Number(trimmed);
+						if (!Number.isFinite(parsed)) return 'Enter a valid number.';
+						if (question.kind === 'integer' && !Number.isInteger(parsed)) return 'Enter a whole number.';
+						if (question.min !== undefined && parsed < question.min) return `Must be at least ${question.min}.`;
+						if (question.max !== undefined && parsed > question.max) return `Must be at most ${question.max}.`;
+						return undefined;
+					},
+				}, token);
+				if (value === undefined) return undefined;
+				if (!value.trim() && !question.required) return { state: skipped };
+				return { state: submitted, value: { kind: 'number' as ChatInputAnswerValueKind.Number, value: Number(value.trim()) } };
+			}
+			case 'boolean': {
+				const items: (vscode.QuickPickItem & { value?: boolean; skip?: boolean })[] = [
+					{ label: 'Yes', value: true, description: question.defaultValue === true ? 'Default' : undefined },
+					{ label: 'No', value: false, description: question.defaultValue === false ? 'Default' : undefined },
+				];
+				if (!question.required) items.push({ label: 'Skip', skip: true });
+				const choice = await vscode.window.showQuickPick(items, { title, placeHolder: prompt }, token);
+				if (!choice) return undefined;
+				if (choice.skip) return { state: skipped };
+				return { state: submitted, value: { kind: 'boolean' as ChatInputAnswerValueKind.Boolean, value: Boolean(choice.value) } };
+			}
+			case 'single-select': {
+				if (forceFreeform) {
+					const custom = await vscode.window.showInputBox({ title, prompt }, token);
+					if (custom === undefined) return undefined;
+					if (!custom.trim() && !question.required) return { state: skipped };
+					return { state: submitted, value: { kind: 'selected' as ChatInputAnswerValueKind.Selected, value: '', freeformValues: [custom] } };
+				}
+				const items: (vscode.QuickPickItem & { optionId?: string; other?: boolean; skip?: boolean })[] = question.options.map(option => ({
+					label: option.label,
+					description: option.recommended ? 'Recommended' : undefined,
+					detail: option.description,
+					optionId: option.id,
+				}));
+				if (question.allowFreeformInput) {
+					items.push({ label: 'Enter a different answer…', other: true });
+				}
+				if (!question.required) {
+					items.push({ label: 'Skip', skip: true });
+				}
+				const choice = await vscode.window.showQuickPick(items, { title, placeHolder: prompt, matchOnDetail: true }, token);
+				if (!choice) return undefined;
+				if (choice.skip) return { state: skipped };
+				if (choice.other) {
+					const custom = await vscode.window.showInputBox({ title, prompt }, token);
+					if (custom === undefined) return undefined;
+					return { state: submitted, value: { kind: 'selected' as ChatInputAnswerValueKind.Selected, value: '', freeformValues: [custom] } };
+				}
+				return { state: submitted, value: { kind: 'selected' as ChatInputAnswerValueKind.Selected, value: choice.optionId ?? '' } };
+			}
+			case 'multi-select': {
+				const items: (vscode.QuickPickItem & { optionId?: string; other?: boolean })[] = question.options.map(option => ({
+					label: option.label,
+					description: option.recommended ? 'Recommended' : undefined,
+					detail: option.description,
+					picked: option.recommended,
+					optionId: option.id,
+				}));
+				if (question.allowFreeformInput) {
+					items.push({ label: 'Add custom answer…', other: true });
+				}
+				const picked = await vscode.window.showQuickPick(items, { title, placeHolder: prompt, canPickMany: true, matchOnDetail: true }, token);
+				if (!picked) return undefined;
+				const selectedIds = picked.filter(item => item.optionId !== undefined).map(item => item.optionId!);
+				let freeformValues: string[] | undefined;
+				if (picked.some(item => item.other)) {
+					const custom = await vscode.window.showInputBox({ title, prompt: 'Enter additional answer' }, token);
+					if (custom === undefined) return undefined;
+					if (custom.trim()) freeformValues = [custom.trim()];
+				}
+				if (!selectedIds.length && !freeformValues?.length && !question.required) {
+					return { state: skipped };
+				}
+				return {
+					state: submitted,
+					value: {
+						kind: 'selected-many' as ChatInputAnswerValueKind.SelectedMany,
+						value: selectedIds,
+						...(freeformValues ? { freeformValues } : {}),
+					},
+				};
+			}
 		}
 	}
 
@@ -693,6 +1349,13 @@ class CopilotSession {
 
 	private update(state: ChatState) {
 		if (this.closed) return;
+		this.retryAttempt = 0;
+		if (this.host.connected) {
+			if (this.error && /Agent Host|disconnected|not ready/i.test(this.error)) {
+				this.error = undefined;
+			}
+			this.settleReadyWaiters();
+		}
 		if (!this.chat.nativeId && (state.activeTurn || state.turns.length)) {
 			this.chat.nativeId = this.host.sessionId;
 			this.persistDraft(true);
@@ -731,6 +1394,7 @@ class CopilotSession {
 
 	private fail(error: unknown) {
 		if (this.closed) return;
+		this.gui.reportError(error);
 		this.error = message(error);
 		if (this.pending) {
 			clearTimeout(this.pending.timer);
@@ -745,8 +1409,10 @@ class CopilotSession {
 		const state = this.host.state;
 		const turn = state?.activeTurn;
 		const chatName = this.effectiveChatName();
-		const waitingApproval = Boolean(turn?.responseParts.some(part => part.kind === 'toolCall'
-			&& (part.toolCall.status === 'pending-confirmation' || part.toolCall.status === 'pending-result-confirmation')));
+		const waitingApproval = Boolean(turn?.responseParts.some(part =>
+			(part.kind === 'toolCall'
+				&& (part.toolCall.status === 'pending-confirmation' || part.toolCall.status === 'pending-result-confirmation'))
+			|| (part.kind === 'inputRequest' && part.response === undefined)));
 		this.panel.updateSession(chatName, !!turn, {
 			waitingApproval,
 			nativeId: this.nativeId(),
@@ -755,7 +1421,7 @@ class CopilotSession {
 			modelLabel: this.host.options.picker(false).model?.label,
 		});
 		if (!this.panel.visible) return;
-		const loading = !state && !this.error;
+		const loading = !state && (!this.error || Boolean(this.connecting));
 		const permissionBusy = this.host.permissionBusy;
 		if (state) {
 			const first = state.turns[0]?.id;
@@ -763,7 +1429,7 @@ class CopilotSession {
 			this.loaded = true;
 			this.firstTurn = first;
 		}
-		const content = state ? transcript(state, reset) : { rows: [], approvals: [], turns: [] };
+		const content = state ? formatCopilotTranscript(state, reset) : { rows: [], approvals: [], turns: [] };
 		void this.panel.webview.postMessage({
 			type: 'update', reset, sent, chat: this.chat, draft: reset ? this.draft : undefined,
 			draftImages: reset ? this.draftImages : undefined,
@@ -778,8 +1444,13 @@ class CopilotSession {
 
 	dispose() {
 		this.closed = true;
+		this.activeInputCts?.cancel();
+		this.activeInputCts?.dispose();
+		this.activeInputCts = undefined;
 		clearTimeout(this.pending?.timer);
+		clearTimeout(this.retryTimer);
 		clearTimeout(this.timer);
+		this.settleReadyWaiters(new Error('Copilot session closed.'));
 		return this.host.dispose();
 	}
 }

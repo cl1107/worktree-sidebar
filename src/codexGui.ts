@@ -17,6 +17,17 @@ import { ChatDrafts, ChatIdentity, ChatModel, readChatModel, DraftImage, newChat
 import { droppedWorktreeFile, WorktreeCompletion, filterChatCompletions, codexSkillCompletions, CodexSkillCompletion } from './chatCompletion';
 import { codexImageInput, readWorktreeChatImage } from './chatImages';
 import { ChatQueue, QueuedPrompt } from './chatQueue';
+import {
+	ApprovalForm,
+	ApprovalFormSubmission,
+	codexUserInputApprovalView,
+	elicitationApprovalView,
+	readApprovalFormSubmission,
+	resolveCodexUserInputDecision,
+	resolveCodexUserInputSubmission,
+	resolveElicitationDecision,
+	resolveElicitationSubmission,
+} from './chatQuestions';
 import { CodexModelOption, codexModelPickerState, listCodexModels, pickCodexModel, resolveCodexSelection } from './codexModel';
 import { available, canonical, contains } from './git';
 import { NotificationSoundEvent, NotificationSoundNotifier, playNotificationSound } from './notificationSound';
@@ -28,7 +39,7 @@ import { WorktreeNode, worktreeName } from './tree';
 type CodexPrompt = QueuedPrompt<{ files: { relative: string }[]; skills: CodexSkill[]; images: DraftImage[] }>;
 
 type Decision = { id: string; label: string };
-type Approval = { key: string; title: string; detail: string; decisions: Decision[] };
+type Approval = { key: string; title: string; detail: string; decisions: Decision[]; form?: ApprovalForm };
 type PendingApproval = { id: RpcId; view: Approval; event: ServerEvent };
 type Page = { data: unknown[]; nextCursor: string | null };
 
@@ -710,6 +721,7 @@ export class CodexGui implements vscode.Disposable {
 class CodexSession {
 	private readonly transcript = new CodexTranscript();
 	private readonly pending = new Map<string, PendingApproval>();
+	private readonly answering = new Set<string>();
 	private readonly attachments = new Map<string, { relative: string }>();
 	private attachmentsChanged = false;
 	private fileDrops = Promise.resolve();
@@ -1400,9 +1412,10 @@ class CodexSession {
 			case 'approve': {
 				const key = string(input.key);
 				const decision = string(input.decision);
+				const submission = readApprovalFormSubmission(input.submission);
 				const request = key ? this.pending.get(key) : undefined;
-				if (request && decision && request.view.decisions.some(option => option.id === decision)) {
-					void this.answer(request, decision).catch(error => {
+				if (request && decision && ((request.view.form && submission) || request.view.decisions.some(option => option.id === decision))) {
+					void this.answer(request, decision, submission).catch(error => {
 						this.error = this.gui.report(error);
 						this.schedule();
 					});
@@ -1761,10 +1774,15 @@ class CodexSession {
 				break;
 			}
 			case 'item/tool/requestUserInput':
-				view = { key, title: 'Codex needs input', detail: '',
-					decisions: [{ id: 'answer', label: 'Answer' }, { id: 'decline', label: 'Dismiss' }] };
+				view = codexUserInputApprovalView(key, params.questions);
 				sound = 'question';
 				break;
+			case 'mcpServer/elicitation/request': {
+				const serverName = string(params.serverName);
+				view = elicitationApprovalView(key, serverName ? `Codex (${serverName})` : 'Codex', params);
+				sound = 'question';
+				break;
+			}
 			default:
 				this.server?.rpc.reject(id, `Unsupported Codex request: ${method}`);
 				this.error = `This Codex request is unavailable in the GUI: ${method}.`;
@@ -1779,54 +1797,74 @@ class CodexSession {
 		this.schedule();
 	}
 
-	private async answer(request: PendingApproval, decision: string): Promise<void> {
+	private async answer(request: PendingApproval, decision: string, submission?: ApprovalFormSubmission): Promise<void> {
 		const server = this.server;
 		if (!server) {
 			return;
 		}
-		this.pending.delete(request.view.key);
+		const key = request.view.key;
+		if (request.event.method === 'item/tool/requestUserInput' || request.event.method === 'mcpServer/elicitation/request') {
+			if (this.answering.has(key)) {
+				return;
+			}
+			this.answering.add(key);
+			try {
+				if (request.event.method === 'item/tool/requestUserInput') {
+					const answers = submission
+						? resolveCodexUserInputSubmission(request.event.params.questions, submission)
+						: await resolveCodexUserInputDecision(
+							request.event.params.questions,
+							decision,
+							this.cancellation.token,
+						);
+					if (answers === undefined) {
+						if (!this.closed && this.pending.get(key) === request) {
+							void this.panel.webview.postMessage({ type: 'approvalReset', key });
+						}
+						return;
+					}
+					if (this.closed || this.server !== server || this.pending.get(key) !== request) {
+						return;
+					}
+					this.pending.delete(key);
+					this.approvalsChanged = true;
+					this.flushNow();
+					server.rpc.reply(request.id, { answers });
+				} else {
+					const outcome = submission
+						? await resolveElicitationSubmission(request.event.params, submission)
+						: await resolveElicitationDecision(
+							request.event.params,
+							decision,
+							this.cancellation.token,
+						);
+					if (outcome === undefined) {
+						if (!this.closed && this.pending.get(key) === request) {
+							void this.panel.webview.postMessage({ type: 'approvalReset', key });
+						}
+						return;
+					}
+					if (this.closed || this.server !== server || this.pending.get(key) !== request) {
+						return;
+					}
+					this.pending.delete(key);
+					this.approvalsChanged = true;
+					this.flushNow();
+					server.rpc.reply(request.id, {
+						action: outcome.action,
+						content: outcome.content ?? null,
+						_meta: null,
+					});
+				}
+			} finally {
+				this.answering.delete(key);
+			}
+			return;
+		}
+		this.pending.delete(key);
 		this.approvalsChanged = true;
 		this.flushNow();
-		if (request.event.method === 'item/tool/requestUserInput') {
-			const answers = decision === 'answer' ? await this.ask(request.event.params.questions) : {};
-			if (!this.closed && this.server === server) {
-				server.rpc.reply(request.id, { answers });
-			}
-		} else {
-			server.rpc.reply(request.id, { decision });
-		}
-	}
-
-	private async ask(value: unknown): Promise<Record<string, { answers: string[] }>> {
-		const answers: [string, { answers: string[] }][] = [];
-		for (const raw of Array.isArray(value) ? value : []) {
-			const question = record(raw);
-			const id = string(question?.id);
-			const prompt = string(question?.question);
-			if (!id || !prompt || this.closed) {
-				break;
-			}
-			const options: (vscode.QuickPickItem & { other?: boolean })[] = [];
-			for (const item of Array.isArray(question?.options) ? question.options : []) {
-				const option = record(item);
-				const label = string(option?.label);
-				if (label) {
-					options.push({ label, detail: string(option?.description) });
-				}
-			}
-			if (options.length && question?.isOther) {
-				options.push({ label: 'Enter a different answer…', other: true });
-			}
-			const token = this.cancellation.token;
-			const choice = options.length ? await vscode.window.showQuickPick(options, { title: prompt }, token) : undefined;
-			const answer = !options.length || choice?.other
-				? await vscode.window.showInputBox({ prompt, password: question?.isSecret === true }, token) : choice?.label;
-			if (answer === undefined) {
-				break;
-			}
-			answers.push([id, { answers: [answer] }]);
-		}
-		return Object.fromEntries(answers);
+		server.rpc.reply(request.id, { decision });
 	}
 
 	private async interrupt(server: Server, turnId: string): Promise<void> {

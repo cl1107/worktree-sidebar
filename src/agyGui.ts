@@ -10,6 +10,14 @@ import { ChatDrafts, ChatIdentity, ChatModel, readChatModel, DraftImage, newChat
 import { WorktreeCompletion, filterChatCompletions } from './chatCompletion';
 import { acpImageInput, chatImageDataUrl, parseChatImages, readWorktreeChatImage } from './chatImages';
 import { ChatQueue, QueuedPrompt } from './chatQueue';
+import {
+	ApprovalForm,
+	ApprovalFormSubmission,
+	elicitationApprovalView,
+	readApprovalFormSubmission,
+	resolveElicitationDecision,
+	resolveElicitationSubmission,
+} from './chatQuestions';
 import { agyPermissionId, AgyOptions, AgyPermissionChoice, readAgyPermissionId } from './agyOptions';
 import { formatEffortLabel, ModelPickerState } from './codexModel';
 import { copyResponse, withFileReferences } from './chatComposer';
@@ -25,12 +33,13 @@ import { WorktreeNode, worktreeName } from './tree';
 
 const permissionPreference = 'agyGui.defaultPermission';
 const modelPreference = 'agyGui.defaultModel';
+const HISTORY_RPC_TIMEOUT_MS = 12_000;
 
 type AgyPrompt = QueuedPrompt<{ files: string[]; images: DraftImage[] }>;
 
 type Decision = { id: string; label: string };
-type Approval = { key: string; title: string; detail: string; decisions: Decision[] };
-type PendingApproval = { id: RpcId; view: Approval };
+type Approval = { key: string; title: string; detail: string; decisions: Decision[]; form?: ApprovalForm };
+type PendingApproval = { id: RpcId; kind: 'permission' | 'elicitation'; view: Approval; params?: Record<string, unknown> };
 
 export class AgyGui implements vscode.Disposable {
 	private readonly sessions = new Set<AgySession>();
@@ -276,12 +285,25 @@ export class AgyGui implements vscode.Disposable {
 		}
 	}
 
-	async listSessions(rpc: StdioRpc, cwd: string): Promise<HistoryEntry[]> {
+	private liveListRpc(executable: string): StdioRpc | undefined {
+		for (const session of this.sessions) {
+			const rpc = session.liveListRpc(executable);
+			if (rpc) return rpc;
+		}
+		return undefined;
+	}
+
+	async listSessions(rpc: StdioRpc, cwd?: string, timeoutMs = 30000, signal?: AbortSignal): Promise<HistoryEntry[]> {
 		const items = new Map<string, HistoryEntry>();
 		const cursors = new Set<string>();
 		let cursor: string | undefined;
 		do {
-			const result = record(await rpc.request('session/list', { cwd, cursor }));
+			signal?.throwIfAborted();
+			const params: { cwd?: string; cursor?: string } = {};
+			if (cwd) params.cwd = cwd;
+			if (cursor) params.cursor = cursor;
+			const result = record(await rpc.request('session/list', params, timeoutMs));
+			signal?.throwIfAborted();
 			if (!Array.isArray(result?.sessions)) {
 				throw new Error('Antigravity returned an invalid session list.');
 			}
@@ -292,7 +314,9 @@ export class AgyGui implements vscode.Disposable {
 				if (!sessionId || !sessionCwd) {
 					throw new Error('Antigravity returned a session without an ID or working directory.');
 				}
-				if (sessionCwd === cwd && !items.has(sessionId)) {
+				const targetCwd = cwd ?? sessionCwd;
+				const key = cwd ? sessionId : `${sessionCwd}\0${sessionId}`;
+				if ((!cwd || sessionCwd === cwd) && !items.has(key)) {
 					const updated = session?.updatedAt;
 					if (updated != null && typeof updated !== 'string') {
 						throw new Error('Antigravity returned an invalid session update time.');
@@ -302,15 +326,15 @@ export class AgyGui implements vscode.Disposable {
 						: Date.parse(updated);
 					const validUpdatedAt = updatedAt !== undefined && Number.isFinite(updatedAt) ? updatedAt : undefined;
 					const nativeTitle = string(session?.title)?.trim() || undefined;
-					const localName = this.drafts.name('agy', { key: sessionId, cwd, nativeId: sessionId })?.trim() || undefined;
+					const localName = this.drafts.name('agy', { key: sessionId, cwd: targetCwd, nativeId: sessionId })?.trim() || undefined;
 					const hasNativeName = Boolean(nativeTitle && !needsAutoTitle(nativeTitle));
-					items.set(sessionId, {
+					items.set(key, {
 						sessionId,
 						label: localName || (hasNativeName ? nativeTitle : sanitizeSessionTitle(nativeTitle)) || 'Untitled session',
 						description: validUpdatedAt !== undefined ? historyTime(validUpdatedAt) : undefined,
 						updatedAt: validUpdatedAt,
 						agent: 'agy',
-						cwd,
+						cwd: targetCwd,
 						hasNativeName,
 						rawPreview: nativeTitle,
 					});
@@ -327,12 +351,22 @@ export class AgyGui implements vscode.Disposable {
 		return [...items.values()];
 	}
 
-	async listHistory(cwd: string, preset: Preset, signal?: AbortSignal): Promise<HistoryPage> {
+	private async queryHistory(preset: Preset, cwd?: string, signal?: AbortSignal): Promise<HistoryPage> {
+		signal?.throwIfAborted();
+		const shared = this.liveListRpc(preset.executable);
+		if (shared) {
+			try {
+				return { items: await this.listSessions(shared, cwd, HISTORY_RPC_TIMEOUT_MS, signal) };
+			} catch (error) {
+				if (signal?.aborted) throw error;
+				// Fall through to a dedicated ACP process if the shared session closed mid-query.
+			}
+		}
 		const name = process.platform === 'win32' && !path.extname(preset.executable) ? preset.executable + '.exe' : preset.executable;
 		const executable = await directExecutable(name);
 		signal?.throwIfAborted();
 		const rpc = new StdioRpc({
-			executable, args: ['acp'], cwd, label: 'Antigravity ACP', jsonrpc: '2.0',
+			executable, args: ['acp'], cwd: cwd ?? process.cwd(), label: 'Antigravity ACP', jsonrpc: '2.0',
 			env: { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: 'true' },
 		}, () => {}, () => {}, () => {});
 		const cancel = () => rpc.close();
@@ -341,7 +375,7 @@ export class AgyGui implements vscode.Disposable {
 			const init = record(await rpc.request('initialize', {
 				protocolVersion: 1, clientInfo: { name: 'worktree_sidebar', title: 'Worktrees', version: this.version },
 				clientCapabilities: {},
-			}));
+			}, HISTORY_RPC_TIMEOUT_MS));
 			if (init?.protocolVersion !== 1) {
 				throw new Error('Antigravity did not negotiate ACP v1.');
 			}
@@ -349,11 +383,19 @@ export class AgyGui implements vscode.Disposable {
 			if (capabilities?.loadSession !== true || record(record(capabilities?.sessionCapabilities)?.list) === undefined) {
 				throw new Error('This version of Antigravity ACP does not support listing and loading sessions.');
 			}
-			return { items: await this.listSessions(rpc, cwd) };
+			return { items: await this.listSessions(rpc, cwd, HISTORY_RPC_TIMEOUT_MS, signal) };
 		} finally {
 			signal?.removeEventListener('abort', cancel);
 			rpc.close();
 		}
+	}
+
+	async listHistory(cwd: string, preset: Preset, signal?: AbortSignal): Promise<HistoryPage> {
+		return this.queryHistory(preset, cwd, signal);
+	}
+
+	async listAllHistory(preset: Preset, signal?: AbortSignal): Promise<HistoryPage> {
+		return this.queryHistory(preset, undefined, signal);
 	}
 
 	async pickHistory(node: WorktreeNode, preset: Preset, target?: 'sidebar' | 'editor'): Promise<void> {
@@ -459,6 +501,7 @@ class AgySession {
 	private pendingPermission?: AgyPermissionChoice;
 	private pendingModel?: string;
 	private pendingEffort?: string;
+	private readonly answering = new Set<string>();
 	private error?: string;
 	private timer?: NodeJS.Timeout;
 	private readonly resumed: boolean;
@@ -516,6 +559,10 @@ class AgySession {
 
 	nativeId(): string | undefined {
 		return this.hasConversation() ? (this.sessionId ?? this.chat.nativeId) : undefined;
+	}
+
+	liveListRpc(executable: string): StdioRpc | undefined {
+		return !this.closed && this.executable === executable && this.canList && this.rpc ? this.rpc : undefined;
 	}
 
 	currentChatName(): string | undefined {
@@ -732,7 +779,7 @@ class AgySession {
 		try {
 			const result = record(await rpc.request('initialize', {
 				protocolVersion: 1, clientInfo: { name: 'worktree_sidebar', title: 'Worktrees', version: this.version },
-				clientCapabilities: {},
+				clientCapabilities: { elicitation: { form: {}, url: {} } },
 			}));
 			if (result?.protocolVersion !== 1) {
 				throw new Error('Antigravity did not negotiate ACP v1.');
@@ -1139,15 +1186,24 @@ class AgySession {
 			case 'approve': {
 				const key = string(input.key);
 				const decision = string(input.decision);
+				const submission = readApprovalFormSubmission(input.submission);
 				const approval = key ? this.approvals.get(key) : undefined;
-				if (this.rpc && key && approval?.view.decisions.some(option => option.id === decision)) {
-					try {
-						this.rpc.reply(approval.id, { outcome: { outcome: 'selected', optionId: decision } });
-						this.approvals.delete(key);
-					} catch (error) {
-						this.error = this.gui.report(error);
+				if (this.rpc && key && decision && approval
+					&& ((approval.view.form && submission) || approval.view.decisions.some(option => option.id === decision))) {
+					if (approval.kind === 'elicitation') {
+						void this.answerElicitation(this.rpc, key, approval, decision, submission).catch(error => {
+							this.error = this.gui.report(error);
+							this.schedule();
+						});
+					} else {
+						try {
+							this.rpc.reply(approval.id, { outcome: { outcome: 'selected', optionId: decision } });
+							this.approvals.delete(key);
+						} catch (error) {
+							this.error = this.gui.report(error);
+						}
+						this.flushNow();
 					}
-					this.flushNow();
 				}
 				break;
 			}
@@ -1462,9 +1518,48 @@ class AgySession {
 		await this.flushPendingSettings();
 	}
 
+	private async answerElicitation(
+		rpc: StdioRpc,
+		key: string,
+		approval: PendingApproval,
+		decision: string,
+		submission?: ApprovalFormSubmission,
+	): Promise<void> {
+		if (this.answering.has(key)) {
+			return;
+		}
+		this.answering.add(key);
+		try {
+			const outcome = submission
+				? await resolveElicitationSubmission(approval.params ?? {}, submission)
+				: await resolveElicitationDecision(approval.params ?? {}, decision, this.cancellation.token);
+			if (outcome === undefined) {
+				if (!this.closed && this.approvals.get(key) === approval) {
+					void this.panel.webview.postMessage({ type: 'approvalReset', key });
+				}
+				return;
+			}
+			if (this.closed || this.rpc !== rpc || this.approvals.get(key) !== approval) {
+				return;
+			}
+			this.approvals.delete(key);
+			rpc.reply(
+				approval.id,
+				outcome.content !== undefined ? { action: outcome.action, content: outcome.content } : { action: outcome.action },
+			);
+			this.flushNow();
+		} finally {
+			this.answering.delete(key);
+		}
+	}
+
 	private cancelApprovals(rpc: StdioRpc): void {
 		for (const [key, approval] of this.approvals) {
-			rpc.reply(approval.id, { outcome: { outcome: 'cancelled' } });
+			if (approval.kind === 'elicitation') {
+				rpc.reply(approval.id, { action: 'cancel' });
+			} else {
+				rpc.reply(approval.id, { outcome: { outcome: 'cancelled' } });
+			}
 			this.approvals.delete(key);
 		}
 	}
@@ -1472,6 +1567,17 @@ class AgySession {
 	private event(rpc: StdioRpc, { id, method, params }: ServerEvent): void {
 		const matches = !!this.sessionId && params.sessionId === this.sessionId;
 		if (id !== undefined) {
+			if (method === 'elicitation/create') {
+				const sid = string(params.sessionId);
+				const elicitationMatches = !sid || matches;
+				if (!elicitationMatches || !(this.loadingSession || this.attached) || this.stopping) {
+					rpc.reply(id, { action: 'cancel' });
+					return;
+				}
+				this.acknowledgeDraftPrompt(false);
+				this.elicitation(id, params);
+				return;
+			}
 			if (method !== 'session/request_permission' || !matches || !(this.loadingSession || this.attached)) {
 				if (method === 'session/request_permission') {
 					rpc.reply(id, { outcome: { outcome: 'cancelled' } });
@@ -1623,6 +1729,16 @@ class AgySession {
 		this.schedule();
 	}
 
+	private elicitation(id: RpcId, params: Record<string, unknown>): void {
+		const key = JSON.stringify(id);
+		const view = elicitationApprovalView(key, 'Antigravity', params);
+		this.approvals.set(key, { id, kind: 'elicitation', view, params });
+		if (!this.closed && !this.loadingSession) {
+			this.gui.notify('question');
+		}
+		this.schedule();
+	}
+
 	private permission(rpc: StdioRpc, id: RpcId, params: Record<string, unknown>): void {
 		const decisions: Decision[] = [];
 		const warnings = new Set<string>();
@@ -1646,11 +1762,14 @@ class AgySession {
 		const call = record(params.toolCall);
 		const key = JSON.stringify(id);
 		const detail = [string(call?.title) ?? 'Tool call', ...warnings].join('\n\n');
+		const isQuestion = string(call?.kind) === 'question';
 		this.approvals.set(key, {
-			id, view: { key, title: 'Antigravity requests permission', detail, decisions },
+			id,
+			kind: 'permission',
+			view: { key, title: isQuestion ? 'Antigravity needs input' : 'Antigravity requests permission', detail, decisions },
 		});
 		if (!this.closed && !this.loadingSession) {
-			this.gui.notify(string(call?.kind) === 'question' ? 'question' : 'approval');
+			this.gui.notify(isQuestion ? 'question' : 'approval');
 		}
 		this.schedule();
 	}

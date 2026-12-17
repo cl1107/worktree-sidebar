@@ -358,6 +358,7 @@ export async function activate(context: vscode.ExtensionContext) {
 				await verifyCwdForHistory(cwd);
 				return agy.listHistory(cwd, terminals.get('agy'), signal);
 			},
+			listAgyAll: signal => agy.listAllHistory(terminals.get('agy'), signal),
 			listCopilotAll: signal => copilot.listAllHistory(signal),
 		},
 		{
@@ -922,8 +923,13 @@ export async function activate(context: vscode.ExtensionContext) {
 				.slice(0, 5)
 				.map(toSidebarRecentItem);
 		},
-		async recentSessions(cwd, signal) {
-			const result = await sessionManager.recentSessions(cwd, 5, signal);
+		async recentSessions(cwd, signal, onUpdate) {
+			const result = await sessionManager.recentSessions(cwd, 5, signal, onUpdate ? partial => {
+				onUpdate({
+					items: partial.items.map(toSidebarRecentItem),
+					errors: partial.errors,
+				});
+			} : undefined);
 			return {
 				items: result.items.map(toSidebarRecentItem),
 				errors: result.errors,

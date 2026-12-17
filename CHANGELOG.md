@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.1.5
+
+- 修复 Copilot 在 VS Code 重启/扩展更新后会话卡在 `Working…` 且重载难以恢复连接的问题，并增加发送确认超时提示与自动退避重连。
+- 新增 Copilot、Codex 与 Antigravity (`agy`) 的 ask-user / elicitation 问答交互支持：在审批卡片中展示问题与选项并支持一键作答、弹窗补充及 `Esc` 取消重试。
+- 优化 `RECENT SESSIONS` 加载性能：合并 Antigravity 全量会话查询缓存、复用活跃连接，并支持各 Agent 分批渐进渲染，避免慢请求阻塞列表。
+
 ## 2.1.4
 
 - 右侧 Agent 首页支持粘贴、拖入、选择、预览及移除图片，允许只发图片；启动失败时保留草稿以便重试。

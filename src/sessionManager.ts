@@ -47,6 +47,7 @@ export interface HistoryBatchResult {
 export interface HistoryProviders {
 	listCodex(cwd: string, search: string, cursor?: string, signal?: AbortSignal): Promise<HistoryPage>;
 	listAgy(cwd: string, signal?: AbortSignal): Promise<HistoryPage>;
+	listAgyAll?(signal?: AbortSignal): Promise<HistoryPage>;
 	listCopilotAll(signal?: AbortSignal): Promise<HistoryPage>;
 }
 
@@ -173,6 +174,7 @@ type HistoryRequest = {
 export class SessionHistoryCache {
 	private readonly codexCache = new Map<string, CodexCacheState>();
 	private readonly agyCache = new Map<string, CacheEntry<HistoryEntry[]>>();
+	private agyAllCache?: CacheEntry<Map<string, HistoryEntry[]>>;
 	private copilotCache?: CacheEntry<Map<string, HistoryEntry[]>>;
 	private readonly inflight = new Map<string, HistoryRequest>();
 	private readonly agyLimiter = new ConcurrencyLimiter(AGY_CONCURRENCY_LIMIT);
@@ -206,6 +208,7 @@ export class SessionHistoryCache {
 			}
 		}
 		if (!agent || agent === 'agy') {
+			this.agyAllCache = undefined;
 			if (!cwd) this.agyCache.clear();
 			else this.agyCache.delete(cwd);
 		}
@@ -294,6 +297,10 @@ export class SessionHistoryCache {
 	}
 
 	async getAgy(cwd: string, options?: { force?: boolean; signal?: AbortSignal }): Promise<HistoryEntry[]> {
+		if (this.providers.listAgyAll) {
+			const grouped = await this.getAgyGrouped(options);
+			return grouped.get(cwd) ?? [];
+		}
 		const cached = this.agyCache.get(cwd);
 		const now = this.now();
 		if (!options?.force && cached && cached.expiresAt > now) {
@@ -307,6 +314,27 @@ export class SessionHistoryCache {
 			this.agyCache.set(cwd, { value: items, expiresAt: this.now() + this.ttlMs });
 			return items;
 		}));
+	}
+
+	async getAgyGrouped(options?: { force?: boolean; signal?: AbortSignal }): Promise<Map<string, HistoryEntry[]>> {
+		const now = this.now();
+		if (!options?.force && this.agyAllCache && this.agyAllCache.expiresAt > now) {
+			return this.agyAllCache.value;
+		}
+		return this.coalesce('agy:all', 'agy', undefined, options?.signal, async signal => {
+			const page = await this.providers.listAgyAll!(signal);
+			signal.throwIfAborted();
+			const grouped = new Map<string, HistoryEntry[]>();
+			for (const item of page.items) {
+				const itemCwd = item.cwd;
+				if (!itemCwd) continue;
+				const bucket = grouped.get(itemCwd) ?? [];
+				bucket.push({ ...item, agent: 'agy', cwd: itemCwd });
+				grouped.set(itemCwd, bucket);
+			}
+			this.agyAllCache = { value: grouped, expiresAt: this.now() + this.ttlMs };
+			return grouped;
+		});
 	}
 
 	async getCopilot(cwd: string, options?: { force?: boolean; signal?: AbortSignal }): Promise<HistoryEntry[]> {
@@ -471,6 +499,7 @@ export class SessionManager implements vscode.Disposable {
 			force?: boolean;
 			loadMoreCodex?: boolean;
 			signal?: AbortSignal;
+			onProgress?: (batch: HistoryBatchResult) => void;
 		},
 	): Promise<HistoryBatchResult> {
 		const agents = options?.agents ?? CHAT_AGENTS;
@@ -478,6 +507,15 @@ export class SessionManager implements vscode.Disposable {
 		const entries: HistoryEntry[] = [];
 		const errors: Partial<Record<ChatAgent, string>> = {};
 		let hasMore = false;
+
+		const buildResult = (): HistoryBatchResult => {
+			const activeKeys = this.activeNativeKeys(cwd);
+			let items = deduplicateAndSortHistory(entries, activeKeys, c => this.worktreeLabel(c));
+			if (search.trim()) {
+				items = items.filter(item => matchesSessionSearch(item, search));
+			}
+			return { items, hasMore, errors: { ...errors } };
+		};
 
 		await Promise.all(agents.map(async agent => {
 			try {
@@ -509,20 +547,32 @@ export class SessionManager implements vscode.Disposable {
 				const text = message(error);
 				errors[agent] = text;
 				this.log.warn(`History query failed (${agent} @ ${cwd}): ${text}`);
+			} finally {
+				if (options?.onProgress && !options.signal?.aborted) {
+					options.onProgress(buildResult());
+				}
 			}
 		}));
 
-		const activeKeys = this.activeNativeKeys(cwd);
-		let items = deduplicateAndSortHistory(entries, activeKeys, c => this.worktreeLabel(c));
-		if (search.trim()) {
-			items = items.filter(item => matchesSessionSearch(item, search));
-		}
-		return { items, hasMore, errors };
+		return buildResult();
 	}
 
-	async recentSessions(cwd: string, limit = 5, signal?: AbortSignal): Promise<{ items: SessionSummary[]; errors: Partial<Record<ChatAgent, string>> }> {
+	async recentSessions(
+		cwd: string,
+		limit = 5,
+		signal?: AbortSignal,
+		onUpdate?: (partial: { items: SessionSummary[]; errors: Partial<Record<ChatAgent, string>> }) => void,
+	): Promise<{ items: SessionSummary[]; errors: Partial<Record<ChatAgent, string>> }> {
 		const active = this.activeSessions(cwd).filter(item => item.agent !== 'terminal');
-		const history = await this.listHistory(cwd, { signal });
+		const history = await this.listHistory(cwd, {
+			signal,
+			onProgress: onUpdate ? partial => {
+				onUpdate({
+					items: [...active, ...partial.items].slice(0, limit),
+					errors: partial.errors,
+				});
+			} : undefined,
+		});
 		const merged: SessionSummary[] = [...active, ...history.items].slice(0, limit);
 		return { items: merged, errors: history.errors };
 	}

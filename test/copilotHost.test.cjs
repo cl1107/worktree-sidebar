@@ -199,3 +199,70 @@ test('Copilot reopens a historical session without creating or deleting it', asy
 	await Promise.all([running, host.dispose()]);
 	assert.equal(await server.recv(), null);
 });
+
+test('Copilot completes input requests and clears state on unexpected disconnect', async () => {
+	const { InMemoryTransport } = await import('@microsoft/agent-host-protocol/client');
+	const [transport, server] = InMemoryTransport.pair();
+	const channel = 'ahp-session:/ask';
+	const chat = 'ahp-chat:/ask';
+	const host = new CopilotHost(() => {}, assert.fail);
+	const running = host.start(transport, process.cwd(), channel);
+	const reply = (id, result) => server.send({ jsonrpc: '2.0', id, result });
+	const init = JSON.parse((await server.recv()).text);
+	reply(init.id, { protocolVersion: init.params.protocolVersions[0], snapshots: [], serverSeq: 0 });
+	for (const [resource, state] of [
+		[channel, { provider: 'copilotcli', defaultChat: chat, workingDirectories: [pathToFileURL(process.cwd()).href] }],
+		[chat, { resource: chat, turns: [], status: 0, title: 'Ask', modifiedAt: new Date().toISOString() }],
+	]) {
+		const frame = JSON.parse((await server.recv()).text);
+		reply(frame.id, { snapshot: { resource, state, fromSeq: 0 } });
+	}
+	await setImmediate();
+	assert.equal(host.connected, true);
+	let serverSeq = 0;
+	const emit = action => server.send({ jsonrpc: '2.0', method: 'action', params: { channel: chat, action, serverSeq: ++serverSeq } });
+	emit({
+		type: 'chat/turnStarted',
+		turnId: 't1',
+		startedAt: new Date().toISOString(),
+		message: { text: 'Fix service', origin: { kind: 'user' } },
+	});
+	emit({
+		type: 'chat/inputRequested',
+		request: {
+			id: 'req-1',
+			message: 'Choose recovery strategy',
+			questions: [{
+				id: 'recovery',
+				kind: 'single-select',
+				title: 'Recovery',
+				message: 'Select one option',
+				options: [{ id: 'opt-a', label: 'Use license file' }, { id: 'opt-b', label: 'Wait' }],
+			}],
+		},
+	});
+	await setImmediate();
+	const openReq = host.openInputRequest('req-1');
+	assert.equal(openReq?.id, 'req-1');
+	host.completeInput('req-1', 'accept', {
+		recovery: { state: 'submitted', value: { kind: 'selected', value: 'opt-a' } },
+	});
+	const completed = JSON.parse((await server.recv()).text);
+	assert.equal(completed.method, 'dispatchAction');
+	assert.equal(completed.params.action.type, 'chat/inputCompleted');
+	assert.equal(completed.params.action.requestId, 'req-1');
+	assert.equal(completed.params.action.response, 'accept');
+	assert.deepEqual(completed.params.action.answers, {
+		recovery: { state: 'submitted', value: { kind: 'selected', value: 'opt-a' } },
+	});
+	emit(completed.params.action);
+	await setImmediate();
+	assert.equal(host.openInputRequest('req-1'), undefined);
+
+	// Unexpected server disconnect clears state and rejects sends instead of hanging silently.
+	server.close();
+	await assert.rejects(running, /disconnected/i);
+	assert.equal(host.connected, false);
+	assert.equal(host.state, undefined);
+	assert.throws(() => host.send('After disconnect', 't2'), /not ready|disconnected/i);
+});

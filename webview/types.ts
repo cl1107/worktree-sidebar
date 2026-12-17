@@ -134,11 +134,53 @@ export type ApprovalDecision = {
 	label: string;
 };
 
+export type ApprovalFormOption = {
+	value: string;
+	label: string;
+	description?: string;
+	recommended?: boolean;
+};
+
+export type ApprovalFormField = {
+	id: string;
+	kind: 'text' | 'number' | 'integer' | 'boolean' | 'single-select' | 'multi-select';
+	title?: string;
+	description?: string;
+	required?: boolean;
+	secret?: boolean;
+	allowCustom?: boolean;
+	options?: ApprovalFormOption[];
+	min?: number;
+	max?: number;
+	defaultValue?: string | number | boolean | string[];
+};
+
+export type ApprovalForm = {
+	message?: string;
+	url?: string;
+	fields: ApprovalFormField[];
+	submitLabel?: string;
+	dismissLabel?: string;
+};
+
+export type ApprovalFormFieldAnswer = {
+	value?: string | number | boolean | string[];
+	custom?: string;
+	skipped?: boolean;
+};
+
+export type ApprovalFormSubmission = {
+	action: 'accept' | 'decline' | 'cancel' | 'openUrl';
+	answers?: Record<string, ApprovalFormFieldAnswer>;
+	customReply?: string;
+};
+
 export type ApprovalRequest = {
 	key: string;
 	title: string;
 	detail?: string;
 	decisions: ApprovalDecision[];
+	form?: ApprovalForm;
 };
 
 export type CompletionKind = 'file' | 'symbol' | 'directory' | 'skill' | 'command';
@@ -204,6 +246,10 @@ export type HostMessage =
 		submission: string;
 	}
 	| {
+		type: 'approvalReset';
+		key?: string;
+	}
+	| {
 		type: 'homeState';
 		taskResult?: 'started' | 'rejected';
 		worktrees: HomeWorktreeOption[];
@@ -246,7 +292,7 @@ export type WebviewMessage =
 	| { type: 'openTui'; cwd: string }
 	| { type: 'openFreehand'; cwd: string }
 	| { type: 'retryHomeHistory'; cwd: string; agent: ChatAgentId }
-	| { type: 'approve'; key: string; decision: string }
+	| { type: 'approve'; key: string; decision: string; submission?: ApprovalFormSubmission }
 	| { type: 'queue'; action: 'editStart' | 'editCancel' | 'edit' | 'up' | 'down' | 'remove' | 'retry'; id: string; text?: string }
 	| { type: 'removeFile'; relative: string }
 	| { type: 'dropFiles'; uris: string[] }

@@ -193,8 +193,8 @@ export function Composer(): JSX.Element {
 				</div>
 			</div>
 
-			<div id="error" role="alert" hidden={!chat.store.serverState?.error}>
-				{chat.store.serverState?.error ?? ''}
+			<div id="error" role="alert" hidden={!chat.displayError()}>
+				{chat.displayError()}
 			</div>
 
 			<QueuedList />

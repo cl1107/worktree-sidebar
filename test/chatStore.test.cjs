@@ -27,7 +27,7 @@ before(async () => {
 	client = await import('data:text/javascript;base64,' + Buffer.from(code).toString('base64'));
 });
 
-function mount(t) {
+function mount(t, options) {
 	const posted = [];
 	let saved;
 	const surface = new EventTarget();
@@ -44,7 +44,7 @@ function mount(t) {
 			delete global.window;
 			delete global.document;
 		});
-		const chat = client.createChatStore({ key: 'a', agentId: 'codex', agent: 'Codex', files: true });
+		const chat = client.createChatStore({ key: 'a', agentId: 'codex', agent: 'Codex', files: true }, options);
 		chat.mountListeners();
 		return chat;
 	});
@@ -238,3 +238,34 @@ for (const changeSession of [false, true]) {
 		assert.equal(store.canChooseAgent(), true);
 	});
 }
+
+test('unacknowledged send times out on the webview, restores draft, and surfaces an error', async t => {
+	const { state, store } = mount(t, { sendAckTimeoutMs: 25 });
+	state(false, 'copilot', 'a');
+	store.updatePromptText('重试一下');
+	client.flush();
+	store.submit(false);
+	assert.equal(store.isComposeBlocked(), true);
+	assert.ok(store.effectiveActiveTurn().startsWith('optimistic:'));
+	await new Promise(resolve => setTimeout(resolve, 60));
+	client.flush();
+	assert.equal(store.effectiveActiveTurn(), '');
+	assert.equal(store.promptText(), '重试一下');
+	assert.equal(store.isComposeBlocked(), false);
+	assert.match(store.displayError(), /extension host did not respond/i);
+	// A subsequent host update clears the client-side error.
+	state(false, 'copilot', 'a');
+	assert.equal(store.displayError(), '');
+});
+
+test('approvalReset re-enables an approval card after cancelling an input prompt', t => {
+	const { receive, state, store } = mount(t);
+	state(true, 'copilot', 'a', {
+		approvals: [{ key: 'input:req-1', title: 'Ask', detail: 'Pick one', decisions: [{ id: 'answer', label: 'Answer' }] }],
+	});
+	store.decideApproval('input:req-1', 'answer');
+	client.flush();
+	assert.equal(store.disabledApprovals()['input:req-1'], true);
+	receive({ type: 'approvalReset', key: 'input:req-1' });
+	assert.equal(store.disabledApprovals()['input:req-1'], undefined);
+});

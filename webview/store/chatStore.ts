@@ -1,6 +1,7 @@
 import { createContext, createMemo, createSignal, createStore, flush, onSettled, snapshot, useContext } from 'solid-js';
 import type {
 	AgentOption,
+	ApprovalFormSubmission,
 	ApprovalRequest,
 	BootConfig,
 	ChatAgentId,
@@ -100,7 +101,10 @@ function createFallbackVsCodeApi(): VsCodeApi {
 	};
 }
 
-export function createChatStore(boot: BootConfig) {
+export const SEND_ACK_TIMEOUT_MS = 45_000;
+
+export function createChatStore(boot: BootConfig, options?: { sendAckTimeoutMs?: number }) {
+	const sendAckTimeoutMs = options?.sendAckTimeoutMs ?? SEND_ACK_TIMEOUT_MS;
 	const vscode: VsCodeApi = typeof window.acquireVsCodeApi === 'function'
 		? window.acquireVsCodeApi()
 		: createFallbackVsCodeApi();
@@ -144,6 +148,8 @@ export function createChatStore(boot: BootConfig) {
 	const [disabledApprovals, setDisabledApprovals] = createSignal<Record<string, boolean>>({});
 	const [pendingSubmission, setPendingSubmission] = createSignal<PendingSubmission | undefined>(undefined);
 	const [danglingOptimisticEntry, setDanglingOptimisticEntry] = createSignal<{ turnId: string; entryId: string } | undefined>(undefined);
+	const [clientError, setClientError] = createSignal('');
+	const displayError = createMemo(() => store.serverState?.error || clientError());
 
 	// Shared 1Hz clock for live elapsed turn timers (only ticks while an active turn is running).
 	const [nowMs, setNowMs] = createSignal(Date.now());
@@ -165,8 +171,32 @@ export function createChatStore(boot: BootConfig) {
 	let disposed = false;
 	let receivedDraft = false;
 	let draftTimer: ReturnType<typeof setTimeout> | undefined;
+	let pendingAckTimer: ReturnType<typeof setTimeout> | undefined;
 	let lastPersistedDraft = saved?.draft ?? '';
 	let elapsedInterval: ReturnType<typeof setInterval> | undefined;
+
+	function clearPendingAckTimer(): void {
+		if (pendingAckTimer !== undefined) {
+			clearTimeout(pendingAckTimer);
+			pendingAckTimer = undefined;
+		}
+	}
+
+	function armPendingAckTimer(submissionId: string): void {
+		clearPendingAckTimer();
+		if (sendAckTimeoutMs <= 0) return;
+		pendingAckTimer = setTimeout(() => {
+			pendingAckTimer = undefined;
+			if (disposed) return;
+			const pending = pendingSubmission();
+			if (!pending || pending.id !== submissionId) return;
+			setStore((draft) => {
+				rollbackPendingSubmission(draft, pending);
+			});
+			setClientError('The extension host did not respond to your message. Reload the window or reopen this chat from History.');
+			syncElapsedTimer(Boolean(effectiveActiveTurn()));
+		}, sendAckTimeoutMs);
+	}
 
 	function postMessage(msg: WebviewMessage): void {
 		vscode.postMessage(msg);
@@ -506,6 +536,7 @@ export function createChatStore(boot: BootConfig) {
 				}
 			}
 		}
+		clearPendingAckTimer();
 		setPendingSubmission(undefined);
 		setDanglingOptimisticEntry(undefined);
 		scheduleDraftPersist(true);
@@ -579,6 +610,16 @@ export function createChatStore(boot: BootConfig) {
 			tryAutoSend();
 			return;
 		}
+		if (update.type === 'approvalReset') {
+			setDisabledApprovals((prev) => {
+				if (!update.key) return {};
+				if (!(update.key in prev)) return prev;
+				const next = { ...prev };
+				delete next[update.key];
+				return next;
+			});
+			return;
+		}
 		if (update.type === 'sendRejected') {
 			const pending = pendingSubmission();
 			if (pending && pending.id === update.submission) {
@@ -592,6 +633,7 @@ export function createChatStore(boot: BootConfig) {
 		if (update.type !== 'update') {
 			return;
 		}
+		setClientError('');
 
 		if (update.chat) {
 			const identityChanged = Boolean(chatIdentity && chatIdentity.key !== update.chat.key);
@@ -631,6 +673,7 @@ export function createChatStore(boot: BootConfig) {
 				draft.entries = {};
 				draft.activeTurn = '';
 				if (pending) {
+					clearPendingAckTimer();
 					setPendingSubmission(undefined);
 					pending = undefined;
 				}
@@ -782,6 +825,16 @@ export function createChatStore(boot: BootConfig) {
 					title: item.title,
 					detail: item.detail,
 					decisions: item.decisions.map(d => ({ ...d })),
+					form: item.form
+						? {
+							...item.form,
+							fields: item.form.fields.map(field => ({
+								...field,
+								options: field.options?.map(opt => ({ ...opt })),
+								defaultValue: Array.isArray(field.defaultValue) ? [...field.defaultValue] : field.defaultValue,
+							})),
+						}
+						: undefined,
 				}));
 				setDisabledApprovals((prev) => {
 					const filtered: Record<string, boolean> = {};
@@ -817,6 +870,7 @@ export function createChatStore(boot: BootConfig) {
 					setDanglingOptimisticEntry({ turnId: pending.optimisticTurnId, entryId: pending.optimisticEntryId });
 				}
 				saveWebviewState(pending.revised ? promptText() : '', undefined);
+				clearPendingAckTimer();
 				setPendingSubmission(undefined);
 				pending = undefined;
 			}
@@ -917,7 +971,9 @@ export function createChatStore(boot: BootConfig) {
 		};
 
 		// Immediate 0ms optimistic UI update!
+		setClientError('');
 		setPendingSubmission(nextPending);
+		armPendingAckTimer(id);
 		setPromptText('');
 		setDraftImages([]);
 		setImageError('');
@@ -1035,6 +1091,11 @@ export function createChatStore(boot: BootConfig) {
 	function decideApproval(key: string, decision: string): void {
 		setDisabledApprovals(prev => ({ ...prev, [key]: true }));
 		postMessage({ type: 'approve', key, decision });
+	}
+
+	function submitApprovalForm(key: string, submission: ApprovalFormSubmission): void {
+		setDisabledApprovals(prev => ({ ...prev, [key]: true }));
+		postMessage({ type: 'approve', key, decision: submission.action, submission });
 	}
 
 	function chooseAgent(agent: ChatAgentId): void {
@@ -1201,6 +1262,7 @@ export function createChatStore(boot: BootConfig) {
 				if (draftTimer !== undefined) {
 					clearTimeout(draftTimer);
 				}
+				clearPendingAckTimer();
 				if (elapsedInterval !== undefined) {
 					clearInterval(elapsedInterval);
 				}
@@ -1248,6 +1310,7 @@ export function createChatStore(boot: BootConfig) {
 		canSteer,
 		canAttachImages,
 		statusText,
+		displayError,
 		chatTitle,
 		disabledApprovals,
 		nowMs,
@@ -1257,6 +1320,7 @@ export function createChatStore(boot: BootConfig) {
 		removeAttachment,
 		queueAction,
 		decideApproval,
+		submitApprovalForm,
 		chooseAgent,
 		chooseModel,
 		chooseEffort,
