@@ -862,12 +862,12 @@ export function SessionHome(): JSX.Element {
 						</div>
 					</Show>
 					<div id="home-composer-hint" class="home-composer-hint">
-						Paste or drop images. File and symbol references are available in chat.
+						Paste or drop images. File and symbol references are available in chat. <button type="button" class="ghost" onClick={() => post({ type: 'manageAgents' })}>Manage Agents</button>
 					</div>
 				</form>
 
 				<Show when={error()}>
-					<div class="home-error" role="alert">{error()}</div>
+					<div class="home-error" role="alert">{error()} <button type="button" class="ghost" onClick={() => post({ type: 'manageAgents' })}>Manage Agents</button></div>
 				</Show>
 
 				<section class="home-section home-recent-section">

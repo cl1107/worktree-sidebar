@@ -1,3 +1,4 @@
+import { AgentManager } from './agentManager';
 import { connectCopilot, CopilotGui, copilotWebviewType } from './copilotGui';
 import { copilotPermissionPicker } from './copilotOptions';
 import { CopilotHomeCatalog } from './homeModelCatalog';
@@ -52,6 +53,8 @@ export async function activate(context: vscode.ExtensionContext) {
 	const chatDiffs = new ChatDiffs();
 	const media = vscode.Uri.joinPath(context.extensionUri, 'media');
 	const dock = new AgentDock(context, media);
+	const agentManager = new AgentManager(media, terminals, () => { tree.changed.fire(undefined); dock.refreshLauncher(); });
+	context.subscriptions.push(agentManager);
 	const codex: CodexGui = new CodexGui(context.extensionUri, version, log, () => tree.changed.fire(undefined),
 		location => tree.activeWorktree(location)?.location, context.globalState, drafts, chatDiffs, undefined, dock);
 	const agy: AgyGui = new AgyGui(context.extensionUri, version, log, () => tree.changed.fire(undefined), context.globalState, drafts, chatDiffs, undefined, dock);
@@ -652,6 +655,7 @@ export async function activate(context: vscode.ExtensionContext) {
 	});
 	register('configureSessionNaming', () => sessionNamer.configureInteractive(() => backfillCodexHistoryTitles()));
 	register('setSessionNamingApiKey', () => sessionNamer.setApiKeyInteractive());
+	register('manageAgents', () => agentManager.open());
 	register('searchSessions', () => sessionManager.pickSessionSearch());
 	register('filterSessions', async () => {
 		await sessions.pickFilter();
@@ -940,6 +944,7 @@ export async function activate(context: vscode.ExtensionContext) {
 			if (!node || node.location !== cwd) {
 				throw new Error('This worktree is no longer available.');
 			}
+			if (agent !== 'copilot') await agentManager.requireCli(agent);
 			await openUnifiedGui(node, {
 				agent,
 				target: 'sidebar',

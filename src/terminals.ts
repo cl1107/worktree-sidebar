@@ -41,7 +41,7 @@ export async function directExecutable(name: string): Promise<string> {
 	const candidates = path.isAbsolute(name) ? [name] : path.basename(name) === name && name !== '.' && name !== '..'
 		? [
 			...(process.env.PATH ?? '').split(path.delimiter).filter(dir => path.isAbsolute(dir)).map(dir => path.join(dir, name)),
-			...(process.platform !== 'win32' && name === 'freehand' ? [path.join(os.homedir(), '.local', 'bin', 'freehand')] : []),
+			...(process.platform !== 'win32' && ['freehand', 'agy', 'grok', 'codex', 'copilot'].includes(name) ? [path.join(os.homedir(), '.local', 'bin', name)] : []),
 		]
 		: [];
 	for (const candidate of candidates) {
