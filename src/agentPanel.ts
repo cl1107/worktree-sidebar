@@ -45,6 +45,13 @@ export type SidebarRecentItem = {
 	unread: boolean;
 };
 
+type SessionBrowserOptions = { cwd?: string; query: string; force?: boolean; loadMore?: boolean; signal: AbortSignal };
+type SidebarSessionResults = {
+	items: SidebarRecentItem[];
+	errors: Partial<Record<ChatAgent, string>>;
+	hasMore: boolean;
+};
+
 export type SidebarLauncher = {
 	restore(view: vscode.WebviewView, state: DockedSessionState): Promise<boolean>;
 	worktrees(activeFile?: string): SidebarWorktreeOption[];
@@ -59,7 +66,7 @@ export type SidebarLauncher = {
 	): Promise<{ items: SidebarRecentItem[]; errors: Partial<Record<ChatAgent, string>> }>;
 	startTask?(cwd: string, agent: ChatAgent, text: string, model?: string, effort?: string, images?: DraftImage[], initialPermission?: string): Promise<void>;
 	openRecent?(item: { id: string; state: 'active' | 'history'; agent: SessionAgent; cwd: string; nativeId?: string }): Promise<void>;
-	searchSessions?(cwd?: string): Promise<void>;
+	browseSessions?(options: SessionBrowserOptions, onUpdate: (result: SidebarSessionResults) => void): Promise<SidebarSessionResults>;
 	openTui?(cwd: string): Promise<void>;
 	openFreehand?(cwd: string): Promise<void>;
 	retryHistory?(cwd: string, agent: ChatAgent): void;
@@ -326,6 +333,11 @@ export class AgentDock implements vscode.WebviewViewProvider {
 	private modelsRequest = 0;
 	private modelsController?: AbortController;
 	private openingRecent = false;
+	private sessionBrowser?: {
+		request: number;
+		controller: AbortController;
+		items: Map<string, SidebarRecentItem>;
+	};
 	private startingTask = false;
 	private targetOverride?: 'sidebar' | 'editor';
 	private restoring = false;
@@ -386,6 +398,7 @@ export class AgentDock implements vscode.WebviewViewProvider {
 	}
 
 	detachLauncher() {
+		this.closeSessionBrowser();
 		this.startingTask = false;
 		this.homeReady = false;
 		this.homeRecentExpanded = false;
@@ -649,6 +662,62 @@ export class AgentDock implements vscode.WebviewViewProvider {
 		this.postHomeState();
 	}
 
+	private closeSessionBrowser() {
+		this.sessionBrowser?.controller.abort();
+		this.sessionBrowser = undefined;
+	}
+
+	private openSessionBrowser(msg: Record<string, unknown>) {
+		const launcher = this.launcher;
+		const request = msg.request;
+		if (!launcher || !this.homeReady || this.current || typeof request !== 'number' || !Number.isSafeInteger(request) || request < 1) return;
+		if (this.sessionBrowser && request <= this.sessionBrowser.request) return;
+		const cwd = typeof msg.cwd === 'string' && msg.cwd ? msg.cwd : undefined;
+		const query = typeof msg.query === 'string' ? msg.query.trim().slice(0, 250) : '';
+		this.closeSessionBrowser();
+		const browser = { request, controller: new AbortController(), items: new Map<string, SidebarRecentItem>() };
+		this.sessionBrowser = browser;
+		const publish = (result: SidebarSessionResults, loading: boolean, error?: string) => {
+			if (this.sessionBrowser !== browser || !this.view || this.current) return;
+			browser.items = new Map(result.items.map(item => [item.id, item]));
+			void this.view.webview.postMessage({ type: 'homeSessionResults', request, ...result, loading, error });
+		};
+		const empty: SidebarSessionResults = { items: [], errors: {}, hasMore: false };
+		if (cwd && !launcher.worktrees(this.activeFile()).some(item => item.cwd === cwd)) {
+			publish(empty, false, 'This worktree is no longer available.');
+			return;
+		}
+		if (!launcher.browseSessions) {
+			publish(empty, false, 'Session history is unavailable.');
+			return;
+		}
+		void launcher.browseSessions({
+			cwd, query, force: msg.force === true, loadMore: msg.loadMore === true, signal: browser.controller.signal,
+		}, result => publish(result, true)).then(result => publish(result, false)).catch(error =>
+			publish(empty, false, error instanceof Error ? error.message : String(error)));
+	}
+
+	private async openHomeSession(item: Parameters<NonNullable<SidebarLauncher['openRecent']>>[0]) {
+		if (this.openingRecent) return;
+		const listener = this.launcherListener;
+		this.openingRecent = true;
+		this.homeError = '';
+		let error: string | undefined;
+		try {
+			if (!this.launcher?.openRecent) throw new Error('Opening sessions is unavailable.');
+			await this.launcher.openRecent(item);
+		} catch (cause) {
+			error = cause instanceof Error ? cause.message : String(cause);
+		} finally {
+			if (listener === this.launcherListener) {
+				this.openingRecent = false;
+				if (!this.current && this.view) {
+					void this.view.webview.postMessage({ type: 'homeSessionOpened', id: item.id, error });
+				}
+			}
+		}
+	}
+
 	private async handleLauncherMessage(value: unknown) {
 		if (!value || typeof value !== 'object' || !('type' in value) || !this.launcher) return;
 		const msg = value as Record<string, unknown>;
@@ -791,39 +860,36 @@ export class AgentDock implements vscode.WebviewViewProvider {
 				}
 				return;
 			}
+
 			case 'openRecent': {
-				if (this.openingRecent) return;
 				if (
 					typeof msg.id === 'string'
 					&& typeof msg.cwd === 'string'
 					&& (msg.state === 'active' || msg.state === 'history')
 					&& (msg.agent === 'codex' || msg.agent === 'agy' || msg.agent === 'copilot' || msg.agent === 'freehand' || msg.agent === 'terminal')
 				) {
-					this.openingRecent = true;
-					this.homeError = '';
-					try {
-						await this.launcher.openRecent?.({
-							id: msg.id,
-							state: msg.state,
-							agent: msg.agent,
-							cwd: msg.cwd,
-							nativeId: typeof msg.nativeId === 'string' ? msg.nativeId : undefined,
-						});
-					} finally {
-						this.openingRecent = false;
-						if (!this.current) {
-							this.postHomeState();
-						}
-					}
+					await this.openHomeSession({
+						id: msg.id, state: msg.state, agent: msg.agent, cwd: msg.cwd,
+						nativeId: typeof msg.nativeId === 'string' ? msg.nativeId : undefined,
+					});
 				}
 				return;
 			}
-			case 'searchSessions': {
-				await this.launcher.searchSessions?.(typeof msg.cwd === 'string' ? msg.cwd : undefined);
+			case 'queryHomeSessions':
+				this.openSessionBrowser(msg);
 				return;
-			}
-			case 'viewAllSessions': {
-				await this.launcher.searchSessions?.(undefined);
+			case 'closeHomeSessions':
+				this.closeSessionBrowser();
+				return;
+			case 'openHomeSession': {
+				const browser = this.sessionBrowser;
+				const item = browser && browser.request === msg.request && typeof msg.id === 'string'
+					? browser.items.get(msg.id) : undefined;
+				if (item) {
+					await this.openHomeSession(item);
+				} else if (typeof msg.id === 'string') {
+					void this.view?.webview.postMessage({ type: 'homeSessionOpened', id: msg.id, error: 'This session is no longer in the list. Refresh and try again.' });
+				}
 				return;
 			}
 			case 'openTui': {

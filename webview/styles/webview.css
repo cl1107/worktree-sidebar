@@ -2375,12 +2375,12 @@ button.home-section-toggle[aria-expanded="true"]:not(:hover) {
 	cursor: pointer;
 }
 
-.home-recent-item:hover:not(:disabled) {
+.home-recent-item:hover:not([aria-disabled="true"]) {
 	background: var(--vscode-list-hoverBackground, var(--surface-hover));
 	color: var(--vscode-list-hoverForeground, var(--fg));
 }
 
-.home-recent-item:disabled {
+.home-recent-item[aria-disabled="true"] {
 	opacity: 0.6;
 	cursor: default;
 }
@@ -2390,7 +2390,7 @@ button.home-section-toggle[aria-expanded="true"]:not(:hover) {
 	outline-offset: -1px;
 }
 
-.home-recent-item:active:not(:disabled) {
+.home-recent-item:active:not([aria-disabled="true"]) {
 	transform: none;
 }
 
@@ -2808,4 +2808,86 @@ button.permission-confirm-button:hover:not(:disabled) {
 	.home-recent-section .home-spin {
 		animation: none !important;
 	}
+}
+
+/* Session browser stays in the Agent view so the composer and draft stay mounted. */
+.session-browser {
+	height: 100vh;
+	min-height: 0;
+	gap: 7px;
+}
+.session-browser-header {
+	display: flex;
+	align-items: center;
+	gap: 7px;
+	min-height: 27px;
+}
+.session-browser-header h2 {
+	flex: 1;
+	min-width: 0;
+	margin: 0;
+	font-size: 13px;
+	font-weight: 600;
+}
+.session-browser-back {
+	display: inline-flex;
+	align-items: center;
+	gap: 3px;
+	padding: 2px 4px;
+	white-space: nowrap;
+}
+.session-browser-search {
+	position: relative;
+	display: flex;
+	align-items: center;
+}
+.session-browser-search .icon {
+	position: absolute;
+	left: 8px;
+	pointer-events: none;
+	color: var(--muted);
+}
+.session-browser-search input,
+.session-browser-scope {
+	width: 100%;
+	min-width: 0;
+	height: 30px;
+	padding: 3px 7px;
+	border: 1px solid var(--vscode-input-border, var(--border));
+	border-radius: var(--radius-sm);
+	background: var(--vscode-input-background, var(--surface));
+	color: var(--vscode-input-foreground, var(--fg));
+}
+.session-browser-search input {
+	padding-left: 28px;
+}
+.session-browser-scope option {
+	background: var(--vscode-dropdown-background, var(--vscode-input-background, var(--surface)));
+	color: var(--vscode-dropdown-foreground, var(--fg));
+}
+.session-browser-status {
+	color: var(--muted);
+	font-size: 11px;
+}
+.session-browser-status:empty {
+	display: none;
+}
+.session-browser-results {
+	flex: 1;
+	overflow: auto;
+	min-height: 0;
+}
+.session-browser-results h3 {
+	margin: 8px 6px 3px;
+	color: var(--muted);
+	font-size: 11px;
+	font-weight: 600;
+}
+.session-browser-notice {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 6px;
+	padding: 6px;
+	color: var(--muted);
 }
