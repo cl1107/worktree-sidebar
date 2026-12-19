@@ -52,7 +52,7 @@ function escapeHtml(text: string): string {
 
 export function agentEditorHtml(
 	webview: vscode.Webview, media: vscode.Uri, branch: string, cwd: string,
-	options: { key: string; agent: string; agentId?: string; files?: boolean; model?: boolean; mode?: 'chat' | 'home' },
+	options: { key: string; agent: string; agentId?: string; files?: boolean; model?: boolean; mode?: 'chat' | 'home' | 'manager' },
 ): string {
 	const nonce = randomUUID();
 	const asset = (file: string) => webview.asWebviewUri(vscode.Uri.joinPath(media, file)).toString();
@@ -68,7 +68,7 @@ export function agentEditorHtml(
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource}; img-src data: blob:; script-src 'nonce-${nonce}'">
 <link rel="stylesheet" href="${asset('webview.css')}">
-<title>${mode === 'home' ? 'Agent' : `${agentName} · ${branchName}`}</title>
+<title>${mode === 'manager' ? 'Agent Manager' : mode === 'home' ? 'Agent' : `${agentName} · ${branchName}`}</title>
 </head>
 <body${options.files ? ' data-files="enabled"' : ''} data-mode="${mode}">
 <div id="app" data-mode="${mode}" data-key="${escapeHtml(options.key)}" data-agent="${agentName}" data-agent-id="${agentId}" data-branch="${branchName}" data-cwd="${cwdAttr}" data-files="${options.files ? 'enabled' : 'disabled'}" data-model="${options.model === false ? 'disabled' : 'enabled'}"></div>

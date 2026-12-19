@@ -3078,3 +3078,25 @@ button.permission-confirm-button:hover:not(:disabled) {
 	padding: 6px;
 	color: var(--muted);
 }
+
+/* Agent Manager: native theme tokens, no fixed-width editor layout. */
+.agent-manager { max-width: 940px; margin: 0 auto; padding: 28px 24px; box-sizing: border-box; }
+body[data-mode="manager"], body[data-mode="manager"] #app { overflow: auto; height: auto; min-height: 100vh; }
+.agent-manager-header, .agent-manager-row { display: flex; justify-content: space-between; gap: 16px; align-items: flex-start; flex-wrap: wrap; }
+.agent-manager h1 { font-size: 24px; font-weight: 600; margin: 0 0 6px; }
+.agent-manager h2 { font-size: 15px; font-weight: 600; margin: 0 0 4px; }
+.agent-manager p { margin: 6px 0; line-height: 1.5; }
+.agent-manager-summary { padding-top: 12px; font-weight: 600; }
+.agent-manager-muted { color: var(--vscode-descriptionForeground); font-size: 12px; overflow-wrap: anywhere; }
+.agent-manager-list { margin-top: 18px; border-top: 1px solid var(--vscode-widget-border, var(--vscode-panel-border)); }
+.agent-manager-row { padding: 16px 0; border-bottom: 1px solid var(--vscode-widget-border, var(--vscode-panel-border)); }
+.agent-manager-row-main { flex: 1 1 280px; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.agent-manager-path { font-size: 11px; overflow-wrap: anywhere; white-space: normal; color: var(--vscode-descriptionForeground); }
+.agent-manager-state { font-size: 12px; }
+.agent-manager-state.installed, .agent-manager-state.connected { color: var(--vscode-testing-iconPassed, var(--vscode-foreground)); }
+.agent-manager-state.missing, .agent-manager-state.unavailable { color: var(--vscode-editorWarning-foreground); }
+.agent-manager-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.agent-manager button { padding: 5px 10px; border-radius: 4px; cursor: pointer; }
+.agent-manager button:disabled { opacity: .55; cursor: default; }
+.agent-manager-confirm, .agent-manager-notice { margin-top: 16px; padding: 12px; border: 1px solid var(--vscode-panel-border); border-radius: 6px; }
+.agent-manager-confirm pre { padding: 10px; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--vscode-textCodeBlock-background); }

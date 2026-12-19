@@ -1,4 +1,5 @@
 import { render } from '@solidjs/web';
+import { AgentManager } from './components/AgentManager';
 import { App } from './App';
 import { SessionHome } from './components/SessionHome';
 import { createChatStore } from './store/chatStore';
@@ -31,7 +32,9 @@ function readBootConfig(root: HTMLElement): BootConfig {
 const root = document.getElementById('app');
 if (root) {
 	const boot = readBootConfig(root);
-	if (boot.mode === 'home') {
+	if (root.dataset.mode === 'manager') {
+		render(() => <AgentManager />, root);
+	} else if (boot.mode === 'home') {
 		render(() => <SessionHome />, root);
 	} else {
 		render(() => {

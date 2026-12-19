@@ -30,7 +30,8 @@ code --install-extension cl1107.worktree-sidebar
 
 - macOS，VS Code `1.95` 或更高版本
 - 支持 `git worktree list --porcelain -z` 的系统 Git
-- 按需安装并登录你要使用的 AI CLI（如 `codex`、`freehand`、`agy`、`copilot`、`grok`）
+- AI CLI 不随扩展打包。按需安装并登录 `codex`、`freehand`、`agy`、`grok`；Copilot TUI 需要独立 `copilot` CLI，默认 Copilot GUI 只需要 VS Code 的 Agent Host 和 Copilot 登录。
+- 在 Sessions 标题栏点击 **Manage Agents**（或命令面板运行 `Worktrees: Manage Agents`）打开独立管理页，检查运行时路径和版本、按需安装、更新或登录。安装命令先在页面预览确认，然后在可见的终端执行；完成后关闭终端或手动 Refresh。macOS/Linux 提供安装引导，其他平台请使用各 Agent 官方文档。找不到 CLI 时可通过 Set CLI Path 打开预设配置，必要时重新加载 VS Code。
 
 ## 快速开始
 

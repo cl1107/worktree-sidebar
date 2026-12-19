@@ -421,6 +421,12 @@
 				"command": "worktreeSidebar.setSessionNamingApiKey",
 				"title": "Set Session Naming API Key",
 				"category": "Worktrees"
+			},
+			{
+				"command": "worktreeSidebar.manageAgents",
+				"title": "Manage Agents",
+				"category": "Worktrees",
+				"icon": "$(hubot)"
 			}
 		],
 		"menus": {
@@ -480,6 +486,11 @@
 					"command": "worktreeSidebar.filterSessions",
 					"when": "view == worktreeSidebar.sessions",
 					"group": "navigation@3"
+				},
+				{
+					"command": "worktreeSidebar.manageAgents",
+					"when": "view == worktreeSidebar.sessions",
+					"group": "navigation@4"
 				},
 				{
 					"command": "worktreeSidebar.refreshSessions",

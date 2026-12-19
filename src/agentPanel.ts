@@ -735,6 +735,10 @@ export class AgentDock implements vscode.WebviewViewProvider {
 				}
 				return;
 			}
+			case 'manageAgents': {
+				await vscode.commands.executeCommand('worktreeSidebar.manageAgents');
+				return;
+			}
 			case 'selectWorktree': {
 				const cwd = msg.cwd;
 				if (typeof cwd === 'string' && this.launcher.worktrees(this.activeFile()).some(worktree => worktree.cwd === cwd)) {

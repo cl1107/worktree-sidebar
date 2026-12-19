@@ -282,6 +282,7 @@ export type HostMessage =
 
 export type WebviewMessage =
 	| { type: 'ready' }
+	| { type: 'manageAgents' }
 	| { type: 'draft'; text: string }
 	| { type: 'draftImages'; images: DraftImage[] }
 	| { type: 'send'; text: string; submission: string; steer: boolean; images: DraftImage[] }
