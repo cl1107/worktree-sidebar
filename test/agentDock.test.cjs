@@ -608,3 +608,63 @@ test('AgentDock browses sessions inside the WebView, rejects stale selections an
 	await new Promise(resolve => setImmediate(resolve));
 	assert.equal(states().at(-1).request, 3);
 });
+
+test('sidebar switches keep live panels isolated without creating or revealing an editor', async () => {
+	const context = createContext();
+	const dock = new AgentDock(context);
+	const view = createFakeView();
+	const start = createdPanels.length;
+	const opened = [];
+	const item = { id: 'a', cwd: '/a', title: 'Review', state: 'active', agent: 'codex' };
+	dock.setLauncher({
+		restore: async () => false,
+		worktrees: () => ['/a', '/b'].map(cwd => ({ label: 'main', cwd })),
+		agents: () => [{ id: 'codex', label: 'Codex' }],
+		browseSessions: async () => ({ items: [item], errors: {}, hasMore: false }),
+		openRecent: async row => { opened.push(row); await dock.show(first); },
+	});
+	dock.resolveWebviewView(view);
+	const create = cwd => new AgentPanel(cwd, 'worktreeSidebar.agentGui', cwd, {}, undefined, dock);
+	const send = (panel, type, data) => view.webview.emit({ sidebarId: panel.sidebarId, type, ...data });
+	let first, second;
+	await dock.open(() => { first = create('/a'); }, 'sidebar');
+	const original = first.sidebarId;
+	const received = [];
+	first.onMessage(msg => received.push(msg));
+	send(first, 'ready');
+	send(first, 'draft', { text: 'draft A' });
+	first.updateSession('Review', true, { agentId: 'codex' });
+	send(first, 'newChat');
+	assert.equal(dock.current, undefined);
+	assert.equal(first.working, true);
+	assert.equal(first.visible, false);
+	view.webview.emit({ type: 'ready' });
+	await dock.history();
+	assert.equal(view.webview.posted.at(-1).type, 'showHistory');
+	await dock.open(() => { second = create('/b'); }, 'sidebar');
+	const other = [];
+	second.onMessage(msg => other.push(msg));
+	send(second, 'ready');
+	view.webview.emit({ sidebarId: original, type: 'send', text: 'stale' });
+	first.updateSession('Finished A', false);
+	assert.equal(first.unread, true);
+	assert.equal(view.title, '/b');
+	assert.equal(await first.webview.postMessage({ type: 'update', draft: 'wrong' }), false);
+	assert.deepEqual(other.map(msg => msg.type), ['ready']);
+	send(second, 'history');
+	assert.equal(view.webview.posted.at(-1).cwd, '/b');
+	send(second, 'queryHomeSessions', { request: 1, query: '' });
+	await new Promise(resolve => setImmediate(resolve));
+	send(second, 'openHomeSession', { request: 1, id: 'a' });
+	await new Promise(resolve => setImmediate(resolve));
+	assert.deepEqual(opened, [item]);
+	assert.equal(dock.current, first);
+	assert.notEqual(first.sidebarId, original);
+	assert.equal(received.at(-1).text, 'draft A');
+	assert.equal(first.unread, false);
+	assert.equal(createdPanels.length, start);
+	first.move();
+	assert.equal(createdPanels.length, start + 1);
+	assert.equal(dock.current, undefined);
+	assert.equal(dock.allSessions().length, 2);
+});

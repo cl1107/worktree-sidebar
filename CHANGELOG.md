@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.1.6
+
+- 右侧面板新建或切换会话时，原会话和运行中的任务留在后台。可从 History 切回，也可手动移到编辑器。
+- 右栏标题和聊天中的 History 在当前 WebView 内打开，支持搜索、按 Worktree 筛选和键盘操作。
+- 将分支与 Worktree 选择器放入输入区，支持按分支名或路径搜索，按目录保留首页草稿。
+- 新增 Agent Manager，可检查和配置本地 Agent 运行环境。
+
 ## 2.1.5
 
 - 右侧面板的 View all sessions 和会话搜索改为 WebView 内的会话页，支持按 worktree 筛选、键盘打开及加载更早的历史；返回首页时保留草稿和附件。

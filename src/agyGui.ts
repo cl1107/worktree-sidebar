@@ -156,7 +156,8 @@ export class AgyGui implements vscode.Disposable {
 			this.drafts.savePanelPermission('agy', chat, full ? { action: 'full' } : { action: 'option', value: mode });
 		}
 		panel.updateSession(undefined, false, { agentId: 'agy', nativeId: sessionId, isBlank: !sessionId });
-		panel.webview.html = agentEditorHtml(panel.webview, this.media, branch, cwd, { key: chat.key, agent: 'Antigravity', model: true });
+		panel.render = () => agentEditorHtml(panel.webview, this.media, branch, cwd, { sidebarId: panel.sidebarId, key: chat.key, agent: 'Antigravity', model: true });
+		panel.webview.html = panel.render();
 		panel.stateChanged();
 		this.onChange();
 	}

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import * as path from 'node:path';
 import { realpath } from 'node:fs/promises';
 import * as vscode from 'vscode';
@@ -97,7 +98,10 @@ export type AgentPanelMeta = {
 };
 
 export class AgentPanel {
-	private surface: Surface;
+	private surface?: Surface;
+	private snapshot?: Pick<vscode.Webview, 'html' | 'options' | 'postMessage' | 'cspSource' | 'asWebviewUri'>;
+	readonly id = randomUUID();
+	sidebarId?: string;
 	private listeners: vscode.Disposable[] = [];
 	private closed = false;
 	private receive?: (value: unknown) => void;
@@ -146,10 +150,8 @@ export class AgentPanel {
 		this.isBlank = nextBlank;
 		this.agentId = nextAgent;
 		this.modelLabel = nextModel;
-		if (!this.inSidebar) {
+		if (this.surface && (!this.inSidebar || name)) {
 			this.surface.title = name || this.title;
-		} else if (name) {
-			this.surface.title = name;
 		}
 		this.dock?.sessionChanged.fire();
 	}
@@ -157,7 +159,7 @@ export class AgentPanel {
 	setPresentation(title: string, icon?: vscode.WebviewPanel['iconPath']) {
 		if (this.closed) return;
 		this.title = title;
-		this.surface.title = this.chatName || title;
+		if (this.surface) this.surface.title = this.chatName || title;
 		// A provider without a panel icon must not inherit the previous provider's badge.
 		this.iconPath = icon;
 		this.dock?.sessionChanged.fire();
@@ -176,6 +178,7 @@ export class AgentPanel {
 		private readonly options: Options, restored?: Surface,
 		private readonly dock?: AgentDock,
 	) {
+		restored ??= dock?.takeSidebar();
 		this.surface = restored ?? this.editor();
 		if (restored) {
 			if (!('onDidChangeViewState' in restored)) restored.title = this.title;
@@ -191,16 +194,17 @@ export class AgentPanel {
 		return panel;
 	}
 
-	get webview() { return this.surface.webview; }
+	get webview() { return this.surface?.webview ?? this.snapshot!; }
 	get isReady() { return this.ready; }
-	get visible() { return this.surface.visible; }
-	get active() { return 'active' in this.surface ? this.surface.active : this.visible; }
-	get inSidebar() { return !('onDidChangeViewState' in this.surface); }
-	get label() { return this.surface.title ?? this.title; }
-	get viewColumn() { return 'viewColumn' in this.surface ? this.surface.viewColumn : undefined; }
+	get visible() { return this.surface ? this.surface.visible : false; }
+	get active() { return this.surface && 'active' in this.surface ? this.surface.active : this.visible; }
+	get inSidebar() { return !!this.surface && !('onDidChangeViewState' in this.surface); }
+	get inBackground() { return !this.surface; }
+	get label() { return this.surface?.title ?? this.title; }
+	get viewColumn() { return this.surface && 'viewColumn' in this.surface ? this.surface.viewColumn : undefined; }
 	set iconPath(icon: vscode.WebviewPanel['iconPath']) {
 		this.icon = icon;
-		if ('iconPath' in this.surface) this.surface.iconPath = icon;
+		if (this.surface && 'iconPath' in this.surface) this.surface.iconPath = icon;
 	}
 
 	onDidDispose(handler: () => void) { this.disposed = handler; }
@@ -208,7 +212,8 @@ export class AgentPanel {
 	onMessage(handler: (value: unknown) => void) { this.receive = handler; }
 
 	private bind() {
-		const surface = this.surface;
+		const surface = this.surface!;
+		this.sidebarId = this.inSidebar && this.type !== 'worktreeSidebar.freehandGui' ? randomUUID() : undefined;
 		const change = () => {
 			if (this.active) this.lastFocus = performance.now();
 			if (this.active && this.unread) {
@@ -221,8 +226,13 @@ export class AgentPanel {
 			surface.onDidDispose(() => this.close()),
 			'onDidChangeViewState' in surface ? surface.onDidChangeViewState(change) : surface.onDidChangeVisibility(change),
 			surface.webview.onDidReceiveMessage((value: unknown) => {
+				if (this.sidebarId && this.dock) {
+					if (!value || typeof value !== 'object' || !('sidebarId' in value) || value.sidebarId !== this.sidebarId) return;
+					if (this.dock.handleChatNavigation(this, value as Record<string, unknown>)) return;
+				}
 				if (value && typeof value === 'object' && 'type' in value && value.type === 'ready') {
 					this.ready = true;
+					this.dock?.chatReady(this);
 					this.receive?.(value);
 					for (const text of this.pendingReferences.splice(0)) this.addReference(text);
 					return;
@@ -238,23 +248,39 @@ export class AgentPanel {
 		else void this.webview.postMessage({ type: 'addReference', text });
 	}
 
-	move(view?: vscode.WebviewView, keepEmptyRender = true) {
-		if (this.closed || view === this.surface) return;
+	// Keep the driver alive without retaining a writable reference to the shared view.
+	background() {
+		if (!this.inSidebar) return;
+		const { options, html } = this.webview;
+		this.unbind();
+		this.snapshot = {
+			options, html, postMessage: async () => false,
+			cspSource: '', asWebviewUri: () => { throw new Error('No active WebView'); },
+		};
+		this.surface = undefined;
+		this.ready = false;
+		this.sidebarId = undefined;
+		this.changed?.();
+	}
+
+	move(view?: vscode.WebviewView) {
+		if (this.closed || (view && view === this.surface)) return;
 		const previous = this.surface;
+		const previousWebview = this.webview;
 		const next = view ?? this.editor();
-		if (view) {
-			this.dock?.detachLauncher();
-		}
+		if (view || this.inSidebar) this.dock?.detachLauncher();
 		next.title = this.chatName || this.title;
-		next.webview.options = previous.webview.options;
+		next.webview.options = previousWebview.options;
 		this.unbind();
 		this.surface = next;
+		this.snapshot = undefined;
 		this.ready = false;
+		this.unread = false;
 		this.bind();
-		next.webview.html = this.render?.() ?? previous.webview.html;
-		if ('onDidChangeViewState' in previous) {
+		next.webview.html = this.render?.() ?? previousWebview.html;
+		if (previous && 'onDidChangeViewState' in previous) {
 			previous.dispose();
-		} else if (keepEmptyRender) {
+		} else if (previous) {
 			this.dock?.clearDocked(true);
 		}
 		if (view) {
@@ -267,8 +293,10 @@ export class AgentPanel {
 	}
 
 	reveal() {
+		if (this.closed) return;
 		this.lastFocus = performance.now();
-		if ('onDidChangeViewState' in this.surface) this.surface.reveal();
+		if (!this.surface) void this.dock?.show(this);
+		else if ('onDidChangeViewState' in this.surface) this.surface.reveal();
 		else this.surface.show(false);
 	}
 
@@ -287,7 +315,7 @@ export class AgentPanel {
 	dispose(userInitiated = false) {
 		const wasInSidebar = this.inSidebar;
 		this.close();
-		if ('onDidChangeViewState' in this.surface) {
+		if (this.surface && 'onDidChangeViewState' in this.surface) {
 			this.surface.dispose();
 		} else if (wasInSidebar && userInitiated) {
 			this.dock?.clearDocked(true);
@@ -309,7 +337,8 @@ export class AgentDock implements vscode.WebviewViewProvider {
 	private view?: vscode.WebviewView;
 	private readonly resolved = new vscode.EventEmitter<void>();
 	private readonly panels = new Set<AgentPanel>();
-	private opening?: Promise<void>;
+	private nextView?: vscode.WebviewView;
+	private pendingHistory?: { cwd?: string };
 	private lastEditor = vscode.window.activeTextEditor;
 	private launcher?: SidebarLauncher;
 	private launcherListener?: vscode.Disposable;
@@ -339,8 +368,9 @@ export class AgentDock implements vscode.WebviewViewProvider {
 		items: Map<string, SidebarRecentItem>;
 	};
 	private startingTask = false;
-	private targetOverride?: 'sidebar' | 'editor';
-	private restoring = false;
+	private creating = false;
+	private restoring?: Promise<boolean>;
+	private returnToFreehand?: AgentPanel;
 
 	constructor(private readonly context: vscode.ExtensionContext, private readonly media?: vscode.Uri) {
 		context.subscriptions.push(
@@ -398,6 +428,7 @@ export class AgentDock implements vscode.WebviewViewProvider {
 	}
 
 	detachLauncher() {
+		this.returnToFreehand = undefined;
 		this.closeSessionBrowser();
 		this.startingTask = false;
 		this.homeReady = false;
@@ -437,13 +468,13 @@ export class AgentDock implements vscode.WebviewViewProvider {
 		if (!this.view || this.current || this.restoring) return;
 		const saved = readDockedSessionState(this.context.workspaceState.get(dockedSessionKey));
 		if (saved && this.launcher) {
-			this.restoring = true;
 			const view = this.view;
 			this.detachLauncher();
 			view.title = 'Agent';
 			view.webview.html = restoringHtml();
 			try {
-				const ok = await this.launcher.restore(view, saved);
+				this.restoring = this.launcher.restore(view, saved);
+				const ok = await this.restoring;
 				if (!ok && !this.current && this.view === view) {
 					await this.context.workspaceState.update(dockedSessionKey, undefined);
 					this.clear();
@@ -454,7 +485,7 @@ export class AgentDock implements vscode.WebviewViewProvider {
 					this.clear();
 				}
 			} finally {
-				this.restoring = false;
+				this.restoring = undefined;
 				this.syncContext();
 			}
 			return;
@@ -467,15 +498,17 @@ export class AgentDock implements vscode.WebviewViewProvider {
 		this.detachLauncher();
 		this.view.title = 'Agent';
 		this.view.webview.options = this.homeWebviewOptions();
+		const sidebarId = this.media ? randomUUID() : undefined;
 		this.launcherListener = this.view.webview.onDidReceiveMessage(value => {
+			if (sidebarId && value?.sidebarId !== sidebarId) return;
 			void this.handleLauncherMessage(value).catch(error => {
 				this.homeError = error instanceof Error ? error.message : String(error);
 				this.postHomeState();
 			});
 		});
 		this.view.webview.html = this.media
-			? agentEditorHtml(this.view.webview, this.media, '', '', {
-				key: 'home', agent: 'Agent', agentId: this.homeSelectedAgent, mode: 'home',
+			? agentEditorHtml(this.view.webview, this.media, '', this.homeSelectedCwd, {
+				key: 'home', sidebarId, agent: 'Agent', agentId: this.homeSelectedAgent, mode: 'home',
 			})
 			: fallbackHomeHtml();
 		this.syncContext();
@@ -670,7 +703,7 @@ export class AgentDock implements vscode.WebviewViewProvider {
 	private openSessionBrowser(msg: Record<string, unknown>) {
 		const launcher = this.launcher;
 		const request = msg.request;
-		if (!launcher || !this.homeReady || this.current || typeof request !== 'number' || !Number.isSafeInteger(request) || request < 1) return;
+		if (!launcher || !(this.homeReady || this.current?.isReady) || typeof request !== 'number' || !Number.isSafeInteger(request) || request < 1) return;
 		if (this.sessionBrowser && request <= this.sessionBrowser.request) return;
 		const cwd = typeof msg.cwd === 'string' && msg.cwd ? msg.cwd : undefined;
 		const query = typeof msg.query === 'string' ? msg.query.trim().slice(0, 250) : '';
@@ -678,7 +711,7 @@ export class AgentDock implements vscode.WebviewViewProvider {
 		const browser = { request, controller: new AbortController(), items: new Map<string, SidebarRecentItem>() };
 		this.sessionBrowser = browser;
 		const publish = (result: SidebarSessionResults, loading: boolean, error?: string) => {
-			if (this.sessionBrowser !== browser || !this.view || this.current) return;
+			if (this.sessionBrowser !== browser || !this.view) return;
 			browser.items = new Map(result.items.map(item => [item.id, item]));
 			void this.view.webview.postMessage({ type: 'homeSessionResults', request, ...result, loading, error });
 		};
@@ -700,6 +733,7 @@ export class AgentDock implements vscode.WebviewViewProvider {
 	private async openHomeSession(item: Parameters<NonNullable<SidebarLauncher['openRecent']>>[0]) {
 		if (this.openingRecent) return;
 		const listener = this.launcherListener;
+		const source = this.current;
 		this.openingRecent = true;
 		this.homeError = '';
 		let error: string | undefined;
@@ -709,10 +743,10 @@ export class AgentDock implements vscode.WebviewViewProvider {
 		} catch (cause) {
 			error = cause instanceof Error ? cause.message : String(cause);
 		} finally {
-			if (listener === this.launcherListener) {
+			if (listener === this.launcherListener && source === this.current) {
 				this.openingRecent = false;
-				if (!this.current && this.view) {
-					void this.view.webview.postMessage({ type: 'homeSessionOpened', id: item.id, error });
+				if (this.view) {
+					void this.view.webview.postMessage({ type: 'homeSessionOpened', id: item.id, error, current: !!source && item.agent !== 'terminal' });
 				}
 			}
 		}
@@ -727,6 +761,7 @@ export class AgentDock implements vscode.WebviewViewProvider {
 				this.homeError = '';
 				const { worktrees, cwd } = this.resolveSelectedWorktree();
 				this.postHomeState(worktrees);
+				if (this.pendingHistory) this.showHistory(this.pendingHistory.cwd);
 				if (cwd) {
 					if (this.homeRecentExpanded) {
 						this.loadHomeRecent(cwd);
@@ -884,6 +919,7 @@ export class AgentDock implements vscode.WebviewViewProvider {
 				return;
 			case 'closeHomeSessions':
 				this.closeSessionBrowser();
+				if (this.returnToFreehand) await this.show(this.returnToFreehand);
 				return;
 			case 'openHomeSession': {
 				const browser = this.sessionBrowser;
@@ -921,7 +957,13 @@ export class AgentDock implements vscode.WebviewViewProvider {
 	}
 
 	refreshLauncher() {
-		if (!this.view || this.current || !this.launcher || !this.homeReady) return;
+		if (!this.view || !this.launcher) return;
+		const panel = this.current;
+		if (panel?.isReady && panel.sidebarId) {
+			this.chatReady(panel);
+			return;
+		}
+		if (panel || !this.homeReady) return;
 		const { worktrees, cwd, changed } = this.resolveSelectedWorktree();
 		if (changed) {
 			this.homeRecent = [];
@@ -949,29 +991,110 @@ export class AgentDock implements vscode.WebviewViewProvider {
 			this.persist(panel);
 			return;
 		}
-		const wantsSidebar = this.targetOverride
-			? this.targetOverride === 'sidebar'
-			: vscode.workspace.getConfiguration('worktreeSidebar').get('guiLocation') === 'sidebar';
-		if (!restored && wantsSidebar) {
-			this.opening = this.show(panel).catch(error => {
-				void vscode.window.showErrorMessage(String(error));
-			});
+		if (!restored && !this.creating && this.defaultSidebar()) {
+			void this.show(panel).catch(error => vscode.window.showErrorMessage(String(error)));
 		}
 	}
 
+	private defaultSidebar() {
+		return vscode.workspace.getConfiguration('worktreeSidebar').get('guiLocation') === 'sidebar';
+	}
+
+	takeSidebar() {
+		const view = this.nextView;
+		this.nextView = undefined;
+		if (view) this.current?.background();
+		return view;
+	}
+
 	async open(create: () => void, target?: 'sidebar' | 'editor') {
-		const previous = this.targetOverride;
-		this.targetOverride = target;
+		const sidebar = target ? target === 'sidebar' : this.defaultSidebar();
+		if (sidebar && !this.view?.visible) await this.ensureView();
+		if (sidebar && this.restoring) await this.restoring.catch(() => false);
+		const previous = this.current;
+		this.nextView = sidebar ? this.view : undefined;
+		this.creating = true;
 		try {
 			create();
+		} catch (error) {
+			if (sidebar && !this.current) {
+				if (previous && this.view) previous.move(this.view);
+				else this.clear();
+			}
+			throw error;
 		} finally {
-			this.targetOverride = previous;
+			this.nextView = undefined;
+			this.creating = false;
 		}
-		await this.opening;
+	}
+
+	async newChat(cwd?: string) {
+		if (!this.view?.visible) await this.ensureView();
+		if (this.restoring) await this.restoring.catch(() => false);
+		const panel = this.current;
+		if (panel) {
+			this.homeSelectedCwd = cwd ?? panel.cwd;
+			if (panel.agentId && panel.agentId !== 'freehand') this.homeSelectedAgent = panel.agentId;
+			panel.background();
+			this.clearDocked(true);
+			this.sessionChanged.fire();
+		} else {
+			void this.view?.webview.postMessage({ type: 'focusHome' });
+		}
+	}
+
+	async history(cwd?: string) {
+		if (!this.view?.visible) await this.ensureView();
+		if (this.restoring) await this.restoring.catch(() => false);
+		if (this.current?.agentId === 'freehand') {
+			const freehand = this.current;
+			cwd ??= freehand.cwd;
+			await this.newChat();
+			this.returnToFreehand = freehand;
+		}
+		this.showHistory(cwd);
+	}
+
+	private showHistory(cwd?: string) {
+		const panel = this.current;
+		this.pendingHistory = panel?.isReady || this.homeReady ? undefined : { cwd };
+		if (this.pendingHistory) return;
+		void this.view?.webview.postMessage({
+			type: 'showHistory', cwd: cwd ?? panel?.cwd, worktrees: this.launcher?.worktrees(this.activeFile()) ?? [],
+		});
+	}
+
+	chatReady(panel: AgentPanel) {
+		if (!panel.sidebarId) return;
+		void panel.webview.postMessage({ type: 'sidebarContext', worktrees: this.launcher?.worktrees(this.activeFile()) ?? [] });
+		if (this.pendingHistory) this.showHistory(this.pendingHistory.cwd);
+	}
+
+	handleChatNavigation(panel: AgentPanel, msg: Record<string, unknown>): boolean {
+		switch (msg.type) {
+			case 'history':
+				this.showHistory();
+				return true;
+			case 'newChat':
+				void this.newChat();
+				return true;
+			case 'selectWorktree':
+				if (typeof msg.cwd === 'string' && msg.cwd !== panel.cwd && this.launcher?.worktrees().some(item => item.cwd === msg.cwd)) {
+					void this.newChat(msg.cwd);
+				}
+				return true;
+			case 'queryHomeSessions':
+			case 'closeHomeSessions':
+			case 'openHomeSession':
+				void this.handleLauncherMessage(msg);
+				return true;
+			default: return false;
+		}
 	}
 
 	remove(panel: AgentPanel) {
 		this.panels.delete(panel);
+		if (panel === this.returnToFreehand) this.returnToFreehand = undefined;
 		this.syncContext();
 		this.refreshLauncher();
 	}
@@ -988,7 +1111,7 @@ export class AgentDock implements vscode.WebviewViewProvider {
 	}
 
 	private resolveContext(resource?: unknown, context?: unknown): { panel?: AgentPanel; candidates?: AgentPanel[] } {
-		const editors = [...this.panels].filter(item => !item.inSidebar);
+		const editors = [...this.panels].filter(item => !item.inSidebar && !item.inBackground);
 		const editorIndex = readEditorIndex(context);
 		if (editorIndex === undefined) return {};
 		const resourceName = resource instanceof vscode.Uri && resource.scheme === 'webview-panel'
@@ -1018,7 +1141,7 @@ export class AgentDock implements vscode.WebviewViewProvider {
 	}
 
 	async show(panel?: AgentPanel, candidates?: AgentPanel[]) {
-		const editors = candidates ?? [...this.panels].filter(item => !item.inSidebar);
+		const editors = candidates ?? [...this.panels].filter(item => !item.inSidebar && !item.inBackground);
 		if (!candidates) {
 			panel ??= editors.find(item => item.active);
 		}
@@ -1036,6 +1159,14 @@ export class AgentDock implements vscode.WebviewViewProvider {
 			panel.reveal();
 			return;
 		}
+		if (!this.view?.visible) await this.ensureView();
+		if (this.restoring) await this.restoring.catch(() => false);
+		if (!this.view || !this.panels.has(panel) || panel.inSidebar) return;
+		this.current?.background();
+		panel.move(this.view);
+	}
+
+	private async ensureView() {
 		await vscode.commands.executeCommand(viewId + '.focus');
 		if (!this.view) {
 			await new Promise<void>((resolve, reject) => {
@@ -1050,10 +1181,6 @@ export class AgentDock implements vscode.WebviewViewProvider {
 				}, 5000);
 			});
 		}
-		if (!this.view) return;
-		if (!this.panels.has(panel) || panel.inSidebar) return;
-		this.current?.move(undefined, false);
-		panel.move(this.view);
 	}
 
 	async reference(selection: boolean, worktreeForFile: (file: string) => string | undefined) {

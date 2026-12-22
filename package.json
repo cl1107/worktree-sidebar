@@ -2,7 +2,7 @@
 	"name": "worktree-sidebar",
 	"displayName": "Worktrees",
 	"description": "Browse and manage local Git worktrees in one VS Code window.",
-	"version": "2.1.5",
+	"version": "2.1.6",
 	"publisher": "cl1107",
 	"icon": "assets/icons/extension-icon.png",
 	"license": "MIT",
@@ -133,13 +133,19 @@
 				"command": "worktreeSidebar.agent",
 				"title": "Open Agent Session",
 				"category": "Worktrees",
-				"icon": "$(hubot)"
+				"icon": {
+					"light": "assets/icons/light/agent.svg",
+					"dark": "assets/icons/dark/agent.svg"
+				}
 			},
 			{
 				"command": "worktreeSidebar.tui",
 				"title": "Start Agent TUI",
 				"category": "Worktrees",
-				"icon": "$(console)"
+				"icon": {
+					"light": "assets/icons/light/tui.svg",
+					"dark": "assets/icons/dark/tui.svg"
+				}
 			},
 			{
 				"command": "worktreeSidebar.searchSessions",
@@ -523,8 +529,8 @@
 					"group": "diagnostics"
 				},
 				{
-					"command": "worktreeSidebar.searchSessions",
-					"when": "view == worktreeSidebar.agentView && !worktreeSidebar.hasDockedAgent",
+					"command": "worktreeSidebar.resumeSidebarHistory",
+					"when": "view == worktreeSidebar.agentView",
 					"group": "navigation@1"
 				},
 				{

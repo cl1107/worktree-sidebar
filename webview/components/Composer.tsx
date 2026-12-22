@@ -1,3 +1,4 @@
+import { WorktreePicker } from './WorktreePicker';
 import { createEffect, createMemo, For, onSettled, Show } from 'solid-js';
 import type { JSX } from '@solidjs/web';
 import {
@@ -293,6 +294,10 @@ export function Composer(): JSX.Element {
 				/>
 
 				<div id="actions">
+					<Show when={chat.boot.sidebarId}>
+						<WorktreePicker worktrees={chat.worktrees()} cwd={chat.boot.cwd} newChat
+							onSelect={cwd => chat.postMessage({ type: 'selectWorktree', cwd })} />
+					</Show>
 					<div class="composer-tools">
 						<button
 							id="chat-image-add"

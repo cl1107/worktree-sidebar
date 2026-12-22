@@ -19,6 +19,7 @@ function readBootConfig(root: HTMLElement): BootConfig {
 	const agent = root.dataset.agent || 'Agent';
 	return {
 		mode: root.dataset.mode === 'home' ? 'home' : 'chat',
+		sidebarId: root.dataset.sidebarId,
 		key: root.dataset.key ?? '',
 		agent,
 		agentId: parseAgentId(root.dataset.agentId, agent),
@@ -35,7 +36,7 @@ if (root) {
 	if (root.dataset.mode === 'manager') {
 		render(() => <AgentManager />, root);
 	} else if (boot.mode === 'home') {
-		render(() => <SessionHome />, root);
+		render(() => <SessionHome cwd={boot.cwd} sidebarId={boot.sidebarId} />, root);
 	} else {
 		render(() => {
 			const store = createChatStore(boot);

@@ -196,6 +196,9 @@ export type CompletionItem = {
 };
 
 export type HostMessage =
+	| { type: 'sidebarContext'; worktrees: HomeWorktreeOption[] }
+	| { type: 'showHistory'; cwd?: string; worktrees: HomeWorktreeOption[] }
+	| { type: 'focusHome' }
 	| { type: 'addReference'; text: string }
 	| {
 		type: 'update';
@@ -253,7 +256,7 @@ export type HostMessage =
 		key?: string;
 		error?: string;
 	}
-	| { type: 'homeSessionOpened'; id: string; error?: string }
+	| { type: 'homeSessionOpened'; id: string; current?: boolean; error?: string }
 	| {
 		type: 'homeSessionResults';
 		request: number;
@@ -321,8 +324,11 @@ export type WebviewMessage =
 	| { type: 'completionSelect'; request: string; kind: CompletionKind; id: string }
 	| { type: 'readChatImage'; request: string; source: string };
 
+export type HomeDraft = { text: string; images?: DraftImage[]; cwd?: string };
+
 export type PersistedWebviewState = {
-	homeDraft?: { text: string; images?: DraftImage[]; cwd?: string };
+	homeDraft?: HomeDraft;
+	otherHomeDrafts?: Record<string, HomeDraft>;
 	agent?: ChatAgentId;
 	draft?: string;
 	chat?: ChatIdentity;
@@ -334,12 +340,13 @@ export type PersistedWebviewState = {
 };
 
 export type VsCodeApi = {
-	postMessage(message: WebviewMessage): void;
+	postMessage(message: WebviewMessage & { sidebarId?: string }): void;
 	getState(): PersistedWebviewState | undefined;
 	setState(state: PersistedWebviewState): void;
 };
 
 export type BootConfig = {
+	sidebarId?: string;
 	mode: 'chat' | 'home';
 	key: string;
 	agent: string;

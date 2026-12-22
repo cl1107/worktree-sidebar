@@ -1,3 +1,4 @@
+import { WorktreePicker } from './WorktreePicker';
 import { createMemo, createSignal, For, onSettled, Show } from 'solid-js';
 import type { JSX } from '@solidjs/web';
 import { AgentBrandIcon, AlertIcon, ProgressIcon, RefreshIcon, SearchIcon } from '../icons';
@@ -121,6 +122,7 @@ export function SessionBrowser(props: {
 			} else if (data?.type === 'homeSessionOpened' && data.id === openingId()) {
 				setOpeningId('');
 				setOpenError(data.error ?? '');
+				if (data.current && !data.error) props.close();
 				// Terminal opens do not replace the WebView. Leave the list available.
 			}
 		};
@@ -176,19 +178,12 @@ export function SessionBrowser(props: {
 					}}
 				/>
 			</label>
-			<select class="session-browser-scope" aria-label="Filter sessions by worktree" value={cwd()} disabled={Boolean(openingId())}
-				onChange={event => {
-					requestedCwd = event.currentTarget.value;
-					setCwd(requestedCwd);
+			<WorktreePicker all worktrees={props.worktrees} cwd={cwd()} disabled={Boolean(openingId())}
+				onSelect={next => {
+					requestedCwd = next;
+					setCwd(next);
 					load();
-				}}>
-				<option value="" selected={!cwd()}>All worktrees</option>
-				<For each={props.worktrees} keyed={item => item.cwd}>
-					{item => <option value={item().cwd} selected={cwd() === item().cwd}>
-						{item().description ? `${item().label} · ${item().description}` : item().label}
-					</option>}
-				</For>
-			</select>
+				}} />
 
 			<div class="session-browser-status" role="status">
 				{openError() || result()?.error || (loading() ? 'Loading sessions…' : '')}

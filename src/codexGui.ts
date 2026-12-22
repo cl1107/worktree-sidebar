@@ -233,7 +233,8 @@ export class CodexGui implements vscode.Disposable {
 		this.drafts.savePanelPermission('codex', chat, permission);
 		this.sessions.add(session);
 		panel.updateSession(undefined, false, { agentId: 'codex', nativeId: threadId, isBlank: !threadId });
-		panel.webview.html = agentEditorHtml(panel.webview, this.media, branch, cwd, { key: chat.key, agent: 'Codex', files: true, model: true });
+		panel.render = () => agentEditorHtml(panel.webview, this.media, branch, cwd, { sidebarId: panel.sidebarId, key: chat.key, agent: 'Codex', files: true, model: true });
+		panel.webview.html = panel.render();
 		panel.stateChanged();
 		this.onChange();
 		return session;

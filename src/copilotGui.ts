@@ -571,7 +571,8 @@ export class CopilotGui {
 			this.changed();
 		});
 		panel.updateSession(undefined, false, { agentId: 'copilot', nativeId: chat.nativeId, isBlank: !chat.nativeId });
-		panel.webview.html = agentEditorHtml(panel.webview, this.media, branch, cwd, { key: session.chat.key, agent: 'Copilot', model: true, files: true });
+		panel.render = () => agentEditorHtml(panel.webview, this.media, branch, cwd, { sidebarId: panel.sidebarId, key: session.chat.key, agent: 'Copilot', model: true, files: true });
+		panel.webview.html = panel.render();
 		panel.stateChanged();
 		this.changed();
 	}

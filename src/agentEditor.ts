@@ -51,8 +51,8 @@ function escapeHtml(text: string): string {
 }
 
 export function agentEditorHtml(
-	webview: vscode.Webview, media: vscode.Uri, branch: string, cwd: string,
-	options: { key: string; agent: string; agentId?: string; files?: boolean; model?: boolean; mode?: 'chat' | 'home' | 'manager' },
+	webview: Pick<vscode.Webview, 'asWebviewUri' | 'cspSource'>, media: vscode.Uri, branch: string, cwd: string,
+	options: { sidebarId?: string; key: string; agent: string; agentId?: string; files?: boolean; model?: boolean; mode?: 'chat' | 'home' | 'manager' },
 ): string {
 	const nonce = randomUUID();
 	const asset = (file: string) => webview.asWebviewUri(vscode.Uri.joinPath(media, file)).toString();
@@ -70,8 +70,8 @@ export function agentEditorHtml(
 <link rel="stylesheet" href="${asset('webview.css')}">
 <title>${mode === 'manager' ? 'Agent Manager' : mode === 'home' ? 'Agent' : `${agentName} · ${branchName}`}</title>
 </head>
-<body${options.files ? ' data-files="enabled"' : ''} data-mode="${mode}">
-<div id="app" data-mode="${mode}" data-key="${escapeHtml(options.key)}" data-agent="${agentName}" data-agent-id="${agentId}" data-branch="${branchName}" data-cwd="${cwdAttr}" data-files="${options.files ? 'enabled' : 'disabled'}" data-model="${options.model === false ? 'disabled' : 'enabled'}"></div>
+<body${options.sidebarId ? ' data-sidebar="true"' : ''}${options.files ? ' data-files="enabled"' : ''} data-mode="${mode}">
+<div id="app" data-sidebar-id="${options.sidebarId ?? ''}" data-mode="${mode}" data-key="${escapeHtml(options.key)}" data-agent="${agentName}" data-agent-id="${agentId}" data-branch="${branchName}" data-cwd="${cwdAttr}" data-files="${options.files ? 'enabled' : 'disabled'}" data-model="${options.model === false ? 'disabled' : 'enabled'}"></div>
 <script nonce="${nonce}" src="${asset('webview.js')}"></script>
 </body>
 </html>`;

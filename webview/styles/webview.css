@@ -68,7 +68,7 @@ body {
 	scrollbar-color: var(--vscode-scrollbarSlider-background, color-mix(in srgb, var(--fg) 22%, transparent)) transparent;
 }
 
-#app {
+#app, .chat-shell {
 	display: contents;
 }
 
@@ -2285,53 +2285,77 @@ body[data-mode="home"] #app {
 	gap: 8px;
 }
 
-.home-worktree-picker {
-	position: relative;
+body[data-sidebar] {
+	--bg: var(--vscode-sideBar-background, var(--vscode-editor-background));
+	--fg: var(--vscode-sideBar-foreground, var(--vscode-editor-foreground));
+	--chat-gutter: clamp(8px, 3vw, 14px);
+	font-size: var(--vscode-font-size, 13px);
+}
+body[data-sidebar] #composer-box, body[data-sidebar] .home-composer {
+	border-radius: 9px;
+	border-color: var(--vscode-input-border, var(--border-strong));
+	background: var(--composer-bg);
+	box-shadow: none;
+}
+body[data-sidebar] .chat-header { min-height: 36px; gap: 5px; padding-block: 3px; }
+body[data-sidebar] .empty-agent, body[data-sidebar] .empty-title { display: none; }
+body[data-sidebar] #actions { gap: 3px; }
+body[data-sidebar] #actions .wt-picker { flex: 1 1 0; }
+body[data-sidebar] .composer-right {
 	display: flex;
-	align-items: center;
+	flex: 1 0 100%;
+	flex-wrap: nowrap;
+	justify-content: space-between;
 }
-
-.home-worktree-picker select {
-	appearance: none;
-	min-width: 0;
+body[data-sidebar] #actions .picker-group { order: 0; flex: 1 1 auto; }
+body[data-sidebar] .session-browser { grid-row: 1 / -1; }
+.wt-picker { min-width: 0; }
+button.wt-trigger {
+	max-width: 100%;
+	min-height: 23px;
+	gap: 5px;
+	padding: 2px 5px;
+	border-radius: 5px;
+	color: var(--fg-secondary);
+	font-size: 12px;
+}
+.wt-trigger span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wt-menu {
+	position: fixed;
+	z-index: 100;
+	display: flex;
+	flex-direction: column;
+	gap: 5px;
+	width: min(380px, calc(100vw - 16px));
+	padding: 6px;
+	border: 1px solid var(--vscode-widget-border, var(--border-strong));
+	border-radius: 8px;
+	background: var(--vscode-quickInput-background, var(--surface-elevated));
+	color: var(--vscode-quickInput-foreground, var(--fg));
+	box-shadow: var(--shadow-popover);
+}
+.wt-list { overflow: auto; overscroll-behavior: contain; max-height: 300px; }
+button.wt-row {
 	width: 100%;
-	padding: 5px 28px 5px 32px;
-	border: 1px solid var(--border-default);
-	border-radius: var(--radius-sm);
-	background: var(--vscode-dropdown-background, var(--surface));
-	color: var(--vscode-dropdown-foreground, var(--fg));
-	font: inherit;
-	font-weight: 500;
-	cursor: pointer;
-	text-overflow: ellipsis;
+	justify-content: space-between;
+	padding: 5px 8px;
+	height: auto;
+	line-height: 1.45;
+	font-size: 13px;
+	text-align: left;
+	border-radius: 4px;
+	white-space: normal;
+	overflow-wrap: anywhere;
+	color: inherit;
 }
-
-.home-worktree-picker select:focus-visible {
-	outline: 1px solid var(--focus-ring);
-	outline-offset: 1px;
+button.wt-row > span { min-width: 0; }
+.wt-row small { display: block; font-size: 11px; opacity: .78; }
+button.wt-row[data-active="true"] {
+	background: var(--vscode-quickInputList-focusBackground, var(--surface-active));
+	color: var(--vscode-quickInputList-focusForeground, inherit);
+	border-color: var(--vscode-contrastActiveBorder, transparent);
 }
-
-.home-worktree-picker select:hover {
-	border-color: var(--vscode-focusBorder);
-}
-
-.home-worktree-icon {
-	position: absolute;
-	left: 9px;
-	width: 15px;
-	height: 15px;
-	color: var(--vscode-textLink-foreground, var(--accent));
-	pointer-events: none;
-}
-
-.home-worktree-chevron {
-	position: absolute;
-	right: 8px;
-	width: 14px;
-	height: 14px;
-	color: var(--muted);
-	pointer-events: none;
-}
+.wt-menu .session-browser-search { flex: none; }
 
 .home-empty-worktrees {
 	display: grid;
@@ -2362,15 +2386,16 @@ body[data-mode="home"] #app {
 	transition: border-color 120ms ease-out;
 }
 
-.home-composer:focus-within {
+body[data-sidebar] .home-composer:focus-within, body[data-sidebar] #composer-box:focus-within {
 	border-color: var(--vscode-focusBorder);
 }
 
 .home-composer textarea {
 	width: 100%;
-	min-height: 62px;
-	max-height: 180px;
-	resize: vertical;
+	min-height: 48px;
+	max-height: min(180px, 32vh);
+	field-sizing: content;
+	resize: none;
 	border: 0;
 	padding: 0 2px;
 	background: transparent;
@@ -2404,22 +2429,23 @@ body[data-mode="home"] #app {
 	font-size: 0.92em;
 }
 
-.home-menu-down {
+.home-picker-menu {
 	width: min(340px, 100%);
 	min-width: 0;
 	max-width: 100%;
-	bottom: auto;
-	top: calc(100% + 6px);
+	bottom: calc(100% + 6px);
+	max-height: calc(100vh - 130px);
+	overflow: auto;
 	left: 0;
 	right: auto;
-	transform-origin: top left;
+	transform-origin: bottom left;
 }
 
-.home-menu-down.picker-menu-compact {
+.home-picker-menu.picker-menu-compact {
 	width: min(240px, 100%);
 }
 
-.home-pickers .picker:last-child .home-menu-down {
+.home-pickers .picker:last-child .home-picker-menu {
 	left: auto;
 	right: 0;
 }
@@ -2678,16 +2704,16 @@ button.home-view-all {
 	display: flex;
 	align-items: center;
 	justify-content: space-between;
-	gap: 8px;
-	padding-top: 10px;
-	margin-top: auto;
-	border-top: 1px solid var(--border-subtle);
+	gap: 2px;
+	flex-wrap: wrap;
+	margin-top: -8px;
 }
 
+.home-footer-btn:first-child { margin-right: auto; }
 .home-footer-btn {
-	gap: 6px;
-	height: 28px;
-	padding: 0 9px;
+	gap: 5px;
+	height: 25px;
+	padding: 0 5px;
 	font-size: 12px;
 	color: var(--muted);
 }
@@ -2737,6 +2763,12 @@ button.home-view-all {
 	}
 }
 
+@media (max-width: 380px) {
+	.home-pickers .picker-trigger { padding-inline: 4px; }
+	.home-pickers :is(.picker-agent-trigger, .picker-effort-trigger, #home-permissions) .icon-chevron { display: none; }
+	.home-composer-bar { gap: 3px; }
+}
+
 @media (max-width: 260px) {
 	.home-pickers .picker-trigger {
 		padding-inline: 4px;
@@ -2747,7 +2779,7 @@ button.home-view-all {
 	}
 }
 
-body:is(.vscode-high-contrast, .vscode-high-contrast-light) :is(.home-composer, .home-worktree-picker select, .picker-menu) {
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) :is(.home-composer, .wt-menu, .picker-menu) {
 	border-color: var(--vscode-contrastBorder, var(--fg));
 }
 
@@ -2906,7 +2938,7 @@ button.permission-confirm-button:hover:not(:disabled) {
 	background: var(--vscode-button-hoverBackground);
 }
 
-.permission-menu.home-menu-down {
+.permission-menu.home-picker-menu {
 	width: min(340px, 100%);
 	max-width: 100%;
 }
@@ -3034,23 +3066,18 @@ button.permission-confirm-button:hover:not(:disabled) {
 	pointer-events: none;
 	color: var(--muted);
 }
-.session-browser-search input,
-.session-browser-scope {
+.session-browser-search input {
 	width: 100%;
 	min-width: 0;
 	height: 30px;
 	padding: 3px 7px;
-	border: 1px solid var(--vscode-input-border, var(--border));
+	border: 1px solid var(--vscode-input-border, var(--border-default));
 	border-radius: var(--radius-sm);
 	background: var(--vscode-input-background, var(--surface));
 	color: var(--vscode-input-foreground, var(--fg));
 }
 .session-browser-search input {
 	padding-left: 28px;
-}
-.session-browser-scope option {
-	background: var(--vscode-dropdown-background, var(--vscode-input-background, var(--surface)));
-	color: var(--vscode-dropdown-foreground, var(--fg));
 }
 .session-browser-status {
 	color: var(--muted);

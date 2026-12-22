@@ -395,8 +395,6 @@ export class UnifiedChatSession {
 	}
 
 	armAutoSend(): void {
-		// A sidebar session briefly exists as an editor until the dock moves it.
-		// Only send the launch intent on the final surface, never the intermediate editor.
 		this.launchSurfaceReady = true;
 		this.sendLaunchIntent();
 	}
@@ -430,6 +428,7 @@ export class UnifiedChatSession {
 
 	private renderHtml(): string {
 		return agentEditorHtml(this.panel.webview, this.media, this.branch, this.cwd, {
+			sidebarId: this.panel.sidebarId,
 			key: this.driver.chat.key,
 			agent: agentDisplayName(this.activeAgent),
 			agentId: this.activeAgent,

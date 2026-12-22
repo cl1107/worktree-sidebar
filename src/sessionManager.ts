@@ -423,7 +423,7 @@ export class SessionManager implements vscode.Disposable {
 			items.push({
 				id: panel.nativeId && agent !== 'freehand'
 					? sessionDedupKey(agent, panel.cwd, panel.nativeId)
-					: `panel:${panel.cwd}:${panel.title}:${panel.lastFocus}`,
+					: `panel:${panel.id}`,
 				cwd: panel.cwd,
 				worktreeLabel: this.worktreeLabel(panel.cwd),
 				agent,
@@ -431,7 +431,7 @@ export class SessionManager implements vscode.Disposable {
 				title: panel.chatName || panel.title,
 				updatedAt: panel.lastActivityAt,
 				state: 'active',
-				location: panel.inSidebar ? 'sidebar' : 'editor',
+				location: panel.inBackground ? undefined : panel.inSidebar ? 'sidebar' : 'editor',
 				working: panel.working,
 				waitingApproval: panel.waitingApproval,
 				unread: panel.unread,

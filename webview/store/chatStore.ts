@@ -12,6 +12,7 @@ import type {
 	Delta,
 	DraftImage,
 	EntryRecord,
+	HomeWorktreeOption,
 	HostMessage,
 	ModelPickerState,
 	PersistedWebviewState,
@@ -168,7 +169,9 @@ export function createChatStore(boot: BootConfig, options?: { sendAckTimeoutMs?:
 	let onResetScroll: (() => void) | undefined;
 
 	let chatIdentity: ChatIdentity | undefined = saved?.chat;
-	let homeDraft = saved?.homeDraft;
+	let homeDraft = previous?.homeDraft;
+	const [worktrees, setWorktrees] = createSignal<HomeWorktreeOption[]>([]);
+	const [history, setHistory] = createSignal<{ cwd?: string } | null>(null);
 	let persistedAgent = boot.agentId;
 	let disposed = false;
 	let receivedDraft = false;
@@ -201,13 +204,15 @@ export function createChatStore(boot: BootConfig, options?: { sendAckTimeoutMs?:
 	}
 
 	function postMessage(msg: WebviewMessage): void {
-		vscode.postMessage(msg);
+		if (boot.sidebarId && ['newChat', 'history', 'selectWorktree'].includes(msg.type)) flushDraftPersist(true);
+		vscode.postMessage(boot.sidebarId ? { ...msg, sidebarId: boot.sidebarId } : msg);
 	}
 
 	// Saving the editor snapshot must not cancel the debounced draft message to the host.
 	function saveWebviewState(text: string, pending: PendingSubmission | undefined): void {
 		vscode.setState({
 			homeDraft,
+			otherHomeDrafts: previous?.otherHomeDrafts,
 			agent: persistedAgent,
 			draft: text,
 			chat: chatIdentity,
@@ -244,7 +249,8 @@ export function createChatStore(boot: BootConfig, options?: { sendAckTimeoutMs?:
 		}
 		setPromptText(next);
 		if (report) {
-			scheduleDraftPersist(true);
+			if (boot.sidebarId) flushDraftPersist(true, next);
+			else scheduleDraftPersist(true);
 		} else {
 			lastPersistedDraft = next;
 			flushDraftPersist(false, next);
@@ -566,6 +572,16 @@ export function createChatStore(boot: BootConfig, options?: { sendAckTimeoutMs?:
 		if (!update || typeof update !== 'object') {
 			return;
 		}
+		if (update.type === 'sidebarContext' || update.type === 'showHistory') {
+			setWorktrees(update.worktrees);
+			if (update.type === 'showHistory') {
+				setOpenMenu(null);
+				onCloseCompletion?.();
+				setLoadingHistory(false);
+				setHistory({ cwd: update.cwd });
+			}
+			return;
+		}
 		if (update.type === 'addReference') {
 			const draft = promptText();
 			const next = (draft ? draft + '\n' : '') + update.text + '\n';
@@ -607,7 +623,7 @@ export function createChatStore(boot: BootConfig, options?: { sendAckTimeoutMs?:
 				setDraftImages(images);
 				postMessage({ type: 'draftImages', images });
 			}
-			if (homeDraft?.text.trim() === update.text.trim() && sameImages(homeDraft.images ?? [], images)) homeDraft = undefined;
+			if (homeDraft && homeDraft.cwd === boot.cwd && homeDraft.text.trim() === update.text.trim() && sameImages(homeDraft.images ?? [], images)) homeDraft = undefined;
 			flushDraftPersist(true, update.text);
 			tryAutoSend();
 			return;
@@ -1307,6 +1323,9 @@ export function createChatStore(boot: BootConfig, options?: { sendAckTimeoutMs?:
 
 	return {
 		boot,
+		worktrees,
+		history,
+		setHistory,
 		store,
 		promptText,
 		updatePromptText,

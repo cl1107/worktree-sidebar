@@ -180,7 +180,7 @@ export function PermissionPicker(props: Props): JSX.Element {
 			<div
 				id={`${props.id}-menu`}
 				ref={el => { menu = el; }}
-				class={["picker-menu permission-menu", { "home-menu-down": props.home }]}
+				class={["picker-menu permission-menu", { "home-picker-menu": props.home }]}
 				role="dialog"
 				aria-label="Choose permissions"
 				hidden={!props.open}

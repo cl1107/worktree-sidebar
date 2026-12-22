@@ -1,3 +1,4 @@
+import { WorktreePicker } from './WorktreePicker';
 import { createEffect, createMemo, createSignal, For, onSettled, Show } from 'solid-js';
 import type { JSX } from '@solidjs/web';
 import {
@@ -42,12 +43,16 @@ function createFallbackVsCodeApi(): VsCodeApi {
 	};
 }
 
-export function SessionHome(): JSX.Element {
+export function SessionHome(props: { sidebarId?: string; cwd: string }): JSX.Element {
 	const vscode: VsCodeApi = typeof window.acquireVsCodeApi === 'function'
 		? window.acquireVsCodeApi()
 		: createFallbackVsCodeApi();
-	const savedDraft = vscode.getState()?.homeDraft;
-	let draftTargetCwd = typeof savedDraft?.cwd === 'string' ? savedDraft.cwd : '';
+	const previous = vscode.getState();
+	const otherDrafts = { ...previous?.otherHomeDrafts };
+	if (previous?.homeDraft?.cwd) otherDrafts[previous.homeDraft.cwd] = previous.homeDraft;
+	let draftTargetCwd = props.cwd || previous?.homeDraft?.cwd || '';
+	const savedDraft = draftTargetCwd ? otherDrafts[draftTargetCwd] : previous?.homeDraft;
+	delete otherDrafts[draftTargetCwd];
 
 	const [worktrees, setWorktrees] = createSignal<HomeWorktreeOption[]>([]);
 	const [selectedCwd, setSelectedCwd] = createSignal(draftTargetCwd);
@@ -95,7 +100,7 @@ export function SessionHome(): JSX.Element {
 	let processingImages = false;
 
 	function post(msg: WebviewMessage): void {
-		vscode.postMessage(msg);
+		vscode.postMessage({ ...msg, sidebarId: props.sidebarId });
 	}
 
 	const hasWorktree = createMemo(() => worktrees().length > 0);
@@ -162,6 +167,7 @@ export function SessionHome(): JSX.Element {
 		if (cwd) draftTargetCwd = cwd;
 		vscode.setState({
 			...vscode.getState(),
+			otherHomeDrafts: otherDrafts,
 			homeDraft: text || nextImages.length ? { text, images: nextImages, cwd: draftTargetCwd } : undefined,
 		});
 	}
@@ -272,10 +278,22 @@ export function SessionHome(): JSX.Element {
 
 	function chooseWorktree(cwd: string): void {
 		if (!cwd || cwd === selectedCwd()) return;
+		const oldCwd = selectedCwd() || draftTargetCwd;
 		setSelectedCwd(cwd);
 		setManualWorktree(true);
+		if (needsWorktreeChoice() && !otherDrafts[cwd]) {
+			otherDrafts[cwd] = { cwd, text: draft(), images: images() };
+		} else if (oldCwd && (draft() || images().length)) {
+			otherDrafts[oldCwd] = { cwd: oldCwd, text: draft(), images: images() };
+		}
 		setNeedsWorktreeChoice(false);
-		persistDraft(draft(), images(), cwd);
+		const next = otherDrafts[cwd];
+		delete otherDrafts[cwd];
+		const restored = restoreValidImages(next?.images);
+		setDraft(next?.text ?? '');
+		setImages(restored);
+		setImageError('');
+		persistDraft(next?.text ?? '', restored, cwd);
 		changeRecentWorktree(cwd);
 		requestWorktree(cwd);
 	}
@@ -361,6 +379,7 @@ export function SessionHome(): JSX.Element {
 
 	function openRecentItem(item: HomeRecentItem): void {
 		if (openingId()) return;
+		if (draftTimer !== undefined) persistDraft(draft(), images());
 		setOpeningId(item.id);
 		post({
 			type: 'openRecent',
@@ -372,7 +391,7 @@ export function SessionHome(): JSX.Element {
 		});
 	}
 
-	function showSessionBrowser(trigger: HTMLButtonElement, cwd?: string) {
+	function showSessionBrowser(trigger?: HTMLButtonElement, cwd?: string) {
 		browserTrigger = trigger;
 		homeScroll = window.scrollY;
 		if (draftTimer !== undefined) persistDraft(draft(), images());
@@ -384,7 +403,7 @@ export function SessionHome(): JSX.Element {
 		post({ type: 'closeHomeSessions' });
 		setBrowser(null);
 		requestAnimationFrame(() => {
-			browserTrigger?.focus({ preventScroll: true });
+			(browserTrigger ?? promptEl)?.focus({ preventScroll: true });
 			window.scrollTo(0, homeScroll);
 		});
 	}
@@ -392,6 +411,15 @@ export function SessionHome(): JSX.Element {
 	onSettled(() => {
 		const handleMessage = (event: MessageEvent<HostMessage>) => {
 			const data = event.data;
+			if (data?.type === 'showHistory') {
+				if (!browser()) showSessionBrowser(undefined, data.cwd);
+				return;
+			}
+			if (data?.type === 'focusHome') {
+				if (browser()) closeSessionBrowser();
+				requestAnimationFrame(() => promptEl?.focus());
+				return;
+			}
 			if (data?.type === 'homeSessionOpened' && openingId() === data.id) {
 				setOpeningId('');
 				setError(data.error ?? '');
@@ -518,358 +546,14 @@ export function SessionHome(): JSX.Element {
 		</Show>,
 		<div class="home-shell" id="session-home" hidden={Boolean(browser())}>
 			<ImagePreview image={previewImage()} close={() => setPreviewImage(null)} />
-			<section class="home-section">
-				<Show
-					when={hasWorktree()}
-					fallback={
-						<div class="home-empty-worktrees">
-							<BranchIcon class="icon home-empty-icon" />
-							<span>Open a local Git worktree to start a session.</span>
-						</div>
-					}
-				>
-					<div class="home-worktree-picker">
-						<BranchIcon class="icon home-worktree-icon" />
-						<select
-							id="home-worktree"
-							aria-label="Worktree"
-							title={selectedCwd()}
-							disabled={submitting()}
-							value={selectedCwd()}
-							onChange={(event) => chooseWorktree(event.currentTarget.value)}
-						>
-							<Show when={needsWorktreeChoice()}><option value="" disabled>Select a worktree</option></Show>
-							<For each={worktrees()}>
-								{wt => (
-									<option value={wt.cwd} selected={wt.cwd === selectedCwd()}>
-										{wt.description ? `${wt.label} — ${wt.description}` : wt.label}
-									</option>
-								)}
-							</For>
-						</select>
-						<ChevronDownIcon class="icon home-worktree-chevron" />
-					</div>
-				</Show>
-			</section>
+			<Show when={!hasWorktree()}>
+				<div class="home-empty-worktrees">
+					<BranchIcon class="icon home-empty-icon" />
+					<span>Open a local Git worktree to start a session.</span>
+				</div>
+			</Show>
 
 			<Show when={hasWorktree()}>
-				<Show when={needsWorktreeChoice()}>
-					<div class="home-error" role="status">The draft’s original worktree is unavailable. Select a worktree before sending.</div>
-				</Show>
-				<form
-					class={["home-composer", { "home-drop-active": dropActive() }]}
-					onDragEnter={handleDrag}
-					onDragOver={handleDrag}
-					onDragLeave={handleDrag}
-					onDrop={handleDrag}
-					onSubmit={(event) => {
-						event.preventDefault();
-						if (!openMenu()) submitTask();
-					}}
-				>
-					<Show when={images().length > 0}>
-						<ul class="home-image-attachments" aria-label="Image attachments">
-							<For each={images()} keyed={image => image.id}>
-								{image => (
-									<li>
-										<button
-											type="button"
-											class="home-image-thumbnail"
-											aria-label={`Preview ${image().name}`}
-											onClick={() => setPreviewImage({ src: imageDataUrl(image()), name: image().name })}
-										>
-											<img src={imageDataUrl(image())} alt="" draggable={false} />
-										</button>
-										<span class="home-image-name" title={image().name}>{image().name}</span>
-										<button
-											type="button"
-											class="ghost home-image-remove"
-											aria-label={`Remove ${image().name}`}
-											title={`Remove ${image().name}`}
-											disabled={submitting()}
-											onClick={() => removeImage(image().id)}
-										>
-											<CloseIcon />
-										</button>
-									</li>
-								)}
-							</For>
-						</ul>
-					</Show>
-					<Show when={imageError()}>
-						<div class="home-image-error" role="alert">{imageError()}</div>
-					</Show>
-					<Show when={readingImages()}>
-						<div class="home-image-error" role="status">Reading images…</div>
-					</Show>
-					<textarea
-						id="home-prompt"
-						ref={(el) => { promptEl = el; el.value = draft(); }}
-						rows={3}
-						placeholder={`Describe a task for ${currentAgentLabel()}…`}
-						aria-label={`Describe a task for ${currentAgentLabel()}`}
-						disabled={submitting()}
-						aria-describedby="home-composer-hint"
-						onInput={(event) => updateDraft(event.currentTarget.value)}
-						onPaste={pasteImages}
-						onKeyDown={(event) => {
-							if (event.key === 'Enter' && !event.shiftKey && !event.altKey && !event.isComposing && event.keyCode !== 229) {
-								event.preventDefault();
-								submitTask();
-							}
-						}}
-					/>
-					<div class="home-composer-bar">
-						<div
-							class="picker-group home-pickers"
-							ref={(el) => { pickerGroupEl = el; }}
-							onKeyDown={handlePickerKey}
-							onFocusOut={(event) => {
-								if (event.relatedTarget instanceof Node && !event.currentTarget.contains(event.relatedTarget)) {
-									setOpenMenu(null);
-								}
-							}}
-						>
-							<div class="picker">
-								<button
-									type="button"
-									class="ghost picker-trigger picker-agent-trigger"
-									disabled={submitting()}
-									aria-label={`Agent: ${currentAgentLabel()}`}
-									title={`Agent: ${currentAgentLabel()}`}
-									aria-haspopup="listbox"
-									aria-expanded={openMenu() === 'agent' ? 'true' : 'false'}
-									onClick={(event) => {
-										event.stopPropagation();
-										togglePicker('agent');
-									}}
-								>
-									<AgentBrandIcon agent={selectedAgent()} />
-									<span class="picker-label">{currentAgentLabel()}</span>
-									<ChevronDownIcon />
-								</button>
-								<div class="picker-menu picker-menu-compact home-menu-down" hidden={openMenu() !== 'agent'}>
-									<div class="picker-header">Agent</div>
-									<div class="picker-list" role="listbox">
-										<For each={agents()} keyed={item => item.id}>
-											{item => {
-												const isSelected = createMemo(() => item().id === selectedAgent());
-												return (
-													<button
-														type="button"
-														class="picker-option picker-option-compact"
-														role="option"
-														aria-selected={isSelected() ? 'true' : 'false'}
-														onClick={() => chooseAgent(item().id)}
-													>
-														<span class="picker-option-body">
-															<span class="picker-option-title-row">
-																<AgentBrandIcon agent={item().id} />
-																<span class="picker-option-title">{item().label}</span>
-															</span>
-														</span>
-														<span class="picker-check-slot">
-															<Show when={isSelected()}>
-																<CheckIcon />
-															</Show>
-														</span>
-													</button>
-												);
-											}}
-										</For>
-									</div>
-								</div>
-							</div>
-
-							<div class="picker">
-								<button
-									type="button"
-									class="ghost picker-trigger"
-									aria-haspopup="listbox"
-									aria-expanded={openMenu() === 'model' ? 'true' : 'false'}
-									disabled={submitting() || modelPicker()?.busy || !models().length}
-									aria-label={`Model: ${activeModel()?.label ?? 'Default'}`}
-									title={modelPicker()?.unavailableReason ?? `Model: ${activeModel()?.label ?? 'Default'}`}
-									onClick={(event) => {
-										event.stopPropagation();
-										if (!models().length) return;
-										setModelQuery('');
-										togglePicker('model');
-									}}
-								>
-									<span class="picker-label">
-										{activeModel()?.label ?? (modelPicker()?.loading ? 'Loading…' : 'Default')}
-									</span>
-									<Show when={models().length > 0}>
-										<ChevronDownIcon />
-									</Show>
-								</button>
-								<div class="picker-menu home-menu-down" hidden={openMenu() !== 'model'}>
-									<Show when={showModelSearch()}>
-										<div class="picker-search-wrap">
-											<SearchIcon />
-											<input
-												class="picker-search"
-												type="text"
-												placeholder="Search models…"
-												aria-label="Search models"
-												value={modelQuery()}
-												onInput={(event) => setModelQuery(event.currentTarget.value)}
-											/>
-										</div>
-									</Show>
-									<Show when={!filteredModels().length}>
-										<div class="picker-empty" role="status">No matching models</div>
-									</Show>
-									<div class="picker-list" role="listbox">
-										<For each={filteredModels()} keyed={item => item.value}>
-											{item => {
-												const isSelected = createMemo(() => item().value === activeModel()?.value);
-												return (
-													<button
-														type="button"
-														class="picker-option"
-														role="option"
-														aria-selected={isSelected() ? 'true' : 'false'}
-														onClick={() => chooseModel(item())}
-													>
-														<span class="picker-option-body">
-															<span class="picker-option-title-row">
-																<span class="picker-option-title">{item().label}</span>
-																<Show when={item().default}>
-																	<span class="picker-badge">Default</span>
-																</Show>
-															</span>
-														</span>
-														<span class="picker-check-slot">
-															<Show when={isSelected()}>
-																<CheckIcon />
-															</Show>
-														</span>
-													</button>
-												);
-											}}
-										</For>
-									</div>
-								</div>
-							</div>
-
-							<Show when={efforts().length > 0}>
-								<div class="picker">
-									<button
-										type="button"
-										class="ghost picker-trigger picker-effort-trigger"
-										disabled={submitting() || modelPicker()?.busy}
-										aria-label={`Reasoning effort: ${activeEffort()?.label ?? efforts()[0]?.label}`}
-										title={`Reasoning effort: ${activeEffort()?.label ?? efforts()[0]?.label}`}
-										aria-haspopup="listbox"
-										aria-expanded={openMenu() === 'effort' ? 'true' : 'false'}
-										data-tier={normalizeEffortTier(activeEffort()?.value)}
-										onClick={(event) => {
-											event.stopPropagation();
-											togglePicker('effort');
-										}}
-									>
-										<ThinkingIcon />
-										<span class="picker-label">{activeEffort()?.label ?? efforts()[0]?.label ?? ''}</span>
-										<ChevronDownIcon />
-									</button>
-									<div class="picker-menu picker-menu-compact home-menu-down" hidden={openMenu() !== 'effort'}>
-										<div class="picker-header">{modelPicker()?.effortLabel || 'Reasoning effort'}</div>
-										<div class="picker-list" role="listbox">
-											<For each={efforts()} keyed={item => item.value}>
-												{item => {
-													const isSelected = createMemo(() => item().value === activeEffort()?.value);
-													const tier = createMemo(() => normalizeEffortTier(item().value));
-													return (
-														<button
-															type="button"
-															class="picker-option picker-option-compact"
-															role="option"
-															aria-selected={isSelected() ? 'true' : 'false'}
-															onClick={() => chooseEffort(item())}
-														>
-															<span class="picker-option-body">
-																<span class="picker-option-title-row">
-																	<span class="effort-dot" data-tier={tier() || undefined} />
-																	<span class="picker-option-title">{item().label}</span>
-																</span>
-															</span>
-															<span class="picker-check-slot">
-																<Show when={isSelected()}>
-																	<CheckIcon />
-																</Show>
-															</span>
-														</button>
-													);
-												}}
-											</For>
-										</div>
-									</div>
-								</div>
-							</Show>
-							<PermissionPicker
-								id="home-permissions"
-								home
-								picker={permissionPicker()}
-								disabled={submitting() || !selectedCwd()}
-								open={openMenu() === 'permission'}
-								openMenu={() => setOpenMenu('permission')}
-								closeMenu={() => {
-									if (openMenu() === 'permission') setOpenMenu(null);
-								}}
-								choose={choosePermission}
-							/>
-						</div>
-
-						<button
-							type="button"
-							class="ghost home-image-add"
-							aria-label="Attach images"
-							title="Attach images (or paste or drop)"
-							disabled={submitting() || readingImages()}
-							onClick={() => fileInputEl?.click()}
-						>
-							<ImageIcon />
-						</button>
-						<input
-							ref={(el) => { fileInputEl = el; }}
-							type="file"
-							multiple
-							accept={IMAGE_ACCEPT}
-							hidden
-							onChange={(event) => {
-								const files = Array.from(event.currentTarget.files ?? []);
-								event.currentTarget.value = '';
-								void addImageFiles(files);
-								promptEl?.focus();
-							}}
-						/>
-						<button
-							id="home-send"
-							type="submit"
-							class="home-send-btn"
-							aria-label="Start session"
-							title="Start session"
-							disabled={!canSubmit()}
-						>
-							<ArrowUpIcon />
-						</button>
-					</div>
-					<Show when={permissionPicker()?.busy || modelPicker()?.busy || modelPicker()?.unavailableReason}>
-						<div class="home-composer-hint" role="status">
-							{permissionPicker()?.busy ? 'Updating permissions…' : modelPicker()?.busy ? 'Updating model settings…' : modelPicker()?.unavailableReason}
-						</div>
-					</Show>
-					<div id="home-composer-hint" class="home-composer-hint">
-						Paste or drop images. File and symbol references are available in chat. <button type="button" class="ghost" onClick={() => post({ type: 'manageAgents' })}>Manage Agents</button>
-					</div>
-				</form>
-
-				<Show when={error()}>
-					<div class="home-error" role="alert">{error()} <button type="button" class="ghost" onClick={() => post({ type: 'manageAgents' })}>Manage Agents</button></div>
-				</Show>
-
 				<section class="home-section home-recent-section">
 					<div class="home-section-header">
 						<button
@@ -972,7 +656,322 @@ export function SessionHome(): JSX.Element {
 					</Show>
 				</section>
 
+				<Show when={needsWorktreeChoice()}>
+					<div class="home-error" role="status">The draft’s original worktree is unavailable. Select a worktree before sending.</div>
+				</Show>
+				<form
+					class={["home-composer", { "home-drop-active": dropActive() }]}
+					onDragEnter={handleDrag}
+					onDragOver={handleDrag}
+					onDragLeave={handleDrag}
+					onDrop={handleDrag}
+					onSubmit={(event) => {
+						event.preventDefault();
+						if (!openMenu()) submitTask();
+					}}
+				>
+					<Show when={images().length > 0}>
+						<ul class="home-image-attachments" aria-label="Image attachments">
+							<For each={images()} keyed={image => image.id}>
+								{image => (
+									<li>
+										<button
+											type="button"
+											class="home-image-thumbnail"
+											aria-label={`Preview ${image().name}`}
+											onClick={() => setPreviewImage({ src: imageDataUrl(image()), name: image().name })}
+										>
+											<img src={imageDataUrl(image())} alt="" draggable={false} />
+										</button>
+										<span class="home-image-name" title={image().name}>{image().name}</span>
+										<button
+											type="button"
+											class="ghost home-image-remove"
+											aria-label={`Remove ${image().name}`}
+											title={`Remove ${image().name}`}
+											disabled={submitting()}
+											onClick={() => removeImage(image().id)}
+										>
+											<CloseIcon />
+										</button>
+									</li>
+								)}
+							</For>
+						</ul>
+					</Show>
+					<Show when={imageError()}>
+						<div class="home-image-error" role="alert">{imageError()}</div>
+					</Show>
+					<Show when={readingImages()}>
+						<div class="home-image-error" role="status">Reading images…</div>
+					</Show>
+					<textarea
+						id="home-prompt"
+						ref={(el) => { promptEl = el; el.value = draft(); }}
+						rows={3}
+						placeholder={`Describe a task for ${currentAgentLabel()}…`}
+						aria-label={`Describe a task for ${currentAgentLabel()}`}
+						disabled={submitting()}
+						onInput={(event) => updateDraft(event.currentTarget.value)}
+						onPaste={pasteImages}
+						onKeyDown={(event) => {
+							if (event.key === 'Enter' && !event.shiftKey && !event.altKey && !event.isComposing && event.keyCode !== 229) {
+								event.preventDefault();
+								submitTask();
+							}
+						}}
+					/>
+					<WorktreePicker worktrees={worktrees()} cwd={selectedCwd()} disabled={submitting() || readingImages()} onSelect={chooseWorktree} />
+					<div class="home-composer-bar">
+						<div
+							class="picker-group home-pickers"
+							ref={(el) => { pickerGroupEl = el; }}
+							onKeyDown={handlePickerKey}
+							onFocusOut={(event) => {
+								if (event.relatedTarget instanceof Node && !event.currentTarget.contains(event.relatedTarget)) {
+									setOpenMenu(null);
+								}
+							}}
+						>
+							<div class="picker">
+								<button
+									type="button"
+									class="ghost picker-trigger picker-agent-trigger"
+									disabled={submitting()}
+									aria-label={`Agent: ${currentAgentLabel()}`}
+									title={`Agent: ${currentAgentLabel()}`}
+									aria-haspopup="listbox"
+									aria-expanded={openMenu() === 'agent' ? 'true' : 'false'}
+									onClick={(event) => {
+										event.stopPropagation();
+										togglePicker('agent');
+									}}
+								>
+									<AgentBrandIcon agent={selectedAgent()} />
+									<span class="picker-label">{currentAgentLabel()}</span>
+									<ChevronDownIcon />
+								</button>
+								<div class="picker-menu picker-menu-compact home-picker-menu" hidden={openMenu() !== 'agent'}>
+									<div class="picker-header">Agent</div>
+									<div class="picker-list" role="listbox">
+										<For each={agents()} keyed={item => item.id}>
+											{item => {
+												const isSelected = createMemo(() => item().id === selectedAgent());
+												return (
+													<button
+														type="button"
+														class="picker-option picker-option-compact"
+														role="option"
+														aria-selected={isSelected() ? 'true' : 'false'}
+														onClick={() => chooseAgent(item().id)}
+													>
+														<span class="picker-option-body">
+															<span class="picker-option-title-row">
+																<AgentBrandIcon agent={item().id} />
+																<span class="picker-option-title">{item().label}</span>
+															</span>
+														</span>
+														<span class="picker-check-slot">
+															<Show when={isSelected()}>
+																<CheckIcon />
+															</Show>
+														</span>
+													</button>
+												);
+											}}
+										</For>
+									</div>
+								</div>
+							</div>
+
+							<div class="picker">
+								<button
+									type="button"
+									class="ghost picker-trigger"
+									aria-haspopup="listbox"
+									aria-expanded={openMenu() === 'model' ? 'true' : 'false'}
+									disabled={submitting() || modelPicker()?.busy || !models().length}
+									aria-label={`Model: ${activeModel()?.label ?? 'Default'}`}
+									title={modelPicker()?.unavailableReason ?? `Model: ${activeModel()?.label ?? 'Default'}`}
+									onClick={(event) => {
+										event.stopPropagation();
+										if (!models().length) return;
+										setModelQuery('');
+										togglePicker('model');
+									}}
+								>
+									<span class="picker-label">
+										{activeModel()?.label ?? (modelPicker()?.loading ? 'Loading…' : 'Default')}
+									</span>
+									<Show when={models().length > 0}>
+										<ChevronDownIcon />
+									</Show>
+								</button>
+								<div class="picker-menu home-picker-menu" hidden={openMenu() !== 'model'}>
+									<Show when={showModelSearch()}>
+										<div class="picker-search-wrap">
+											<SearchIcon />
+											<input
+												class="picker-search"
+												type="text"
+												placeholder="Search models…"
+												aria-label="Search models"
+												value={modelQuery()}
+												onInput={(event) => setModelQuery(event.currentTarget.value)}
+											/>
+										</div>
+									</Show>
+									<Show when={!filteredModels().length}>
+										<div class="picker-empty" role="status">No matching models</div>
+									</Show>
+									<div class="picker-list" role="listbox">
+										<For each={filteredModels()} keyed={item => item.value}>
+											{item => {
+												const isSelected = createMemo(() => item().value === activeModel()?.value);
+												return (
+													<button
+														type="button"
+														class="picker-option"
+														role="option"
+														aria-selected={isSelected() ? 'true' : 'false'}
+														onClick={() => chooseModel(item())}
+													>
+														<span class="picker-option-body">
+															<span class="picker-option-title-row">
+																<span class="picker-option-title">{item().label}</span>
+																<Show when={item().default}>
+																	<span class="picker-badge">Default</span>
+																</Show>
+															</span>
+														</span>
+														<span class="picker-check-slot">
+															<Show when={isSelected()}>
+																<CheckIcon />
+															</Show>
+														</span>
+													</button>
+												);
+											}}
+										</For>
+									</div>
+								</div>
+							</div>
+
+							<Show when={efforts().length > 0}>
+								<div class="picker">
+									<button
+										type="button"
+										class="ghost picker-trigger picker-effort-trigger"
+										disabled={submitting() || modelPicker()?.busy}
+										aria-label={`Reasoning effort: ${activeEffort()?.label ?? efforts()[0]?.label}`}
+										title={`Reasoning effort: ${activeEffort()?.label ?? efforts()[0]?.label}`}
+										aria-haspopup="listbox"
+										aria-expanded={openMenu() === 'effort' ? 'true' : 'false'}
+										data-tier={normalizeEffortTier(activeEffort()?.value)}
+										onClick={(event) => {
+											event.stopPropagation();
+											togglePicker('effort');
+										}}
+									>
+										<ThinkingIcon />
+										<span class="picker-label">{activeEffort()?.label ?? efforts()[0]?.label ?? ''}</span>
+										<ChevronDownIcon />
+									</button>
+									<div class="picker-menu picker-menu-compact home-picker-menu" hidden={openMenu() !== 'effort'}>
+										<div class="picker-header">{modelPicker()?.effortLabel || 'Reasoning effort'}</div>
+										<div class="picker-list" role="listbox">
+											<For each={efforts()} keyed={item => item.value}>
+												{item => {
+													const isSelected = createMemo(() => item().value === activeEffort()?.value);
+													const tier = createMemo(() => normalizeEffortTier(item().value));
+													return (
+														<button
+															type="button"
+															class="picker-option picker-option-compact"
+															role="option"
+															aria-selected={isSelected() ? 'true' : 'false'}
+															onClick={() => chooseEffort(item())}
+														>
+															<span class="picker-option-body">
+																<span class="picker-option-title-row">
+																	<span class="effort-dot" data-tier={tier() || undefined} />
+																	<span class="picker-option-title">{item().label}</span>
+																</span>
+															</span>
+															<span class="picker-check-slot">
+																<Show when={isSelected()}>
+																	<CheckIcon />
+																</Show>
+															</span>
+														</button>
+													);
+												}}
+											</For>
+										</div>
+									</div>
+								</div>
+							</Show>
+							<PermissionPicker
+								id="home-permissions"
+								home
+								picker={permissionPicker()}
+								disabled={submitting() || !selectedCwd()}
+								open={openMenu() === 'permission'}
+								openMenu={() => setOpenMenu('permission')}
+								closeMenu={() => {
+									if (openMenu() === 'permission') setOpenMenu(null);
+								}}
+								choose={choosePermission}
+							/>
+						</div>
+
+						<button
+							type="button"
+							class="ghost home-image-add"
+							aria-label="Attach images"
+							title="Attach images (or paste or drop)"
+							disabled={submitting() || readingImages()}
+							onClick={() => fileInputEl?.click()}
+						>
+							<ImageIcon />
+						</button>
+						<input
+							ref={(el) => { fileInputEl = el; }}
+							type="file"
+							multiple
+							accept={IMAGE_ACCEPT}
+							hidden
+							onChange={(event) => {
+								const files = Array.from(event.currentTarget.files ?? []);
+								event.currentTarget.value = '';
+								void addImageFiles(files);
+								promptEl?.focus();
+							}}
+						/>
+						<button
+							id="home-send"
+							type="submit"
+							class="home-send-btn"
+							aria-label="Start session"
+							title="Start session"
+							disabled={!canSubmit()}
+						>
+							<ArrowUpIcon />
+						</button>
+					</div>
+					<Show when={permissionPicker()?.busy || modelPicker()?.busy || modelPicker()?.unavailableReason}>
+						<div class="home-composer-hint" role="status">
+							{permissionPicker()?.busy ? 'Updating permissions…' : modelPicker()?.busy ? 'Updating model settings…' : modelPicker()?.unavailableReason}
+						</div>
+					</Show>
+				</form>
+
+				<Show when={error()}>
+					<div class="home-error" role="alert">{error()} <button type="button" class="ghost" onClick={() => post({ type: 'manageAgents' })}>Manage Agents</button></div>
+				</Show>
+
 				<footer class="home-footer">
+					<button type="button" class="ghost home-footer-btn" onClick={() => post({ type: 'manageAgents' })}>Manage Agents</button>
 					<button
 						type="button"
 						class="ghost home-footer-btn"

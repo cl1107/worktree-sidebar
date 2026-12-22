@@ -85,6 +85,7 @@ export async function activate(context: vscode.ExtensionContext) {
 		copilot,
 		agent => terminals.get(agent).executable,
 		async (cwd, target, branch) => {
+			if (target === 'sidebar') return dock.history(cwd);
 			await sessionManager.pickSessionSearch({
 				cwd,
 				target,
@@ -676,20 +677,8 @@ export async function activate(context: vscode.ExtensionContext) {
 	register<unknown>('moveAgentToSidebar', (resource, context) => dock.showFromContext(resource, context));
 	register('moveAgentToEditor', () => dock.current?.move());
 	register('closeAgentView', () => dock.closeCurrent());
-	register('newSidebarAgent', async () => {
-		const worktree = await pickWorktree(undefined);
-		if (!worktree) return;
-		await openUnifiedGui(worktree, { agent: 'codex', target: 'sidebar', reuseBlank: false });
-	});
-	register('resumeSidebarHistory', async () => {
-		const worktree = await pickWorktree(undefined);
-		if (!worktree) return;
-		await sessionManager.pickSessionSearch({
-			cwd: worktree.location,
-			target: 'sidebar',
-			title: `Resume Session in Side Bar · ${worktreeName(worktree.entry)}`,
-		});
-	});
+	register('newSidebarAgent', () => dock.newChat());
+	register('resumeSidebarHistory', () => dock.history());
 	register('referenceFile', () => dock.reference(false, file => tree.activeWorktree(file)?.location));
 	register('referenceSelection', () => dock.reference(true, file => tree.activeWorktree(file)?.location));
 	register<vscode.Uri | Node>('addToCodex', async argument => {
@@ -1072,7 +1061,7 @@ export async function activate(context: vscode.ExtensionContext) {
 				description: 'All agents in this worktree',
 				buttons: [dockButton],
 				run: () => sessionManager.pickSessionSearch({ cwd: worktree.location, title: `Sessions · ${worktreeName(worktree.entry)}` }),
-				runInSidebar: () => sessionManager.pickSessionSearch({ cwd: worktree.location, target: 'sidebar', title: `Sessions · ${worktreeName(worktree.entry)}` }),
+				runInSidebar: () => dock.history(worktree.location),
 			});
 			choices.push({
 				label: 'Start Agent TUI…',
