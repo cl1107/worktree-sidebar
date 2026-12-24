@@ -5,7 +5,7 @@ import { record } from './stdioRpc';
 
 export type Row = {
 	id: string; label: string; text: string; detail?: string; folded?: boolean; status?: string;
-	turnId?: string; hasDiff?: boolean; images?: string[];
+	turnId?: string; hasDiff?: boolean; images?: string[]; imagePaths?: string[]; localImages?: string[];
 	phase?: string; activityKind?: string;
 };
 type Delta = { id: string; text?: string; detail?: string };
@@ -30,16 +30,33 @@ export function toRow(turnId: string, value: unknown): Row | undefined {
 	switch (item.type) {
 		case 'userMessage': {
 			const inputs = Array.isArray(item.content) ? item.content : [];
-			const text = inputs.map(input => {
+			const textParts: string[] = [];
+			const images: string[] = [];
+			const localImages: string[] = [];
+			for (const input of inputs) {
 				const part = record(input);
-				return part?.type === 'text' ? string(part.text) ?? '' : part?.type === 'image' || part?.type === 'localImage' ? '[Image]' : '';
-			}).filter(Boolean).join('\n');
-			const images = inputs.flatMap(input => {
-				const part = record(input);
-				const source = part?.type === 'image' ? readChatImageDataUrl(part.url) : undefined;
-				return source ? [source] : [];
-			});
-			return { id, label: 'You', text, turnId, images };
+				if (part?.type === 'text') {
+					const value = string(part.text);
+					if (value) {
+						textParts.push(value);
+					}
+				} else if (part?.type === 'image') {
+					const source = readChatImageDataUrl(part.url);
+					if (source) {
+						images.push(source);
+					}
+				} else if (part?.type === 'localImage') {
+					const localPath = string(part.path)?.trim();
+					if (localPath) {
+						localImages.push(localPath);
+					}
+				}
+			}
+			const text = textParts.join('\n');
+			return {
+				id, label: 'You', text, turnId, images,
+				...(localImages.length ? { localImages } : {}),
+			};
 		}
 		case 'agentMessage':
 			return { id, label: 'Codex', text: string(item.text) ?? '', turnId, phase: string(item.phase) };
@@ -112,6 +129,17 @@ export class CodexTranscript {
 
 	all(): Row[] {
 		return [...this.history.flat(), ...this.live.values()];
+	}
+
+	get(id: string): Row | undefined {
+		return this.items.get(id);
+	}
+
+	markChanged(row: Row): void {
+		if (this.items.get(row.id) === row) {
+			this.changed.set(row.id, row);
+			this.deltas.delete(row.id);
+		}
 	}
 
 	drain(): { rows: Row[]; deltas: Delta[] } {

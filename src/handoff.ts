@@ -3,6 +3,7 @@ import { writeFile } from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import type { ChatIdentity, DraftImage } from './chatDrafts';
+import type { SessionExportData } from './sessionExport';
 import { agentDisplayName, ChatAgent } from './sessionHistory';
 
 export type ChatDriver = {
@@ -15,6 +16,7 @@ export type ChatDriver = {
 	generateTitleNow?(): Promise<string | undefined>;
 	renameInteractive?(): Promise<string | undefined>;
 	applyTitle?(name: string): Promise<void>;
+	exportSessionData?(): Promise<SessionExportData>;
 };
 
 export type HandoffMessage = {

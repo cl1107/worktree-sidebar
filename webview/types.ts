@@ -51,6 +51,7 @@ export type Row = {
 	turnId?: string;
 	hasDiff?: boolean;
 	images?: string[];
+	imagePaths?: string[];
 	phase?: string;
 	activityKind?: string;
 };
@@ -291,6 +292,7 @@ export type WebviewMessage =
 	| { type: 'send'; text: string; submission: string; steer: boolean; images: DraftImage[] }
 	| { type: 'stop' }
 	| { type: 'newChat' }
+	| { type: 'closeChat' }
 	| { type: 'history' }
 	| { type: 'older' }
 	| { type: 'chatActions' }
@@ -370,6 +372,8 @@ export type EntryRecord = {
 	turnId: string;
 	hasDiff: boolean;
 	images: string[];
+	imagePaths: string[];
+	imageNames?: string[];
 	phase: string;
 	activityKind: string;
 	optimistic?: boolean;

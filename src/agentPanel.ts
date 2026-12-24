@@ -1028,13 +1028,17 @@ export class AgentDock implements vscode.WebviewViewProvider {
 		}
 	}
 
+	private setHomeSelection(panel: AgentPanel, cwd = panel.cwd) {
+		this.homeSelectedCwd = cwd;
+		if (panel.agentId && panel.agentId !== 'freehand') this.homeSelectedAgent = panel.agentId;
+	}
+
 	async newChat(cwd?: string) {
 		if (!this.view?.visible) await this.ensureView();
 		if (this.restoring) await this.restoring.catch(() => false);
 		const panel = this.current;
 		if (panel) {
-			this.homeSelectedCwd = cwd ?? panel.cwd;
-			if (panel.agentId && panel.agentId !== 'freehand') this.homeSelectedAgent = panel.agentId;
+			this.setHomeSelection(panel, cwd);
 			panel.background();
 			this.clearDocked(true);
 			this.sessionChanged.fire();
@@ -1078,6 +1082,9 @@ export class AgentDock implements vscode.WebviewViewProvider {
 			case 'newChat':
 				void this.newChat();
 				return true;
+			case 'closeChat':
+				if (panel === this.current) this.closeCurrent();
+				return true;
 			case 'selectWorktree':
 				if (typeof msg.cwd === 'string' && msg.cwd !== panel.cwd && this.launcher?.worktrees().some(item => item.cwd === msg.cwd)) {
 					void this.newChat(msg.cwd);
@@ -1102,7 +1109,11 @@ export class AgentDock implements vscode.WebviewViewProvider {
 	get current() { return [...this.panels].find(panel => panel.inSidebar); }
 
 	closeCurrent() {
-		this.current?.dispose(true);
+		const panel = this.current;
+		if (!panel) return;
+		this.pendingHistory = undefined;
+		this.setHomeSelection(panel);
+		panel.dispose(true);
 	}
 
 	async showFromContext(resource?: unknown, context?: unknown) {

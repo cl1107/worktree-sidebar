@@ -204,7 +204,7 @@ export function createChatStore(boot: BootConfig, options?: { sendAckTimeoutMs?:
 	}
 
 	function postMessage(msg: WebviewMessage): void {
-		if (boot.sidebarId && ['newChat', 'history', 'selectWorktree'].includes(msg.type)) flushDraftPersist(true);
+		if (boot.sidebarId && ['newChat', 'closeChat', 'history', 'selectWorktree'].includes(msg.type)) flushDraftPersist(true);
 		vscode.postMessage(boot.sidebarId ? { ...msg, sidebarId: boot.sidebarId } : msg);
 	}
 
@@ -408,9 +408,18 @@ export function createChatStore(boot: BootConfig, options?: { sendAckTimeoutMs?:
 		},
 		replaceOptimisticEntry?: { turnId: string; entryId: string; onReplaced: () => void },
 	): void {
-		const validImages = Array.isArray(row.images)
-			? row.images.filter(url => DATA_IMAGE_URL_RE.test(url))
-			: [];
+		const validImages: string[] = [];
+		const validImagePaths: string[] = [];
+		if (Array.isArray(row.images)) {
+			const rawPaths = Array.isArray(row.imagePaths) ? row.imagePaths : [];
+			for (let i = 0; i < row.images.length; i++) {
+				const url = row.images[i];
+				if (DATA_IMAGE_URL_RE.test(url)) {
+					validImages.push(url);
+					validImagePaths.push(typeof rawPaths[i] === 'string' ? rawPaths[i] : '');
+				}
+			}
+		}
 		const turnId = row.turnId ?? '';
 		const existing = draft.entries[row.id];
 
@@ -422,8 +431,11 @@ export function createChatStore(boot: BootConfig, options?: { sendAckTimeoutMs?:
 			existing.status = row.status ?? '';
 			existing.turnId = turnId;
 			existing.hasDiff = Boolean(row.hasDiff);
-			if (validImages.length && !existing.images.length) {
+			if (validImages.length && (validImages.length >= existing.images.length)) {
 				existing.images = validImages;
+				if (validImagePaths.some(Boolean)) {
+					existing.imagePaths = validImagePaths;
+				}
 			}
 			existing.phase = row.phase ?? '';
 			existing.activityKind = row.activityKind ?? '';
@@ -441,6 +453,7 @@ export function createChatStore(boot: BootConfig, options?: { sendAckTimeoutMs?:
 			turnId,
 			hasDiff: Boolean(row.hasDiff),
 			images: validImages,
+			imagePaths: validImagePaths,
 			phase: row.phase ?? '',
 			activityKind: row.activityKind ?? '',
 		};
@@ -457,6 +470,10 @@ export function createChatStore(boot: BootConfig, options?: { sendAckTimeoutMs?:
 			if (targetTurn) {
 				const idx = targetTurn.entryIds.indexOf(optId);
 				if (idx >= 0) {
+					const optEntry = draft.entries[optId];
+					if (optEntry?.imageNames?.length && nextEntry.images.length === optEntry.imageNames.length) {
+						nextEntry.imageNames = optEntry.imageNames;
+					}
 					delete draft.entries[optId];
 					draft.entries[row.id] = nextEntry;
 					targetTurn.entryIds[idx] = row.id;
@@ -1029,6 +1046,8 @@ export function createChatStore(boot: BootConfig, options?: { sendAckTimeoutMs?:
 					turnId: optimisticTurnId,
 					hasDiff: false,
 					images: images.map(imageDataUrl),
+					imagePaths: [],
+					imageNames: images.map(image => image.name),
 					phase: '',
 					activityKind: '',
 					optimistic: true,
@@ -1056,6 +1075,8 @@ export function createChatStore(boot: BootConfig, options?: { sendAckTimeoutMs?:
 						turnId: optimisticTurnId,
 						hasDiff: false,
 						images: images.map(imageDataUrl),
+						imagePaths: [],
+						imageNames: images.map(image => image.name),
 						phase: '',
 						activityKind: '',
 						optimistic: true,

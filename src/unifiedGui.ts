@@ -8,6 +8,7 @@ import { CodexGui } from './codexGui';
 import { CopilotGui } from './copilotGui';
 import { contains } from './git';
 import { buildHandoffPrompt, ChatDriver, HandoffContext, writeHandoffDocument } from './handoff';
+import type { SessionExportData } from './sessionExport';
 import { agentDisplayName, CHAT_AGENTS, ChatAgent } from './sessionHistory';
 import { message, record } from './stdioRpc';
 
@@ -416,6 +417,10 @@ export class UnifiedChatSession {
 
 	async generateTitleNow(): Promise<string | undefined> {
 		return this.driver.generateTitleNow?.();
+	}
+
+	async exportSessionData(): Promise<SessionExportData | undefined> {
+		return this.driver.exportSessionData?.();
 	}
 
 	async renameInteractive(): Promise<string | undefined> {

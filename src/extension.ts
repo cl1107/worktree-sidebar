@@ -22,6 +22,7 @@ import { CodexGui, useCodexGui } from './codexGui';
 import { FreehandGui, freehandWebviewType, readFreehandPanelState, useFreehandWeb } from './freehandGui';
 import { available, canonical, contains, MoveEndpoint, OccupiedBranch, remotes, Repository, RepositoryQueue, syncBranch, syncTarget, Worktree } from './git';
 import { agentDisplayName, CHAT_AGENTS, ChatAgent, relativeHistoryTime } from './sessionHistory';
+import { exportSessionToMarkdown, SessionExportData } from './sessionExport';
 import { ConcurrencyLimiter, SessionManager, SessionSummary } from './sessionManager';
 import { SessionNamer } from './sessionNaming';
 import { UnifiedGui, unifiedWebviewType } from './unifiedGui';
@@ -205,6 +206,69 @@ export async function activate(context: vscode.ExtensionContext) {
 		} finally {
 			cts.dispose();
 		}
+	}
+
+	async function loadSessionExportData(summary: SessionSummary): Promise<SessionExportData | undefined> {
+		if (summary.agent === 'terminal' || summary.agent === 'freehand') {
+			void vscode.window.showInformationMessage('Export to Markdown is available for Codex, Antigravity, and Copilot sessions.');
+			return undefined;
+		}
+		if (summary.panel) {
+			const active = unified.findByPanel(summary.panel);
+			if (active) {
+				return active.exportSessionData();
+			}
+			if (summary.agent === 'codex' && summary.nativeId) {
+				const openCodex = codex.findSessionByThread(summary.cwd, summary.nativeId);
+				if (openCodex) {
+					return openCodex.exportSessionData();
+				}
+			}
+		}
+		if (!summary.nativeId) {
+			void vscode.window.showInformationMessage('Send a message first to export this session.');
+			return undefined;
+		}
+		await verifyCwdForHistory(summary.cwd);
+		const branch = summary.worktreeLabel || path.basename(summary.cwd);
+		if (summary.agent === 'codex') {
+			return codex.readFullThread(summary.cwd, branch, terminals.get('codex'), summary.nativeId, summary.title);
+		}
+		if (summary.agent === 'agy') {
+			return agy.readHistorySession(summary.cwd, branch, terminals.get('agy'), summary.nativeId, summary.title);
+		}
+		return copilot.readHistorySession(summary.cwd, branch, summary.nativeId, summary.title);
+	}
+
+	async function exportSessionMarkdown(node?: SessionNode): Promise<void> {
+		let summary = node?.summary;
+		if (!summary) {
+			const exportable = sessionManager.activeSessions()
+				.filter(item => item.agent === 'codex' || item.agent === 'agy' || item.agent === 'copilot');
+			if (!exportable.length) {
+				void vscode.window.showInformationMessage('No active Codex, Antigravity, or Copilot session to export.');
+				return;
+			}
+			const currentPanel = dock.current;
+			const focused = (currentPanel && exportable.find(item => item.panel === currentPanel))
+				?? (exportable.length === 1 ? exportable[0] : undefined);
+			if (focused) {
+				summary = focused;
+			} else {
+				const picked = await vscode.window.showQuickPick(
+					exportable.map(item => ({
+						label: item.title,
+						description: `${agentDisplayName(item.agent)} · ${item.worktreeLabel}`,
+						summary: item,
+					})),
+					{ title: 'Export Session to Markdown', placeHolder: 'Choose a session to export' },
+				);
+				summary = picked?.summary;
+			}
+		}
+		if (!summary) return;
+		const target = summary;
+		await exportSessionToMarkdown(() => loadSessionExportData(target));
 	}
 
 	async function backfillCodexHistoryTitles(scopeCwd?: string): Promise<void> {
@@ -645,6 +709,9 @@ export async function activate(context: vscode.ExtensionContext) {
 	register<SessionNode>('renameSession', async node => {
 		if (!node?.summary) return;
 		await renameSummaryInteractive(node.summary);
+	});
+	register<SessionNode>('exportSessionMarkdown', async node => {
+		await exportSessionMarkdown(node);
 	});
 	register<HistoryGroupNode | WorktreeNode>('backfillSessionTitles', async node => {
 		const scopeCwd = node?.kind === 'historyGroup'

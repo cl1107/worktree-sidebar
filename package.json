@@ -2,7 +2,7 @@
 	"name": "worktree-sidebar",
 	"displayName": "Worktrees",
 	"description": "Browse and manage local Git worktrees in one VS Code window.",
-	"version": "2.1.6",
+	"version": "2.1.7",
 	"publisher": "cl1107",
 	"icon": "assets/icons/extension-icon.png",
 	"license": "MIT",
@@ -412,6 +412,12 @@
 				"icon": "$(edit)"
 			},
 			{
+				"command": "worktreeSidebar.exportSessionMarkdown",
+				"title": "Export Session to Markdown",
+				"category": "Worktrees",
+				"icon": "$(export)"
+			},
+			{
 				"command": "worktreeSidebar.backfillSessionTitles",
 				"title": "Generate Titles for Unnamed Codex History",
 				"category": "Worktrees",
@@ -744,6 +750,11 @@
 					"command": "worktreeSidebar.renameSession",
 					"when": "view == worktreeSidebar.sessions && viewItem =~ /^(editor|sidebar|history)Session$/",
 					"group": "1_naming@2"
+				},
+				{
+					"command": "worktreeSidebar.exportSessionMarkdown",
+					"when": "view == worktreeSidebar.sessions && viewItem =~ /^(editor|sidebar|history)Session$/",
+					"group": "2_export@1"
 				}
 			],
 			"commandPalette": [

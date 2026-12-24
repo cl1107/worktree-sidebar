@@ -1,5 +1,6 @@
+import { Show } from 'solid-js';
 import type { JSX } from '@solidjs/web';
-import { HistoryIcon, MoreIcon, PlusIcon } from '../icons';
+import { CloseIcon, HistoryIcon, MoreIcon, PlusIcon } from '../icons';
 import { useChat } from '../store/chatStore';
 
 export function Header(): JSX.Element {
@@ -17,7 +18,7 @@ export function Header(): JSX.Element {
 					id="new-chat"
 					class="ghost"
 					type="button"
-					title="Start a new chat"
+					title={chat.boot.sidebarId ? 'Start a new chat and keep this one in the background' : 'Start a new chat'}
 					onClick={() => chat.postMessage({ type: 'newChat' })}
 				>
 					<PlusIcon />
@@ -45,6 +46,17 @@ export function Header(): JSX.Element {
 				>
 					<MoreIcon />
 				</button>
+				<Show when={chat.boot.sidebarId}>
+					<button
+						class="ghost icon-btn"
+						type="button"
+						aria-label="Close session"
+						title="Close session and return to home"
+						onClick={() => chat.postMessage({ type: 'closeChat' })}
+					>
+						<CloseIcon />
+					</button>
+				</Show>
 			</div>
 		</header>
 	);

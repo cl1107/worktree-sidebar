@@ -668,3 +668,37 @@ test('sidebar switches keep live panels isolated without creating or revealing a
 	assert.equal(dock.current, undefined);
 	assert.equal(dock.allSessions().length, 2);
 });
+
+test('sidebar close returns home with the current worktree and agent, leaving other sessions running', async () => {
+	const context = createContext();
+	const dock = new AgentDock(context);
+	const view = createFakeView();
+	dock.setLauncher({
+		restore: async () => false,
+		worktrees: () => ['/a', '/b'].map(cwd => ({ label: 'main', cwd })),
+		agents: () => [{ id: 'codex', label: 'Codex' }, { id: 'copilot', label: 'Copilot' }],
+	});
+	dock.resolveWebviewView(view);
+	const open = cwd => dock.open(() => new AgentPanel(cwd, 'worktreeSidebar.agentGui', cwd, {}, undefined, dock), 'sidebar');
+	await open('/a');
+	const first = dock.current;
+	const staleId = first.sidebarId;
+	first.updateSession('Review', true);
+	await open('/b');
+	const second = dock.current;
+	second.updateSession('Refactor', false, { agentId: 'copilot' });
+	let closed = false;
+	second.onDidDispose(() => { closed = true; });
+	view.webview.emit({ sidebarId: staleId, type: 'closeChat' });
+	assert.equal(dock.current, second);
+	view.webview.emit({ sidebarId: second.sidebarId, type: 'closeChat' });
+	assert.equal(closed, true);
+	assert.equal(dock.current, undefined);
+	assert.deepEqual(dock.allSessions(), [first]);
+	assert.equal(first.working, true);
+	assert.match(view.webview.html, /data-mode="home"/);
+	view.webview.emit({ type: 'ready' });
+	const home = view.webview.posted.find(msg => msg.type === 'homeState');
+	assert.equal(home.selectedCwd, '/b');
+	assert.equal(home.selectedAgent, 'copilot');
+});

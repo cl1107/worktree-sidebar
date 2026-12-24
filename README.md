@@ -58,7 +58,7 @@ code --install-extension cl1107.worktree-sidebar
 - **Agent 首页**：在辅助侧边栏选好 worktree 和 Agent 后可以直接发起任务。支持粘贴、拖入或选择 PNG、JPEG、GIF、WebP 图片，也可以只发送图片。启动失败时保留草稿；如果模型不支持图片，可以更换模型或移除附件后再发送。近期会话、可用模型选项也在首页显示。有对话记录后切换 Agent 时，可以选择交接；确认后会生成一份临时上下文草稿，原会话不会关闭。请检查草稿和引用文件后再发送。
 - **模型和权限**：首页的设置应用于当前 Agent 和 worktree 即将新建的会话，不会修改其他会话。Codex 和 Copilot 在提供选项时可直接选择模型；Antigravity 的模型列表需先在该 worktree 连上一次。首页和会话内的权限菜单都在 WebView 内，免审批权限需要再次确认；工具审批仍由各 Agent 按选定模式处理。
 - **Sessions 视图**：位于 Worktrees 侧栏顶部，按 worktree 分组列出所有已打开的 Agent GUI 与终端会话，实时标注 `Working`、`Unread`、`Side Bar` 状态。点击任意会话即可快速聚焦并联动定位所属 worktree；支持行内新建会话、一键移入/移出辅助侧边栏和关闭会话。
-- **辅助侧边栏停靠**：可在 Codex、Antigravity、Freehand 或 Copilot 的编辑器标题栏按钮、**编辑器标签页右键菜单**，或 **Sessions 视图** 行内选择 **Move Agent to Secondary Side Bar**（或 **Move Session to Secondary Side Bar**）将当前会话移到辅助侧边栏（默认在右侧）；选择 **Move Agent to Editor** 可移回编辑器。辅助侧边栏一次显示一个会话，新建或切换会话时，原会话留在后台，运行中的任务会继续。点击 **History** 可在右栏搜索并切回会话。输入框中的分支按钮支持搜索分支名和 Worktree 路径，在对话中选择其他目录会进入该目录的新会话页。也可以将 `worktreeSidebar.guiLocation` 设为 `"sidebar"`，让新建 GUI 会话默认直接打开在辅助侧边栏。
+- **辅助侧边栏停靠**：可在 Codex、Antigravity、Freehand 或 Copilot 的编辑器标题栏按钮、**编辑器标签页右键菜单**，或 **Sessions 视图** 行内选择 **Move Agent to Secondary Side Bar**（或 **Move Session to Secondary Side Bar**）将当前会话移到辅助侧边栏（默认在右侧）；选择 **Move Agent to Editor** 可移回编辑器。辅助侧边栏一次显示一个会话，新建或切换会话时，原会话留在后台，运行中的任务会继续。点击 **History** 可在右栏搜索并切回会话。点击右栏聊天顶部的 **×** 可关闭当前会话并回到空闲页，不影响其他后台会话。输入框中的分支按钮支持搜索分支名和 Worktree 路径，在对话中选择其他目录会进入该目录的新会话页。也可以将 `worktreeSidebar.guiLocation` 设为 `"sidebar"`，让新建 GUI 会话默认直接打开在辅助侧边栏。
 - **代码与文件快捷引用**：在代码编辑器中按 **⌘⌥K**（Windows / Linux 用 **Ctrl+Alt+K**），可将所选代码、相对路径和行号添加到当前 worktree 的 Agent 草稿；没有选区时添加当前文件引用。也可以通过编辑器右键菜单 **Add Selection to Agent** / **Add Current File to Agent** 分别添加。同一 worktree 打开多个 GUI 时，会先选择目标会话；引用内容填入草稿后由你确认发送。
 - **自动命名**：新会话可根据首轮对话生成标题。默认优先使用已配置的命名模型，其次尝试 VS Code 的模型。若只想在本机生成标题，将 `worktreeSidebar.sessionNaming.provider` 设为 `"rule"`；也可用 `worktreeSidebar.sessionNaming.enabled` 关闭自动命名。
 
@@ -75,7 +75,7 @@ code --install-extension cl1107.worktree-sidebar
 - **上下文与补全**：输入 `@` 搜索当前 worktree 文件、目录与代码符号；Codex 与 Antigravity 支持输入 `/`（Codex 亦支持 `$`）唤起技能与命令，支持右键 **Add to Codex** 或按住 Shift 拖入文件。
 - **流式渲染与长会话性能**：支持 Markdown 与代码块增量渲染、折叠活动步骤延迟挂载与已完成回合 `content-visibility` 优化，减少长会话滚动与流式输出开销，并显示每轮活动耗时。
 - **附件与消息队列**：Codex 与 Antigravity 支持粘贴/拖入图片、回复中排队追问（Codex 支持 **Steer**）与停止当前轮次。
-- **模型、权限、历史与通知**：Codex 与 Antigravity 提供内联模型与思考程度下拉选择并分别记忆偏好与权限模式（Manual approval / Approve for me / Full access），运行中切换配置会暂存至下一轮生效；支持按当前 worktree 搜索并恢复历史会话、改名、分叉/回退、压缩上下文、查看 Diff，以及审批、提问与任务完成时的提示音通知。
+- **模型、权限、历史与导出**：Codex 与 Antigravity 提供内联模型与思考程度下拉选择并分别记忆偏好与权限模式（Manual approval / Approve for me / Full access），运行中切换配置会暂存至下一轮生效；支持按当前 worktree 搜索并恢复历史会话、改名、分叉/回退、压缩上下文、查看 Diff、将活跃或历史会话导出为 Markdown（`.md`），以及审批、提问与任务完成时的提示音通知。
 
 ### Freehand Web UI
 

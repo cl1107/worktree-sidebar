@@ -1,8 +1,9 @@
 import { createMemo, createSignal, For, Show } from 'solid-js';
 import type { JSX } from '@solidjs/web';
-import { ChevronRightIcon, CopyIcon } from '../icons';
+import { ChevronRightIcon, CopyIcon, FileIcon } from '../icons';
 import { flashCopiedButton } from '../markdown';
 import { useChat } from '../store/chatStore';
+import { parseUserMessage } from '../userMessage';
 import { activityDescription, isAnswerEntry, statusCategory } from '../utils';
 import { MarkdownView } from './MarkdownView';
 
@@ -27,6 +28,13 @@ export function EntryView(props: { id: string }): JSX.Element {
 		const current = entry();
 		return current ? isAnswerEntry(current) : false;
 	});
+	const parsedUser = createMemo(() => {
+		const current = entry();
+		if (!current || current.label !== 'You') {
+			return null;
+		}
+		return parseUserMessage(current.text, current.images, current.imagePaths, current.imageNames);
+	});
 
 	let copyBtn: HTMLButtonElement | undefined;
 	let copyLabel: HTMLSpanElement | undefined;
@@ -44,6 +52,66 @@ export function EntryView(props: { id: string }): JSX.Element {
 						>
 							<img class="chat-transcript-image" src={src} alt="" loading="lazy" />
 						</button>
+					)}
+				</For>
+			</div>
+		</Show>
+	);
+
+	const renderUserAttachments = () => (
+		<Show when={(parsedUser()?.images.length ?? 0) > 0 || (parsedUser()?.files.length ?? 0) > 0}>
+			<div class={['user-attachments', { 'has-images': (parsedUser()?.images.length ?? 0) > 0 }]}>
+				<For each={parsedUser()?.images ?? []}>
+					{image => (
+						<button
+							type="button"
+							class="user-image-thumb"
+							aria-label={`Enlarge ${image.name}`}
+							title={image.name}
+							onClick={() => chat.setPreviewImage({ src: image.src, name: image.name })}
+						>
+							<img src={image.src} alt={image.name} loading="lazy" />
+						</button>
+					)}
+				</For>
+				<For each={parsedUser()?.files ?? []}>
+					{file => (
+						<Show
+							when={(parsedUser()?.images.length ?? 0) > 0}
+							fallback={
+								<button
+									type="button"
+									class="user-file-pill"
+									title={file.lines ? `${file.path} (lines ${file.lines})` : file.path}
+									onClick={() => chat.postMessage({ type: 'openLink', href: file.href })}
+								>
+									<FileIcon class="icon user-file-pill-icon" />
+									<span class="user-file-pill-name">{file.name}</span>
+									<Show when={file.lines}>
+										{lines => <span class="user-file-pill-lines">{lines()}</span>}
+									</Show>
+								</button>
+							}
+						>
+							<button
+								type="button"
+								class="user-file-card"
+								title={file.lines ? `${file.path} (lines ${file.lines})` : file.path}
+								onClick={() => chat.postMessage({ type: 'openLink', href: file.href })}
+							>
+								<span class="user-file-badge" aria-hidden="true">
+									<Show when={file.ext} fallback={<FileIcon class="icon" />}>
+										{ext => ext()}
+									</Show>
+								</span>
+								<span class="user-file-card-meta">
+									<span class="user-file-card-name">{file.displayName}</span>
+									<Show when={file.lines}>
+										{lines => <span class="user-file-card-lines">{lines()}</span>}
+									</Show>
+								</span>
+							</button>
+						</Show>
 					)}
 				</For>
 			</div>
@@ -125,20 +193,49 @@ export function EntryView(props: { id: string }): JSX.Element {
 			<Show
 				when={isFolded()}
 				fallback={
-					<article
-						class={['entry', isUser() ? 'user' : 'reply', { optimistic: Boolean(entry()?.optimistic) }]}
-						data-phase={entry()?.phase ?? ''}
-						data-answer={String(isAnswer())}
+					<Show
+						when={isUser()}
+						fallback={
+							<article
+								class={['entry', 'reply', { optimistic: Boolean(entry()?.optimistic) }]}
+								data-phase={entry()?.phase ?? ''}
+								data-answer={String(isAnswer())}
+							>
+								<div class="entry-heading">
+									<span class="entry-label">{entry()?.label ?? ''}</span>
+									<span class="step-preview" />
+									<span class="entry-status" data-tone={tone()}>{entry()?.status ?? ''}</span>
+								</div>
+								{renderMedia()}
+								{renderBodyAndDetail()}
+								{renderActions()}
+							</article>
+						}
 					>
-						<div class="entry-heading">
-							<span class="entry-label">{entry()?.label ?? ''}</span>
-							<span class="step-preview" />
-							<span class="entry-status" data-tone={tone()}>{entry()?.status ?? ''}</span>
-						</div>
-						{renderMedia()}
-						{renderBodyAndDetail()}
-						{renderActions()}
-					</article>
+						<article
+							class={['entry', 'user', { optimistic: Boolean(entry()?.optimistic) }]}
+							data-phase={entry()?.phase ?? ''}
+							data-answer="false"
+						>
+							<div class="entry-heading">
+								<span class="entry-label">{entry()?.label ?? ''}</span>
+								<span class="step-preview" />
+								<span class="entry-status" data-tone={tone()}>{entry()?.status ?? ''}</span>
+							</div>
+							{renderUserAttachments()}
+							<Show when={parsedUser()?.text || entry()?.detail}>
+								<div class="user-bubble">
+									<div class="entry-body" hidden={!parsedUser()?.text}>
+										{parsedUser()?.text ?? ''}
+									</div>
+									<Show when={entry()?.detail}>
+										{detail => <pre class="entry-detail">{detail()}</pre>}
+									</Show>
+								</div>
+							</Show>
+							{renderActions()}
+						</article>
+					</Show>
 				}
 			>
 				<details

@@ -23,6 +23,7 @@ import { ApprovalForm, ApprovalFormField, ApprovalFormSubmission, openApprovalUr
 import { CopilotHost, CopilotInputScope, copilotAllHistory, copilotHistory, localTransport } from './copilotHost';
 import { available, canonical, contains } from './git';
 import { ChatDriver, HandoffMessage, HandoffSnapshot } from './handoff';
+import { exportSessionToMarkdown, SessionExportData } from './sessionExport';
 import { needsAutoTitle, sanitizeSessionTitle, SessionNamer } from './sessionNaming';
 import { message, record } from './stdioRpc';
 import { WorktreeNode, worktreeName } from './tree';
@@ -470,6 +471,35 @@ export class CopilotGui {
 		return undefined;
 	}
 
+	async readHistorySession(cwd: string, branch: string, sessionId: string, fallbackTitle?: string): Promise<SessionExportData> {
+		for (const [panel, session] of this.sessionPanels) {
+			if (panel.cwd === cwd && (session.chat.nativeId === sessionId || session.nativeId() === sessionId)) {
+				return session.exportSessionData();
+			}
+		}
+		const host = new CopilotHost(() => {}, () => {});
+		try {
+			await host.start(await connectCopilot(), cwd, sessionId);
+			let previousCursor: string | undefined;
+			for (let page = 0; page < 50 && host.state?.turnsNextCursor && host.state.turnsNextCursor !== previousCursor; page++) {
+				previousCursor = host.state.turnsNextCursor;
+				await host.older();
+			}
+			const rows = host.state ? formatCopilotTranscript(host.state, true).rows : [];
+			const localName = this.drafts?.name('copilot', { key: sessionId, cwd, nativeId: sessionId })?.trim() || undefined;
+			return {
+				agent: 'copilot',
+				title: localName || fallbackTitle,
+				branch,
+				cwd,
+				sessionId,
+				rows,
+			};
+		} finally {
+			await host.dispose();
+		}
+	}
+
 	async pickHistory(cwd: string, branch: string, target?: 'sidebar' | 'editor', current?: string) {
 		const { items } = await this.listHistory(cwd);
 		const choices = items.filter(item => item.sessionId !== current);
@@ -911,6 +941,23 @@ class CopilotSession {
 		};
 	}
 
+	async exportSessionData(): Promise<SessionExportData> {
+		let previousCursor: string | undefined;
+		for (let page = 0; page < 50 && this.host.state?.turnsNextCursor && this.host.state.turnsNextCursor !== previousCursor; page++) {
+			previousCursor = this.host.state.turnsNextCursor;
+			await this.host.older();
+		}
+		const rows = this.host.state ? formatCopilotTranscript(this.host.state, true).rows : [];
+		return {
+			agent: 'copilot',
+			title: this.effectiveChatName(),
+			branch: this.branch,
+			cwd: this.panel.cwd,
+			sessionId: this.nativeId(),
+			rows,
+		};
+	}
+
 	private async verify() {
 		if (!await available(this.panel.cwd) || await canonical(this.panel.cwd) !== this.panel.cwd) {
 			throw new Error('Copilot worktree is no longer available.');
@@ -988,12 +1035,14 @@ class CopilotSession {
 			}
 			case 'newChat': this.newChat(); break;
 			case 'chatActions': {
-				const choice = await vscode.window.showQuickPick(['Rename chat', 'Generate title with AI'], { title: 'Copilot Chat' });
+				const choice = await vscode.window.showQuickPick(['Rename chat', 'Generate title with AI', 'Export to Markdown'], { title: 'Copilot Chat' });
 				if (this.closed || !choice) break;
 				if (choice === 'Rename chat') {
 					await this.renameInteractive();
 				} else if (choice === 'Generate title with AI') {
 					await this.generateTitleNow();
+				} else if (choice === 'Export to Markdown') {
+					await exportSessionToMarkdown(() => this.exportSessionData());
 				}
 				break;
 			}

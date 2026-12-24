@@ -1,4 +1,5 @@
 import { restoreAgyImages } from './agyImages';
+import { exportSessionToMarkdown, SessionExportData } from './sessionExport';
 import { HistoryEntry, HistoryPage, historyTime } from './sessionHistory';
 import { needsAutoTitle, sanitizeSessionTitle, SessionNamer } from './sessionNaming';
 import { AgentDock, AgentPanel, Surface } from './agentPanel';
@@ -8,7 +9,7 @@ import * as vscode from 'vscode';
 import { agyCompactCommand, agyContextUsage, agyFileSnapshots, ChatDiffs, ContextUsage, FileSnapshot, pickChatName } from './chatActions';
 import { ChatDrafts, ChatIdentity, ChatModel, readChatModel, DraftImage, newChatIdentity, readDraftImages } from './chatDrafts';
 import { WorktreeCompletion, filterChatCompletions } from './chatCompletion';
-import { acpImageInput, chatImageDataUrl, parseChatImages, readWorktreeChatImage } from './chatImages';
+import { acpImageInput, chatImageDataUrl, hydrateUserRowImages, parseChatImages, readWorktreeChatImage } from './chatImages';
 import { ChatQueue, QueuedPrompt } from './chatQueue';
 import {
 	ApprovalForm,
@@ -399,6 +400,131 @@ export class AgyGui implements vscode.Disposable {
 		return this.queryHistory(preset, undefined, signal);
 	}
 
+	async readHistorySession(
+		cwd: string,
+		branch: string,
+		preset: Preset,
+		sessionId: string,
+		fallbackTitle?: string,
+	): Promise<SessionExportData> {
+		const open = this.matching(cwd).find(session => session.sessionId === sessionId);
+		if (open) {
+			return open.exportSessionData();
+		}
+		const name = process.platform === 'win32' && !path.extname(preset.executable) ? preset.executable + '.exe' : preset.executable;
+		const executable = await directExecutable(name);
+		const rows = new Map<string, Row>();
+		let sequence = 0;
+		let chunk: { kind: string; row: Row } | undefined;
+		const appendChunk = (kind: string, text: string) => {
+			if (chunk?.kind === kind) {
+				chunk.row.text += text;
+				return;
+			}
+			const label = kind === 'user_message_chunk' ? 'You' : kind === 'agent_thought_chunk' ? 'Reasoning' : 'Antigravity';
+			const row: Row = { id: `message:${++sequence}`, label, text, folded: kind === 'agent_thought_chunk' };
+			rows.set(row.id, row);
+			chunk = { kind, row };
+		};
+		const rpc = new StdioRpc({
+			executable, args: ['acp'], cwd, label: 'Antigravity ACP', jsonrpc: '2.0',
+			env: { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: 'true' },
+		}, event => {
+			if (event.method !== 'session/update') return;
+			if (string(event.params.sessionId) !== sessionId) return;
+			const update = record(event.params.update);
+			const kind = string(update?.sessionUpdate);
+			if (!update || !kind) return;
+			switch (kind) {
+				case 'plan': {
+					chunk = undefined;
+					const entries = Array.isArray(update.entries) ? update.entries : [];
+					const text = entries.flatMap(value => {
+						const entry = record(value);
+						return typeof entry?.content === 'string' ? [`${string(entry.status) ?? 'pending'} · ${entry.content}`] : [];
+					}).join('\n');
+					const row: Row = { id: `plan:${++sequence}`, label: 'Plan progress', text, folded: true };
+					rows.set(row.id, row);
+					break;
+				}
+				case 'user_message_chunk':
+				case 'agent_message_chunk':
+				case 'agent_thought_chunk': {
+					const content = record(update.content);
+					if (content?.type === 'image' && kind !== 'agent_thought_chunk') {
+						chunk = undefined;
+						try {
+							const [image] = parseChatImages([content]);
+							const row: Row = {
+								id: `message:${++sequence}`,
+								label: kind === 'user_message_chunk' ? 'You' : 'Antigravity',
+								text: '',
+								images: [chatImageDataUrl(image)],
+							};
+							rows.set(row.id, row);
+						} catch {
+							appendChunk(kind, '[Image unavailable]');
+						}
+					} else {
+						const text = content?.type === 'text' ? string(content.text) : content?.type === 'image' ? '[Image]' : undefined;
+						if (text) appendChunk(kind, text);
+					}
+					break;
+				}
+				case 'tool_call':
+				case 'tool_call_update': {
+					chunk = undefined;
+					const tool = string(update.toolCallId);
+					if (!tool) break;
+					const rowId = `tool:${tool}`;
+					const previous = rows.get(rowId);
+					const detail = Array.isArray(update.content) ? update.content.map(value => {
+						const block = record(value);
+						const content = record(block?.content);
+						if (block?.type === 'diff') return string(block.path);
+						return content?.type === 'text' ? string(content.text) : undefined;
+					}).filter(Boolean).join('\n').slice(0, 24000) : undefined;
+					rows.set(rowId, {
+						id: rowId,
+						label: 'Tool',
+						folded: true,
+						activityKind: string(update.kind) ?? previous?.activityKind,
+						text: string(update.title) ?? previous?.text ?? 'Tool call',
+						status: string(update.status) ?? previous?.status ?? (kind === 'tool_call' ? 'pending' : undefined),
+						detail: detail ?? previous?.detail,
+					});
+					break;
+				}
+			}
+		}, () => {}, () => {});
+		try {
+			const init = record(await rpc.request('initialize', {
+				protocolVersion: 1, clientInfo: { name: 'worktree_sidebar', title: 'Worktrees', version: this.version },
+				clientCapabilities: {},
+			}, 30000));
+			if (init?.protocolVersion !== 1 || record(init.agentCapabilities)?.loadSession !== true) {
+				throw new Error('This version of Antigravity ACP does not support loading sessions.');
+			}
+			await rpc.request('session/load', { cwd, mcpServers: [], sessionId }, 60000);
+			try {
+				restoreAgyImages(cwd, sessionId, rows.values());
+			} catch {
+				// Image restoration is optional for Markdown export.
+			}
+			const localName = this.drafts.name('agy', { key: sessionId, cwd, nativeId: sessionId })?.trim() || undefined;
+			return {
+				agent: 'agy',
+				title: localName || fallbackTitle,
+				branch,
+				cwd,
+				sessionId,
+				rows: [...rows.values()],
+			};
+		} finally {
+			rpc.close();
+		}
+	}
+
 	async pickHistory(node: WorktreeNode, preset: Preset, target?: 'sidebar' | 'editor'): Promise<void> {
 		const { items } = await this.listHistory(node.location, preset);
 		const item = await this.pickSession(items, worktreeName(node.entry));
@@ -732,6 +858,17 @@ class AgySession {
 		};
 	}
 
+	async exportSessionData(): Promise<SessionExportData> {
+		return {
+			agent: 'agy',
+			title: this.chatName,
+			branch: this.branch,
+			cwd: this.cwd,
+			sessionId: this.nativeId(),
+			rows: [...this.rows.values()],
+		};
+	}
+
 	focus(): void {
 		this.focused = performance.now();
 		this.panel.reveal();
@@ -830,6 +967,9 @@ class AgySession {
 					}
 				} catch (error) {
 					this.error = this.gui.report('Could not restore Antigravity images: ' + message(error));
+				}
+				for (const row of await hydrateUserRowImages(this.rows.values())) {
+					this.changed.add(row);
 				}
 				if (this.replayTurn) {
 					this.activity.load(this.replayTurn, 'completed');
@@ -1226,12 +1366,14 @@ class AgySession {
 		if (this.approvals.size) {
 			return;
 		}
-		const choice = await vscode.window.showQuickPick(['Rename chat', 'Generate title with AI', 'Compact context', 'View worktree diff'],
+		const choice = await vscode.window.showQuickPick(['Rename chat', 'Generate title with AI', 'Export to Markdown', 'Compact context', 'View worktree diff'],
 			{ title: 'Antigravity Chat' }, this.cancellation.token);
 		if (this.closed) {
 			return;
 		}
-		if (choice === 'View worktree diff') {
+		if (choice === 'Export to Markdown') {
+			await exportSessionToMarkdown(() => this.exportSessionData(), this.cancellation.token);
+		} else if (choice === 'View worktree diff') {
 			await this.verifyDirectory();
 			await this.gui.diffs.openWorktree(this.cwd);
 		} else if (choice === 'Rename chat') {

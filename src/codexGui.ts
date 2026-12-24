@@ -1,4 +1,5 @@
 import { HistoryEntry, HistoryPage, historyTime } from './sessionHistory';
+import { exportSessionToMarkdown, SessionExportData } from './sessionExport';
 import { sanitizeSessionTitle, SessionNamer } from './sessionNaming';
 import { AgentDock, AgentPanel, Surface } from './agentPanel';
 import { ChatDriver, HandoffMessage, HandoffSnapshot } from './handoff';
@@ -15,7 +16,7 @@ import {
 import { ChatDiffs, ContextUsage, codexContextUsage, codexDeepLink, compactCodexChat, forkCodexChat, pickChatName, renameCodexChat, revertCodexChat } from './chatActions';
 import { ChatDrafts, ChatIdentity, ChatModel, readChatModel, DraftImage, newChatIdentity, readDraftImages } from './chatDrafts';
 import { droppedWorktreeFile, WorktreeCompletion, filterChatCompletions, codexSkillCompletions, CodexSkillCompletion } from './chatCompletion';
-import { codexImageInput, readWorktreeChatImage } from './chatImages';
+import { codexImageInput, hydrateUserRowImages, readWorktreeChatImage } from './chatImages';
 import { ChatQueue, QueuedPrompt } from './chatQueue';
 import {
 	ApprovalForm,
@@ -76,13 +77,18 @@ export function extractCodexTurnPair(turns: readonly unknown[]): { userMessage?:
 		const items = Array.isArray(turn?.items) ? turn.items : [];
 		for (const item of items) {
 			const row = toRow(turnId, item);
-			if (!row || !row.text.trim()) {
+			if (!row) {
+				continue;
+			}
+			const rowText = row.text.trim()
+				|| (row.label === 'You' && (row.images?.length || row.localImages?.length) ? '[Image]' : '');
+			if (!rowText) {
 				continue;
 			}
 			if (!userMessage && row.label === 'You') {
-				userMessage = row.text.trim();
+				userMessage = rowText;
 			} else if (!assistantReply && !row.folded && row.label !== 'You') {
-				assistantReply = row.text.trim();
+				assistantReply = rowText;
 			}
 			if (userMessage && assistantReply) {
 				return { userMessage, assistantReply };
@@ -489,6 +495,83 @@ export class CodexGui implements vscode.Disposable {
 		}
 	}
 
+	async readFullThread(
+		cwd: string,
+		branch: string,
+		preset: Preset,
+		threadId: string,
+		fallbackTitle?: string,
+	): Promise<SessionExportData> {
+		const open = this.matchingByThread(cwd, threadId);
+		if (open && !open.closed) {
+			return open.exportSessionData();
+		}
+		const name = process.platform === 'win32' && !path.extname(preset.executable) ? preset.executable + '.exe' : preset.executable;
+		const executable = await directExecutable(name);
+		const server = await this.server(executable);
+		try {
+			const { rows, title } = await this.fetchThreadRows(server, threadId);
+			const localName = this.drafts.name('codex', { key: threadId, cwd, nativeId: threadId })?.trim() || undefined;
+			return {
+				agent: 'codex',
+				title: title || localName || fallbackTitle,
+				branch,
+				cwd,
+				sessionId: threadId,
+				rows,
+			};
+		} finally {
+			this.idle(executable);
+		}
+	}
+
+	async fetchThreadRows(server: Server, threadId: string): Promise<{ rows: Row[]; title?: string }> {
+		let turns: unknown[] = [];
+		let title: string | undefined;
+		try {
+			const read = record(record(await server.rpc.request('thread/read', { threadId, includeTurns: true }, 30000))?.thread);
+			title = string(read?.name)?.trim() || undefined;
+			if (Array.isArray(read?.turns)) {
+				turns = read.turns;
+			}
+		} catch {
+			// Fall back to paginated turn listing below.
+		}
+		if (!turns.length) {
+			let cursor: string | null | undefined = undefined;
+			const seenCursors = new Set<string>();
+			for (let pageIndex = 0; pageIndex < 100; pageIndex++) {
+				const list = page(await server.rpc.request('thread/turns/list', {
+					threadId, cursor, limit: 50, itemsView: 'full', sortDirection: 'asc',
+				}, 30000));
+				turns.push(...list.data);
+				if (!list.nextCursor || seenCursors.has(list.nextCursor)) {
+					break;
+				}
+				seenCursors.add(list.nextCursor);
+				cursor = list.nextCursor;
+			}
+		}
+		const rows: Row[] = [];
+		const seenIds = new Set<string>();
+		for (const value of turns) {
+			const turn = record(value);
+			const turnId = string(turn?.id);
+			if (!turnId || !Array.isArray(turn?.items)) {
+				continue;
+			}
+			for (const item of turn.items) {
+				const row = toRow(turnId, item);
+				if (row && !seenIds.has(row.id)) {
+					seenIds.add(row.id);
+					row.turnId = turnId;
+					rows.push(row);
+				}
+			}
+		}
+		return { rows, title };
+	}
+
 	async renameThread(cwd: string, preset: Preset, threadId: string, title: string): Promise<void> {
 		const trimmed = title.trim();
 		if (!trimmed) {
@@ -814,11 +897,13 @@ class CodexSession {
 		let userMessage: string | undefined;
 		let assistantReply: string | undefined;
 		for (const row of this.transcript.all()) {
-			if (!row.text.trim()) continue;
+			const rowText = row.text.trim()
+				|| (row.label === 'You' && (row.images?.length || row.localImages?.length) ? '[Image]' : '');
+			if (!rowText) continue;
 			if (!userMessage && row.label === 'You') {
-				userMessage = row.text.trim();
+				userMessage = rowText;
 			} else if (!assistantReply && !row.folded && row.label !== 'You') {
-				assistantReply = row.text.trim();
+				assistantReply = rowText;
 			}
 			if (userMessage && assistantReply) break;
 		}
@@ -957,6 +1042,33 @@ class CodexSession {
 		};
 	}
 
+	async exportSessionData(): Promise<SessionExportData> {
+		let rows = this.transcript.all();
+		let title = this.chatName;
+		if (this.threadId && this.historyCursor !== null) {
+			try {
+				const server = await this.attach();
+				if (!this.closed && this.threadId) {
+					const full = await this.gui.fetchThreadRows(server, this.threadId);
+					if (full.rows.length >= rows.length) {
+						rows = full.rows;
+					}
+					title = title || full.title;
+				}
+			} catch {
+				// Fall back to currently loaded rows when full fetch is unavailable.
+			}
+		}
+		return {
+			agent: 'codex',
+			title,
+			branch: this.branch,
+			cwd: this.cwd,
+			sessionId: this.nativeId(),
+			rows,
+		};
+	}
+
 	focus(): void {
 		if (this.closed) {
 			throw new Error('This Codex editor has closed. Open the session menu again.');
@@ -1084,7 +1196,9 @@ class CodexSession {
 				this.turn = id;
 			}
 		}
-		this.olderRows = [...this.transcript.prepend(result.data), ...this.olderRows];
+		const prepended = this.transcript.prepend(result.data);
+		await hydrateUserRowImages(prepended);
+		this.olderRows = [...prepended, ...this.olderRows];
 	}
 
 	private skillCatalog(): Promise<CodexSkillCompletion[]> {
@@ -1502,9 +1616,13 @@ class CodexSession {
 		if (this.turn) {
 			return;
 		}
-		const choices = ['Rename chat', 'Generate title with AI', 'Compact context', 'Fork chat', 'Copy deep link', 'View worktree diff'];
+		const choices = ['Rename chat', 'Generate title with AI', 'Export to Markdown', 'Compact context', 'Fork chat', 'Copy deep link', 'View worktree diff'];
 		const choice = await vscode.window.showQuickPick(choices, { title: 'Codex Chat' }, this.cancellation.token);
 		if (!choice || this.closed) {
+			return;
+		}
+		if (choice === 'Export to Markdown') {
+			await exportSessionToMarkdown(() => this.exportSessionData(), this.cancellation.token);
 			return;
 		}
 		if (choice === 'View worktree diff') {
@@ -1741,10 +1859,27 @@ class CodexSession {
 				this.pending.delete(JSON.stringify(params.requestId));
 				this.approvalsChanged = true;
 				break;
-			default:
+			default: {
 				if (!this.transcript.event(method, params)) {
 					return;
 				}
+				if ((method === 'item/started' || method === 'item/completed') && record(params.item)?.type === 'userMessage') {
+					const turnId = string(params.turnId);
+					const itemId = string(record(params.item)?.id);
+					const row = turnId && itemId ? this.transcript.get(JSON.stringify([turnId, itemId])) : undefined;
+					if (row?.label === 'You') {
+						void hydrateUserRowImages([row]).then(updated => {
+							if (updated.length && !this.closed) {
+								for (const changed of updated) {
+									this.transcript.markChanged(changed);
+								}
+								this.schedule();
+							}
+						});
+					}
+				}
+				break;
+			}
 		}
 		this.schedule();
 		this.drainQueue();
