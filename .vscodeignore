@@ -8,7 +8,6 @@ pnpm-lock.yaml
 pnpm-workspace.yaml
 .gitignore
 .github/**
-docs/ade/**
 *.vsix
 
 VERIFICATION.md
