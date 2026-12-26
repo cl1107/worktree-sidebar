@@ -13,7 +13,7 @@ import {
 	codexLaunchPermission, CodexPermission, codexPermissionLabel, codexPermissionPicker, CodexSkill, codexTurnPermission, readCodexPermission,
 	copyResponse, withFileReferences,
 } from './chatComposer';
-import { ChatDiffs, ContextUsage, codexContextUsage, codexDeepLink, compactCodexChat, forkCodexChat, pickChatName, renameCodexChat, revertCodexChat } from './chatActions';
+import { ChatDiffs, ContextUsage, codexContextUsage, codexDeepLink, compactCodexChat, copySessionId, forkCodexChat, pickChatName, renameCodexChat, revertCodexChat } from './chatActions';
 import { ChatDrafts, ChatIdentity, ChatModel, readChatModel, DraftImage, newChatIdentity, readDraftImages } from './chatDrafts';
 import { droppedWorktreeFile, WorktreeCompletion, filterChatCompletions, codexSkillCompletions, CodexSkillCompletion } from './chatCompletion';
 import { codexImageInput, hydrateUserRowImages, readWorktreeChatImage } from './chatImages';
@@ -841,6 +841,7 @@ class CodexSession {
 	private effectiveModel?: ChatModel;
 	private modelCatalog?: CodexModelOption[];
 	private loadingModels = false;
+	private showingChatActions = false;
 	private prewarming = false;
 	private error?: string;
 
@@ -1370,7 +1371,9 @@ class CodexSession {
 				break;
 			}
 			case 'chatActions':
-				this.run(() => this.chatActions());
+				if (!this.closed && !this.showingChatActions) {
+					void this.chatActions();
+				}
 				break;
 			case 'openDiff': {
 				const id = string(input.id);
@@ -1613,51 +1616,78 @@ class CodexSession {
 	}
 
 	private async chatActions(): Promise<void> {
-		if (this.turn) {
-			return;
-		}
-		const choices = ['Rename chat', 'Generate title with AI', 'Export to Markdown', 'Compact context', 'Fork chat', 'Copy deep link', 'View worktree diff'];
-		const choice = await vscode.window.showQuickPick(choices, { title: 'Codex Chat' }, this.cancellation.token);
-		if (!choice || this.closed) {
-			return;
-		}
-		if (choice === 'Export to Markdown') {
-			await exportSessionToMarkdown(() => this.exportSessionData(), this.cancellation.token);
-			return;
-		}
-		if (choice === 'View worktree diff') {
-			await this.verifyDirectory();
-			await this.gui.diffs.openWorktree(this.cwd);
-			return;
-		}
-		if (choice === 'Copy deep link') {
-			if (!this.threadId) {
-				void vscode.window.showInformationMessage('Start a chat first to copy its deep link.');
+		this.showingChatActions = true;
+		try {
+			const busy = Boolean(this.turn || this.operation || this.pending.size || this.interrupting);
+			const choices = [
+				'Copy session ID',
+				'Rename chat',
+				'Generate title with AI',
+				'Export to Markdown',
+				...(!busy ? ['Compact context', 'Fork chat'] : []),
+				'Copy deep link',
+				'View worktree diff',
+			];
+			const choice = await vscode.window.showQuickPick(choices, { title: 'Codex Chat' }, this.cancellation.token);
+			if (!choice || this.closed) {
 				return;
 			}
-			const link = codexDeepLink(this.threadId);
-			await vscode.env.clipboard.writeText(link);
-			void vscode.window.showInformationMessage(`Copied deep link: ${link}`);
-			return;
-		}
-		if (choice === 'Rename chat') {
-			const name = await pickChatName(this.chatName ?? '', this.cancellation.token);
-			if (name && !this.closed) {
-				await this.persistTitle(name);
+			if (choice === 'Copy session ID') {
+				await copySessionId(this.nativeId() ?? this.threadId ?? this.chat.nativeId);
+				return;
 			}
-			return;
-		}
-		if (choice === 'Generate title with AI') {
-			await this.generateTitleNow();
-			return;
-		}
-		if (choice === 'Fork chat') {
-			await this.forkOrRewind('fork');
-			return;
-		}
-		if (this.threadId) {
-			const server = await this.attach();
-			await compactCodexChat(server.rpc, this.threadId);
+			if (choice === 'Export to Markdown') {
+				await exportSessionToMarkdown(() => this.exportSessionData(), this.cancellation.token);
+				return;
+			}
+			if (choice === 'View worktree diff') {
+				await this.verifyDirectory();
+				await this.gui.diffs.openWorktree(this.cwd);
+				return;
+			}
+			if (choice === 'Copy deep link') {
+				const threadId = this.threadId ?? this.chat.nativeId;
+				if (!threadId) {
+					void vscode.window.showInformationMessage('Start a chat first to copy its deep link.');
+					return;
+				}
+				const link = codexDeepLink(threadId);
+				await vscode.env.clipboard.writeText(link);
+				void vscode.window.showInformationMessage(`Copied deep link: ${link}`);
+				return;
+			}
+			if (choice === 'Rename chat') {
+				const name = await pickChatName(this.chatName ?? '', this.cancellation.token);
+				if (name && !this.closed) {
+					await this.persistTitle(name);
+				}
+				return;
+			}
+			if (choice === 'Generate title with AI') {
+				await this.generateTitleNow();
+				return;
+			}
+			if (choice === 'Fork chat') {
+				this.run(() => this.forkOrRewind('fork'));
+				return;
+			}
+			if (choice === 'Compact context' && this.threadId && !this.turn && !this.pending.size) {
+				this.run(async () => {
+					if (!this.threadId || this.turn || this.pending.size) {
+						return;
+					}
+					const server = await this.attach();
+					if (this.threadId && !this.closed) {
+						await compactCodexChat(server.rpc, this.threadId);
+					}
+				});
+			}
+		} catch (error) {
+			if (!this.closed) {
+				void vscode.window.showErrorMessage(this.gui.report(error));
+			}
+		} finally {
+			this.showingChatActions = false;
 		}
 	}
 

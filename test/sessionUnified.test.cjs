@@ -878,3 +878,69 @@ test('Copilot question submissions report invalid answers and rejected dispatche
 	assert.deepEqual(panel.webview.posted.at(-1), { type: 'approvalReset', key, error: 'Agent Host rejected the answer.' });
 	gui.dispose();
 });
+
+test('UnifiedGui newChat supports default current worktree, switching agent in current worktree, and launching in another worktree', async () => {
+	createdPanels.length = 0;
+	const dock = new agentPanelMod.AgentDock(createContext());
+	const errors = [];
+	const openNewCalls = [];
+	const backend = {
+		attachSurface(proxy, cwd, branch, ...rest) {
+			const { chat } = rest.at(-1);
+			return {
+				chat,
+				nativeId: () => chat.nativeId,
+				hasConversation: () => false,
+				handoffSnapshot: () => ({ draft: '', files: [], messages: [] }),
+			};
+		},
+	};
+	const gui = new unifiedGuiMod.UnifiedGui(
+		{ toString: () => 'ext' },
+		dock,
+		backend,
+		backend,
+		backend,
+		agent => agent,
+		async () => {},
+		() => {},
+		{ error: msg => errors.push(msg) },
+		async (agent, cwd, target) => {
+			openNewCalls.push({ agent, cwd, target });
+			if (cwd === '/wt/missing') throw new Error('This worktree is no longer available.');
+			await gui.open(cwd, path.basename(cwd), { agent, target });
+		},
+	);
+
+	const initial = await gui.open('/wt/main', 'main', { agent: 'agy', target: 'editor' });
+	assert.equal(createdPanels.length, 1);
+
+	// 1. Plain newChat keeps current worktree + current agent
+	initial.panel.webview.emit({ type: 'newChat' });
+	await new Promise(resolve => setImmediate(resolve));
+	assert.equal(createdPanels.length, 2);
+	assert.match(createdPanels[1].title, /^Antigravity · main/);
+	assert.equal(openNewCalls.length, 0);
+
+	// 2. Custom agent in current worktree opens new session with that agent
+	initial.panel.webview.emit({ type: 'newChat', cwd: '/wt/main', agent: 'codex' });
+	await new Promise(resolve => setImmediate(resolve));
+	assert.equal(createdPanels.length, 3);
+	assert.match(createdPanels[2].title, /^Codex · main/);
+	assert.equal(openNewCalls.length, 0);
+
+	// 3. Custom worktree + agent delegates to onOpenNew for checkout verification
+	initial.panel.webview.emit({ type: 'newChat', cwd: '/wt/feat', agent: 'copilot' });
+	await new Promise(resolve => setImmediate(resolve));
+	assert.deepEqual(openNewCalls, [{ agent: 'copilot', cwd: '/wt/feat', target: 'editor' }]);
+	assert.equal(createdPanels.length, 4);
+	assert.match(createdPanels[3].title, /^Copilot · feat/);
+
+	// 4. Unavailable worktree reports error cleanly without creating a panel
+	initial.panel.webview.emit({ type: 'newChat', cwd: '/wt/missing', agent: 'codex' });
+	await new Promise(resolve => setImmediate(resolve));
+	assert.equal(createdPanels.length, 4);
+	assert.match(errors.at(-1), /no longer available/);
+
+	gui.dispose();
+});

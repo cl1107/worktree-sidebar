@@ -78,6 +78,16 @@ export async function activate(context: vscode.ExtensionContext) {
 	});
 	const queue = new RepositoryQueue();
 	let sessionManager!: SessionManager;
+	async function openNewWorktreeChat(agent: ChatAgent, cwd: string, target?: 'sidebar' | 'editor'): Promise<void> {
+		const node = tree.activeWorktree(cwd);
+		if (!node || node.location !== cwd) {
+			throw new Error('This worktree is no longer available.');
+		}
+		await queue.run(node.parent.repo.id, async () => {
+			const { entry, location } = await verifyCheckoutNode(node);
+			await unified.open(location, worktreeName(entry), { agent, target });
+		});
+	}
 	const unified = new UnifiedGui(
 		context.extensionUri,
 		dock,
@@ -89,12 +99,12 @@ export async function activate(context: vscode.ExtensionContext) {
 			if (target === 'sidebar') return dock.history(cwd);
 			await sessionManager.pickSessionSearch({
 				cwd,
-				target,
 				title: `Sessions · ${branch}`,
 			});
 		},
 		() => tree.changed.fire(undefined),
 		log,
+		openNewWorktreeChat,
 	);
 	async function verifyCheckoutNode(node: WorktreeNode): Promise<{ node: WorktreeNode; entry: Worktree; location: string }> {
 		const entry = await node.parent.repo.get(node.entry.path);
@@ -441,23 +451,16 @@ export async function activate(context: vscode.ExtensionContext) {
 					if (location !== cwd) {
 						throw new Error('The worktree directory changed.');
 					}
+					const editor = !target ? dock.activeEditor(unifiedWebviewType) : undefined;
 					await unified.open(location, worktreeName(entry), {
 						agent,
 						nativeId: sessionId,
-						target,
+						reuseEditor: editor,
+						target: target ?? (editor ? 'editor' : dock.current?.visible ? 'sidebar' : undefined),
 					});
 				});
 			},
-			openNew: async (agent, cwd, target) => {
-				const node = tree.activeWorktree(cwd);
-				if (!node || node.location !== cwd) {
-					throw new Error('This worktree is no longer available.');
-				}
-				await queue.run(node.parent.repo.id, async () => {
-					const { entry, location } = await verifyCheckoutNode(node);
-					await unified.open(location, worktreeName(entry), { agent, target });
-				});
-			},
+			openNew: openNewWorktreeChat,
 			generateTitle: generateTitleForSummary,
 			backfillCodexTitles: backfillCodexHistoryTitles,
 		},
@@ -690,11 +693,13 @@ export async function activate(context: vscode.ExtensionContext) {
 	register<SessionNode>('undockSession', node => {
 		if (node?.summary?.panel?.inSidebar) node.summary.panel.move();
 	});
-	register<SessionNode>('dockHistorySession', async node => {
-		if (node?.summary) {
-			await sessionManager.focusSession(node.summary, 'sidebar');
-		}
-	});
+	for (const [command, target] of [['dockHistorySession', 'sidebar'], ['editorHistorySession', 'editor']] as const) {
+		register<SessionNode | { historyItemId: string }>(command, async node => {
+			if (!node) return;
+			if ('historyItemId' in node) return dock.openHistoryItem(node.historyItemId, target);
+			if (node.summary) await sessionManager.focusSession(node.summary, target);
+		});
+	}
 	register<SessionNode>('closeSession', node => {
 		if (node?.summary?.panel) node.summary.panel.dispose(true);
 		else if (node?.summary?.terminal) node.summary.terminal.dispose();
@@ -1012,7 +1017,7 @@ export async function activate(context: vscode.ExtensionContext) {
 				autoSendText: text,
 			});
 		},
-		async openRecent(item) {
+		async openRecent(item, target = 'sidebar') {
 			if (item.state === 'active') {
 				const active = sessionManager.activeSessions(item.cwd).find(candidate => candidate.id === item.id);
 				if (active) {
@@ -1021,7 +1026,7 @@ export async function activate(context: vscode.ExtensionContext) {
 				}
 			}
 			if (item.nativeId && (item.agent === 'codex' || item.agent === 'agy' || item.agent === 'copilot')) {
-				await sessionManager.resumeHistory(item.agent, item.cwd, item.nativeId, 'sidebar');
+				await sessionManager.resumeHistory(item.agent, item.cwd, item.nativeId, target);
 				return;
 			}
 			throw new Error('This session is no longer available.');

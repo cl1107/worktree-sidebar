@@ -6,7 +6,7 @@ import { AgentDock, AgentPanel, Surface } from './agentPanel';
 import { ChatDriver, HandoffMessage, HandoffSnapshot } from './handoff';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
-import { agyCompactCommand, agyContextUsage, agyFileSnapshots, ChatDiffs, ContextUsage, FileSnapshot, pickChatName } from './chatActions';
+import { agyCompactCommand, agyContextUsage, agyFileSnapshots, ChatDiffs, ContextUsage, copySessionId, FileSnapshot, pickChatName } from './chatActions';
 import { ChatDrafts, ChatIdentity, ChatModel, readChatModel, DraftImage, newChatIdentity, readDraftImages } from './chatDrafts';
 import { WorktreeCompletion, filterChatCompletions } from './chatCompletion';
 import { acpImageInput, chatImageDataUrl, hydrateUserRowImages, parseChatImages, readWorktreeChatImage } from './chatImages';
@@ -625,6 +625,7 @@ class AgySession {
 	private prewarming = false;
 	private applyingModel = false;
 	private choosingPermission = false;
+	private showingChatActions = false;
 	private pendingPermission?: AgyPermissionChoice;
 	private pendingModel?: string;
 	private pendingEffort?: string;
@@ -1260,7 +1261,9 @@ class AgySession {
 				this.run(() => this.history());
 				break;
 			case 'chatActions':
-				this.run(() => this.chatActions());
+				if (!this.closed && !this.showingChatActions) {
+					void this.chatActions();
+				}
 				break;
 			case 'openDiff': {
 				const id = string(input.id);
@@ -1363,25 +1366,42 @@ class AgySession {
 	}
 
 	private async chatActions(): Promise<void> {
-		if (this.approvals.size) {
-			return;
-		}
-		const choice = await vscode.window.showQuickPick(['Rename chat', 'Generate title with AI', 'Export to Markdown', 'Compact context', 'View worktree diff'],
-			{ title: 'Antigravity Chat' }, this.cancellation.token);
-		if (this.closed) {
-			return;
-		}
-		if (choice === 'Export to Markdown') {
-			await exportSessionToMarkdown(() => this.exportSessionData(), this.cancellation.token);
-		} else if (choice === 'View worktree diff') {
-			await this.verifyDirectory();
-			await this.gui.diffs.openWorktree(this.cwd);
-		} else if (choice === 'Rename chat') {
-			await this.renameInteractive();
-		} else if (choice === 'Generate title with AI') {
-			await this.generateTitleNow();
-		} else if (choice === 'Compact context' && this.sessionId) {
-			await this.prompt({ id: '', text: agyCompactCommand, input: { files: [], images: [] } }, false);
+		this.showingChatActions = true;
+		try {
+			const busy = this.busy || this.prompting || this.approvals.size > 0;
+			const choices = [
+				'Copy session ID',
+				'Rename chat',
+				'Generate title with AI',
+				'Export to Markdown',
+				...(!busy && this.sessionId ? ['Compact context'] : []),
+				'View worktree diff',
+			];
+			const choice = await vscode.window.showQuickPick(choices,
+				{ title: 'Antigravity Chat' }, this.cancellation.token);
+			if (!choice || this.closed) {
+				return;
+			}
+			if (choice === 'Copy session ID') {
+				await copySessionId(this.nativeId() ?? this.sessionId ?? this.chat.nativeId);
+			} else if (choice === 'Export to Markdown') {
+				await exportSessionToMarkdown(() => this.exportSessionData(), this.cancellation.token);
+			} else if (choice === 'View worktree diff') {
+				await this.verifyDirectory();
+				await this.gui.diffs.openWorktree(this.cwd);
+			} else if (choice === 'Rename chat') {
+				await this.renameInteractive();
+			} else if (choice === 'Generate title with AI') {
+				await this.generateTitleNow();
+			} else if (choice === 'Compact context' && this.sessionId && !this.approvals.size && !this.prompting) {
+				this.run(() => this.prompt({ id: '', text: agyCompactCommand, input: { files: [], images: [] } }, false));
+			}
+		} catch (error) {
+			if (!this.closed) {
+				void vscode.window.showErrorMessage(this.gui.report(error));
+			}
+		} finally {
+			this.showingChatActions = false;
 		}
 	}
 
@@ -2034,8 +2054,17 @@ class AgySession {
 			efforts: this.options.pickerOptions('thought_level'),
 			effortLabel: 'Thinking level',
 		};
+		const inflightImages = this.draftPrompt?.input.images.length
+			? new Set(this.draftPrompt.input.images.map(image => image.id))
+			: undefined;
+		const resetDraft = reset
+			? (this.draftPrompt && this.draftText === this.draftPrompt.text ? '' : this.draftText)
+			: undefined;
+		const resetDraftImages = reset
+			? (inflightImages ? this.draftImages.filter(image => !inflightImages.has(image.id)) : this.draftImages)
+			: undefined;
 		void this.panel.webview.postMessage({
-			type: 'update', reset, chat: this.chat, draft: reset ? this.draftText : undefined, draftImages: reset ? this.draftImages : undefined, rows, deltas: deltas?.length ? deltas : undefined, sent: this.sent, queue: this.queue.view(), attachments: [...this.references], approvals: [...this.approvals.values()].map(approval => approval.view),
+			type: 'update', reset, chat: this.chat, draft: resetDraft, draftImages: resetDraftImages, rows, deltas: deltas?.length ? deltas : undefined, sent: this.sent, queue: this.queue.view(), attachments: [...this.references], approvals: [...this.approvals.values()].map(approval => approval.view),
 			turns: this.activity.drain(reset), activeTurn: this.activeTurn,
 			state: {
 				model: shownModel ? { model: shownModel.label, effort: shownEffort?.label } : this.attached ? undefined : this.selectedModel,

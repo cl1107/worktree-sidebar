@@ -54,8 +54,17 @@ export type PendingSubmission = {
 	startedAt: number;
 	revised: boolean;
 	sawBusy: boolean;
+	turnConfirmed?: boolean;
 	optimisticTurnId?: string;
 	optimisticEntryId?: string;
+};
+
+type TimedOutSubmission = {
+	id: string;
+	text: string;
+	images: DraftImage[];
+	files: string[];
+	revised: boolean;
 };
 
 export type CompletionToken = {
@@ -140,7 +149,7 @@ export function createChatStore(boot: BootConfig, options?: { sendAckTimeoutMs?:
 	const [completionPending, setCompletionPending] = createSignal(false);
 	const [fileDragging, setFileDragging] = createSignal(false);
 
-	const [openMenu, setOpenMenu] = createSignal<'agent' | 'model' | 'effort' | 'permission' | null>(null);
+	const [openMenu, setOpenMenu] = createSignal<'agent' | 'model' | 'effort' | 'permission' | 'newChat' | null>(null);
 	const [switchingAgent, setSwitchingAgent] = createSignal(false);
 	let pendingAutoSend: { text: string; images: DraftImage[] } | undefined;
 	let launchAutoSendSeen = false;
@@ -177,8 +186,13 @@ export function createChatStore(boot: BootConfig, options?: { sendAckTimeoutMs?:
 	let receivedDraft = false;
 	let draftTimer: ReturnType<typeof setTimeout> | undefined;
 	let pendingAckTimer: ReturnType<typeof setTimeout> | undefined;
+	let timedOutSubmission: TimedOutSubmission | undefined;
 	let lastPersistedDraft = saved?.draft ?? '';
 	let elapsedInterval: ReturnType<typeof setInterval> | undefined;
+
+	function shouldArmPendingAckTimer(pending: PendingSubmission): boolean {
+		return !document.hidden && !(pending.mode === 'send' && pending.turnConfirmed);
+	}
 
 	function clearPendingAckTimer(): void {
 		if (pendingAckTimer !== undefined) {
@@ -189,12 +203,19 @@ export function createChatStore(boot: BootConfig, options?: { sendAckTimeoutMs?:
 
 	function armPendingAckTimer(submissionId: string): void {
 		clearPendingAckTimer();
-		if (sendAckTimeoutMs <= 0) return;
+		if (sendAckTimeoutMs <= 0 || document.hidden) return;
 		pendingAckTimer = setTimeout(() => {
 			pendingAckTimer = undefined;
 			if (disposed) return;
 			const pending = pendingSubmission();
-			if (!pending || pending.id !== submissionId) return;
+			if (!pending || pending.id !== submissionId || !shouldArmPendingAckTimer(pending)) return;
+			timedOutSubmission = {
+				id: pending.id,
+				text: pending.text,
+				images: pending.images,
+				files: pending.files,
+				revised: pending.revised,
+			};
 			setStore((draft) => {
 				rollbackPendingSubmission(draft, pending);
 			});
@@ -246,6 +267,9 @@ export function createChatStore(boot: BootConfig, options?: { sendAckTimeoutMs?:
 		const pending = pendingSubmission();
 		if (pending && !pending.revised) {
 			setPendingSubmission({ ...pending, revised: true });
+		}
+		if (timedOutSubmission && !timedOutSubmission.revised) {
+			timedOutSubmission.revised = true;
 		}
 		setPromptText(next);
 		if (report) {
@@ -668,6 +692,9 @@ export function createChatStore(boot: BootConfig, options?: { sendAckTimeoutMs?:
 			return;
 		}
 		if (update.type === 'sendRejected') {
+			if (timedOutSubmission?.id === update.submission) {
+				timedOutSubmission = undefined;
+			}
 			const pending = pendingSubmission();
 			if (pending && pending.id === update.submission) {
 				setStore((draft) => {
@@ -687,7 +714,10 @@ export function createChatStore(boot: BootConfig, options?: { sendAckTimeoutMs?:
 			chatIdentity = update.chat;
 			persistedAgent = update.state?.agentId ?? persistedAgent;
 			let nextDraft = promptText();
-			if (identityChanged) pendingAutoSend = undefined;
+			if (identityChanged) {
+				pendingAutoSend = undefined;
+				timedOutSubmission = undefined;
+			}
 			if (!receivedDraft || (identityChanged && update.reset)) {
 				const currentPending = pendingSubmission();
 				if (typeof update.draft === 'string' && (!promptText() || currentPending || identityChanged)) {
@@ -764,6 +794,11 @@ export function createChatStore(boot: BootConfig, options?: { sendAckTimeoutMs?:
 					pending = { ...pending, optimisticTurnId: incomingTurnId };
 					setPendingSubmission(pending);
 				}
+			}
+			if (pending?.mode === 'send' && update.activeTurn && !pending.turnConfirmed) {
+				clearPendingAckTimer();
+				pending = { ...pending, turnConfirmed: true };
+				setPendingSubmission(pending);
 			}
 
 			if (hasOlderRows && update.older) {
@@ -910,6 +945,7 @@ export function createChatStore(boot: BootConfig, options?: { sendAckTimeoutMs?:
 
 			// Reconcile acknowledged submission
 			if (pending && update.sent === pending.id) {
+				timedOutSubmission = undefined;
 				const remainingImages = draftImages().filter(img => !pending!.images.some(sent => sent.id === img.id));
 				setDraftImages(remainingImages);
 				postMessage({ type: 'draftImages', images: remainingImages });
@@ -925,6 +961,27 @@ export function createChatStore(boot: BootConfig, options?: { sendAckTimeoutMs?:
 				clearPendingAckTimer();
 				setPendingSubmission(undefined);
 				pending = undefined;
+			} else if (timedOutSubmission && update.sent === timedOutSubmission.id) {
+				const late = timedOutSubmission;
+				timedOutSubmission = undefined;
+				const currentImages = draftImages();
+				const remainingImages = currentImages.filter(img => !late.images.some(sent => sent.id === img.id));
+				if (remainingImages.length !== currentImages.length) {
+					setDraftImages(remainingImages);
+					postMessage({ type: 'draftImages', images: remainingImages });
+				}
+				let nextDraftText = promptText();
+				if (!late.revised && nextDraftText === late.text) {
+					nextDraftText = '';
+					setPromptText('');
+					lastPersistedDraft = '';
+					postMessage({ type: 'draft', text: '' });
+				}
+				if (!update.attachments && late.files.length) {
+					const sentFiles = new Set(late.files);
+					draft.attachments = draft.attachments.filter(file => !sentFiles.has(file));
+				}
+				saveWebviewState(nextDraftText, undefined);
 			}
 
 			if (update.state) {
@@ -990,6 +1047,7 @@ export function createChatStore(boot: BootConfig, options?: { sendAckTimeoutMs?:
 		flushDraftPersist(false);
 
 		pendingAutoSend = undefined;
+		timedOutSubmission = undefined;
 		const id = crypto.randomUUID();
 		const startedAt = Date.now();
 		const files = [...store.attachments];
@@ -1314,8 +1372,15 @@ export function createChatStore(boot: BootConfig, options?: { sendAckTimeoutMs?:
 			const handleVisibility = () => {
 				if (document.hidden) {
 					flushDraftPersist(true);
-				} else if (effectiveActiveTurn()) {
-					setNowMs(Date.now());
+					clearPendingAckTimer();
+				} else {
+					if (effectiveActiveTurn()) {
+						setNowMs(Date.now());
+					}
+					const pending = pendingSubmission();
+					if (pending && shouldArmPendingAckTimer(pending)) {
+						armPendingAckTimer(pending.id);
+					}
 				}
 			};
 			const handlePageHide = () => flushDraftPersist(true);

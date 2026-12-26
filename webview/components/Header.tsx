@@ -1,7 +1,8 @@
 import { Show } from 'solid-js';
 import type { JSX } from '@solidjs/web';
-import { CloseIcon, HistoryIcon, MoreIcon, PlusIcon } from '../icons';
+import { CloseIcon, HistoryIcon, MoreIcon } from '../icons';
 import { useChat } from '../store/chatStore';
+import { NewChatLauncher } from './NewChatLauncher';
 
 export function Header(): JSX.Element {
 	const chat = useChat();
@@ -14,16 +15,7 @@ export function Header(): JSX.Element {
 				<strong id="chat-title" data-branch={chat.boot.branch}>{chat.chatTitle()}</strong>
 			</div>
 			<div class="header-actions">
-				<button
-					id="new-chat"
-					class="ghost"
-					type="button"
-					title={chat.boot.sidebarId ? 'Start a new chat and keep this one in the background' : 'Start a new chat'}
-					onClick={() => chat.postMessage({ type: 'newChat' })}
-				>
-					<PlusIcon />
-					<span>New chat</span>
-				</button>
+				<NewChatLauncher />
 				<button
 					id="history"
 					class="ghost"
@@ -41,7 +33,7 @@ export function Header(): JSX.Element {
 					type="button"
 					aria-label="Chat actions"
 					title="Chat actions"
-					disabled={chat.isWaiting() || chat.isActionInProgress()}
+					disabled={!chat.store.serverState || chat.isActionInProgress()}
 					onClick={() => chat.postMessage({ type: 'chatActions' })}
 				>
 					<MoreIcon />

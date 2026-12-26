@@ -702,3 +702,79 @@ test('sidebar close returns home with the current worktree and agent, leaving ot
 	assert.equal(home.selectedCwd, '/b');
 	assert.equal(home.selectedAgent, 'copilot');
 });
+
+test('AgentDock publishes worktree context to editor chat panels and lets custom newChat pass through in sidebar', async () => {
+	guiLocation = 'editor';
+	const context = createContext();
+	const dock = new AgentDock(context);
+	let worktreeList = [
+		{ cwd: '/repo/a', label: 'main', selected: true },
+		{ cwd: '/repo/b', label: 'feat/b', selected: false },
+	];
+	dock.setLauncher({
+		restore: async () => false,
+		worktrees: () => worktreeList,
+		agents: () => [
+			{ id: 'codex', label: 'Codex' },
+			{ id: 'agy', label: 'Antigravity' },
+			{ id: 'copilot', label: 'Copilot' },
+		],
+	});
+
+	// Editor panel gets worktree list on ready and on refreshLauncher even before sidebar view is resolved
+	const editor = new AgentPanel('/repo/a', 'worktreeSidebar.agentGui', 'Antigravity · main #1', { enableScripts: true }, undefined, dock);
+	editor.webview.emit({ type: 'ready' });
+	assert.deepEqual(editor.webview.posted.at(-1), { type: 'sidebarContext', worktrees: worktreeList });
+
+	worktreeList = [...worktreeList, { cwd: '/repo/c', label: 'feat/c', selected: false }];
+	dock.refreshLauncher();
+	assert.deepEqual(editor.webview.posted.at(-1), { type: 'sidebarContext', worktrees: worktreeList });
+
+	// Freehand editors should not receive chat sidebarContext broadcasts
+	const freehand = new AgentPanel('/repo/a', 'worktreeSidebar.freehandGui', 'Freehand · main', { enableScripts: true }, undefined, dock);
+	freehand.webview.emit({ type: 'ready' });
+	assert.equal(freehand.webview.posted.some(msg => msg.type === 'sidebarContext'), false);
+
+	// In sidebar, custom newChat (with cwd/agent) forwards to session instead of returning to SessionHome
+	const view = createFakeView();
+	dock.resolveWebviewView(view);
+	let sidebarPanel;
+	await dock.open(() => {
+		sidebarPanel = new AgentPanel('/repo/a', 'worktreeSidebar.agentGui', 'Antigravity · main #1', { enableScripts: true }, undefined, dock);
+	}, 'sidebar');
+	const forwarded = [];
+	sidebarPanel.onMessage(msg => forwarded.push(msg));
+	view.webview.emit({ sidebarId: sidebarPanel.sidebarId, type: 'ready' });
+	view.webview.emit({ sidebarId: sidebarPanel.sidebarId, type: 'newChat', cwd: '/repo/b', agent: 'codex' });
+	assert.equal(dock.current, sidebarPanel);
+	assert.deepEqual(forwarded.at(-1), { sidebarId: sidebarPanel.sidebarId, type: 'newChat', cwd: '/repo/b', agent: 'codex' });
+
+	// Plain newChat without cwd/agent still returns to SessionHome
+	view.webview.emit({ sidebarId: sidebarPanel.sidebarId, type: 'newChat' });
+	assert.equal(dock.current, undefined);
+
+	editor.dispose();
+	freehand.dispose();
+	sidebarPanel.dispose();
+});
+
+test('history can reuse the active chat editor without routing messages to its previous session', async () => {
+	const dock = new AgentDock(createContext());
+	const type = 'worktreeSidebar.agentGui';
+	const editor = createFakePanel(type, 'First');
+	const first = new AgentPanel('/a', type, 'First', {}, editor, dock);
+	const received = [];
+	first.onMessage(() => received.push('first'));
+	const start = createdPanels.length;
+	const second = new AgentPanel('/b', type, 'Second', {}, dock.activeEditor(type).background(), dock);
+	second.onMessage(() => received.push('second'));
+	editor.webview.emit({ type: 'ready' });
+	assert.deepEqual(received, ['second']);
+	assert.equal(createdPanels.length, start);
+	assert.equal(editor.title, 'Second');
+	assert.equal(first.inBackground, true);
+	assert.equal(await first.webview.postMessage({ type: 'update' }), false);
+	first.dispose();
+	assert.equal(editor.disposed, false);
+	second.dispose();
+});

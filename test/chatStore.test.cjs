@@ -258,6 +258,84 @@ test('unacknowledged send times out on the webview, restores draft, and surfaces
 	assert.equal(store.displayError(), '');
 });
 
+test('host activeTurn confirmation disarms send ack timeout until first agent update or error', async t => {
+	const { state, store, messages } = mount(t, { sendAckTimeoutMs: 25 });
+	state(false, 'agy', 'a', { reset: true, draft: '', draftImages: [idleImage], state: { busy: false, canImages: true } });
+	store.updatePromptText('检查边距');
+	client.flush();
+	store.submit(false);
+	const sent = messages('send')[0];
+	state(true, 'agy', 'a', { activeTurn: 'prompt:1', state: { busy: true, canStop: true, canQueue: true, canImages: true } });
+	await new Promise(resolve => setTimeout(resolve, 60));
+	client.flush();
+	assert.equal(store.promptText(), '');
+	assert.deepEqual(store.draftImages(), []);
+	assert.equal(store.displayError(), '');
+	assert.equal(store.effectiveActiveTurn(), 'prompt:1');
+	state(true, 'agy', 'a', { sent: sent.submission, activeTurn: 'prompt:1', state: { busy: true, canStop: true, canQueue: true, canImages: true } });
+	assert.equal(store.promptText(), '');
+	assert.deepEqual(store.draftImages(), []);
+	store.updatePromptText('下一条排队');
+	client.flush();
+	assert.equal(store.canSubmit(), true);
+});
+
+test('hidden tab pauses send ack timeout until the tab becomes visible again', async t => {
+	const { state, store, messages } = mount(t, { sendAckTimeoutMs: 25 });
+	state(false, 'agy', 'a', { reset: true, draft: '', draftImages: [idleImage], state: { busy: false, canImages: true } });
+	store.updatePromptText('切走标签页测试');
+	client.flush();
+	store.submit(false);
+	const sent = messages('send')[0];
+	global.document.hidden = true;
+	global.document.dispatchEvent(new Event('visibilitychange'));
+	await new Promise(resolve => setTimeout(resolve, 60));
+	client.flush();
+	assert.equal(store.promptText(), '');
+	assert.deepEqual(store.draftImages(), []);
+	assert.equal(store.displayError(), '');
+	global.document.hidden = false;
+	global.document.dispatchEvent(new Event('visibilitychange'));
+	state(true, 'agy', 'a', { sent: sent.submission, activeTurn: 'prompt:1', state: { busy: true, canStop: true, canQueue: true, canImages: true } });
+	assert.equal(store.promptText(), '');
+	assert.deepEqual(store.draftImages(), []);
+});
+
+test('late sent acknowledgement after timeout rollback clears unedited draft and sent images', async t => {
+	const { state, store, messages } = mount(t, { sendAckTimeoutMs: 25 });
+	state(false, 'agy', 'a', { reset: true, draft: '', draftImages: [idleImage], state: { busy: false, canImages: true } });
+	store.updatePromptText('两张图外圈间距');
+	client.flush();
+	store.submit(false);
+	const sent = messages('send')[0];
+	await new Promise(resolve => setTimeout(resolve, 60));
+	client.flush();
+	assert.equal(store.promptText(), '两张图外圈间距');
+	assert.deepEqual(store.draftImages(), [idleImage]);
+	state(true, 'agy', 'a', { sent: sent.submission, activeTurn: 'prompt:1', state: { busy: true, canStop: true, canQueue: true, canImages: true } });
+	assert.equal(store.promptText(), '');
+	assert.deepEqual(store.draftImages(), []);
+	assert.equal(store.displayError(), '');
+	assert.equal(messages('draft').at(-1)?.text, '');
+	assert.deepEqual(messages('draftImages').at(-1)?.images, []);
+});
+
+test('late sent acknowledgement preserves user-edited draft text while clearing sent images', async t => {
+	const { state, store, messages } = mount(t, { sendAckTimeoutMs: 25 });
+	state(false, 'agy', 'a', { reset: true, draft: '', draftImages: [idleImage], state: { busy: false, canImages: true } });
+	store.updatePromptText('原始消息');
+	client.flush();
+	store.submit(false);
+	const sent = messages('send')[0];
+	await new Promise(resolve => setTimeout(resolve, 60));
+	client.flush();
+	store.updatePromptText('新的补充内容');
+	client.flush();
+	state(true, 'agy', 'a', { sent: sent.submission, activeTurn: 'prompt:1', state: { busy: true, canStop: true, canQueue: true, canImages: true } });
+	assert.equal(store.promptText(), '新的补充内容');
+	assert.deepEqual(store.draftImages(), []);
+});
+
 test('approvalReset re-enables an approval card after cancelling an input prompt', t => {
 	const { receive, state, store } = mount(t);
 	state(true, 'copilot', 'a', {

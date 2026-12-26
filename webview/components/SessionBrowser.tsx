@@ -23,6 +23,9 @@ export function SessionRow(props: {
 			class="home-recent-item"
 			aria-disabled={props.openingId ? 'true' : 'false'}
 			data-state={props.item.state}
+			data-vscode-context={props.item.state === 'history' ? JSON.stringify({
+				webviewSection: 'historySession', historyItemId: props.item.id, preventDefaultContextMenuItems: true,
+			}) : undefined}
 			title={`${props.item.title} · ${props.item.cwd}`}
 			onClick={() => { if (!props.openingId) props.open(); }}
 		>

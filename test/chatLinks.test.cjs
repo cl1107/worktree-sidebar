@@ -10,18 +10,20 @@ const vscode = {
 	Uri: { file: fsPath => ({ fsPath }) },
 	Position: class { constructor(line, character) { Object.assign(this, { line, character }); } },
 	Range: class { constructor(start, end) { Object.assign(this, { start, end }); } },
+	env: { clipboard: { writeText: async () => {} } },
 	workspace: {},
 	window: {},
 };
 const load = Module._load;
 let openTranscriptLink;
 let codexDeepLink;
+let copySessionId;
 try {
 	Module._load = function (name, ...args) {
 		return name === 'vscode' ? vscode : load.call(this, name, ...args);
 	};
 	({ openTranscriptLink } = require('../out/agentEditor'));
-	({ codexDeepLink } = require('../out/chatActions'));
+	({ codexDeepLink, copySessionId } = require('../out/chatActions'));
 } finally {
 	Module._load = load;
 }
@@ -31,6 +33,21 @@ test('codexDeepLink builds codex thread deep links', () => {
 		codexDeepLink('01a26e02-3ca2-7900-8412-f073d3b4b66e'),
 		'codex://threads/01a26e02-3ca2-7900-8412-f073d3b4b66e',
 	);
+});
+
+test('copySessionId writes session id to clipboard or informs when unavailable', async () => {
+	const copied = [];
+	const notices = [];
+	vscode.env.clipboard.writeText = async text => copied.push(text);
+	vscode.window.showInformationMessage = async text => notices.push(text);
+
+	await copySessionId(undefined);
+	assert.deepEqual(copied, []);
+	assert.match(notices[0], /Start a chat first/i);
+
+	await copySessionId('sess-12345');
+	assert.deepEqual(copied, ['sess-12345']);
+	assert.equal(notices[1], 'Copied session ID: sess-12345');
 });
 
 test('chat links open files in another workspace root but reject undeclared siblings and symlink escapes', async t => {

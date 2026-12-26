@@ -14,7 +14,7 @@ import type {
 import { AgentDock, AgentPanel, Surface } from './agentPanel';
 import { agentEditorHtml, openTranscriptLink } from './agentEditor';
 import { agentIcon } from './agentIcons';
-import { pickChatName } from './chatActions';
+import { copySessionId, pickChatName } from './chatActions';
 import { copyResponse, withFileReferences } from './chatComposer';
 import { parseChatImages } from './chatImages';
 import { droppedWorktreeFile, WorktreeForFile, WorktreeCompletion, filterChatCompletions } from './chatCompletion';
@@ -623,6 +623,8 @@ class CopilotSession {
 	private firstTurn?: string;
 	private draft = '';
 	private draftImages: DraftImage[];
+	private sent?: string;
+	private showingChatActions = false;
 	private chatName?: string;
 	private autoNamed = false;
 	private autoNaming = false;
@@ -1035,14 +1037,30 @@ class CopilotSession {
 			}
 			case 'newChat': this.newChat(); break;
 			case 'chatActions': {
-				const choice = await vscode.window.showQuickPick(['Rename chat', 'Generate title with AI', 'Export to Markdown'], { title: 'Copilot Chat' });
-				if (this.closed || !choice) break;
-				if (choice === 'Rename chat') {
-					await this.renameInteractive();
-				} else if (choice === 'Generate title with AI') {
-					await this.generateTitleNow();
-				} else if (choice === 'Export to Markdown') {
-					await exportSessionToMarkdown(() => this.exportSessionData());
+				if (this.closed || this.showingChatActions) break;
+				this.showingChatActions = true;
+				try {
+					const choice = await vscode.window.showQuickPick(
+						['Copy session ID', 'Rename chat', 'Generate title with AI', 'Export to Markdown'],
+						{ title: 'Copilot Chat' },
+					);
+					if (this.closed || !choice) break;
+					if (choice === 'Copy session ID') {
+						await copySessionId(this.nativeId() ?? this.chat.nativeId ?? this.host.sessionId);
+					} else if (choice === 'Rename chat') {
+						await this.renameInteractive();
+					} else if (choice === 'Generate title with AI') {
+						await this.generateTitleNow();
+					} else if (choice === 'Export to Markdown') {
+						await exportSessionToMarkdown(() => this.exportSessionData());
+					}
+				} catch (error) {
+					if (!this.closed) {
+						this.gui.reportError(error);
+						void vscode.window.showErrorMessage(message(error));
+					}
+				} finally {
+					this.showingChatActions = false;
 				}
 				break;
 			}
@@ -1204,6 +1222,7 @@ class CopilotSession {
 			const { submission, timer, draft, images } = this.pending;
 			clearTimeout(timer);
 			this.pending = undefined;
+			this.sent = submission;
 			this.files.clear();
 			if (this.draft === draft) this.draft = '';
 			const sentImages = new Set(images);
@@ -1257,7 +1276,7 @@ class CopilotSession {
 		}
 		const content = state ? formatCopilotTranscript(state, reset) : { rows: [], approvals: [], turns: [] };
 		void this.panel.webview.postMessage({
-			type: 'update', reset, sent, chat: this.chat, draft: reset ? this.draft : undefined,
+			type: 'update', reset, sent: sent ?? this.sent, chat: this.chat, draft: reset ? this.draft : undefined,
 			draftImages: reset ? this.draftImages : undefined,
 			...content, attachments: [...this.files], activeTurn: turn?.id,
 			state: { chatName, hasOlder: !!state?.turnsNextCursor, modelPicker: this.host.options.picker(loading), permission: this.host.options.permission,

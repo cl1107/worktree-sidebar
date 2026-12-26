@@ -2,7 +2,7 @@
 	"name": "worktree-sidebar",
 	"displayName": "Worktrees",
 	"description": "Browse and manage local Git worktrees in one VS Code window.",
-	"version": "2.1.7",
+	"version": "2.1.9",
 	"publisher": "cl1107",
 	"icon": "assets/icons/extension-icon.png",
 	"license": "MIT",
@@ -388,6 +388,12 @@
 				"icon": "$(open-preview)"
 			},
 			{
+				"command": "worktreeSidebar.editorHistorySession",
+				"title": "Open Session in New Editor",
+				"category": "Worktrees",
+				"icon": "$(open-preview)"
+			},
+			{
 				"command": "worktreeSidebar.dockHistorySession",
 				"title": "Open Session in Secondary Side Bar",
 				"category": "Worktrees",
@@ -755,6 +761,16 @@
 					"command": "worktreeSidebar.exportSessionMarkdown",
 					"when": "view == worktreeSidebar.sessions && viewItem =~ /^(editor|sidebar|history)Session$/",
 					"group": "2_export@1"
+				},
+				{
+					"command": "worktreeSidebar.editorHistorySession",
+					"when": "view == worktreeSidebar.sessions && viewItem == historySession",
+					"group": "1_open@1"
+				},
+				{
+					"command": "worktreeSidebar.dockHistorySession",
+					"when": "view == worktreeSidebar.sessions && viewItem == historySession",
+					"group": "1_open@2"
 				}
 			],
 			"commandPalette": [
@@ -809,6 +825,10 @@
 				{
 					"command": "worktreeSidebar.renameSession",
 					"when": "false"
+				},
+				{
+					"command": "worktreeSidebar.editorHistorySession",
+					"when": "false"
 				}
 			],
 			"editor/title": [
@@ -816,6 +836,18 @@
 					"command": "worktreeSidebar.moveAgentToSidebar",
 					"when": "activeWebviewPanelId =~ /^worktreeSidebar\\.(agent|codex|agy|freehand|copilot)Gui$/",
 					"group": "navigation"
+				}
+			],
+			"webview/context": [
+				{
+					"command": "worktreeSidebar.editorHistorySession",
+					"when": "webviewId == worktreeSidebar.agentView && webviewSection == historySession",
+					"group": "1_open@1"
+				},
+				{
+					"command": "worktreeSidebar.dockHistorySession",
+					"when": "webviewId == worktreeSidebar.agentView && webviewSection == historySession",
+					"group": "1_open@2"
 				}
 			]
 		},

@@ -152,6 +152,196 @@ header, #scroll, #approvals, #composer, #composer-box {
 	flex: none;
 }
 
+.new-chat-split {
+	position: relative;
+	display: inline-flex;
+	align-items: center;
+	border-radius: var(--radius-sm);
+}
+
+.new-chat-split:hover,
+.new-chat-split:has(.new-chat-toggle[aria-expanded="true"]) {
+	background: var(--surface);
+}
+
+button.new-chat-main {
+	border-top-right-radius: 0;
+	border-bottom-right-radius: 0;
+	padding-right: 7px;
+}
+
+button.new-chat-toggle {
+	width: 22px;
+	min-width: 22px;
+	height: 28px;
+	padding: 0;
+	border-top-left-radius: 0;
+	border-bottom-left-radius: 0;
+	border-left: 1px solid var(--border-subtle);
+}
+
+.new-chat-toggle[aria-expanded="true"] .icon-chevron {
+	transform: rotate(180deg);
+	opacity: 1;
+}
+
+.new-chat-popover {
+	position: fixed;
+	z-index: 100;
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+	width: min(340px, calc(100vw - 16px));
+	padding: 10px;
+	border: 1px solid var(--vscode-widget-border, var(--border-strong));
+	border-radius: var(--radius-md);
+	background: var(--vscode-quickInput-background, var(--surface-elevated));
+	color: var(--vscode-quickInput-foreground, var(--surface-elevated-fg));
+	box-shadow: var(--shadow-popover);
+	overflow: hidden;
+	animation: new-chat-popover-in 110ms var(--ease) both;
+}
+
+.new-chat-popover:focus {
+	outline: none;
+}
+
+@keyframes new-chat-popover-in {
+	from {
+		opacity: 0;
+		transform: translateY(-4px) scale(0.985);
+	}
+	to {
+		opacity: 1;
+		transform: translateY(0) scale(1);
+	}
+}
+
+.new-chat-section {
+	display: flex;
+	flex-direction: column;
+	gap: 5px;
+	min-width: 0;
+}
+
+.new-chat-worktree-section {
+	flex: 1 1 auto;
+	min-height: 0;
+}
+
+.new-chat-section-label {
+	color: var(--muted);
+	font-size: 11px;
+	font-weight: 600;
+	letter-spacing: 0.03em;
+	text-transform: uppercase;
+	padding-inline: 2px;
+}
+
+.new-chat-agents {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 4px;
+}
+
+button.new-chat-agent-btn {
+	flex: 1 1 auto;
+	min-width: 0;
+	min-height: 30px;
+	padding: 0 8px;
+	border: 1px solid var(--border-subtle);
+	border-radius: var(--radius-sm);
+	background: var(--surface);
+	color: var(--fg-secondary);
+	font-size: 12px;
+	font-weight: 500;
+}
+
+button.new-chat-agent-btn > span:last-child {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+button.new-chat-agent-btn:hover:not(:disabled) {
+	background: var(--surface-hover);
+	border-color: var(--border-default);
+	color: var(--fg);
+}
+
+button.new-chat-agent-btn[data-selected="true"] {
+	border-color: var(--focus-ring, var(--accent));
+	background: var(--surface-active);
+	color: var(--fg);
+}
+
+.new-chat-worktree-list {
+	flex: 1 1 auto;
+	min-height: 0;
+	max-height: 220px;
+	overflow: auto;
+	overscroll-behavior: contain;
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+}
+
+.new-chat-wt-body {
+	display: flex;
+	flex-direction: column;
+	min-width: 0;
+}
+
+.new-chat-wt-title-row {
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+	min-width: 0;
+}
+
+.new-chat-wt-icon {
+	width: 13px;
+	height: 13px;
+	color: var(--muted);
+}
+
+.new-chat-wt-title {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	font-weight: 500;
+}
+
+.new-chat-current-badge {
+	flex: none;
+	padding: 0 5px;
+	border-radius: var(--radius-pill);
+	border: 1px solid var(--border-default);
+	background: var(--surface);
+	color: var(--muted);
+	font-size: 10px;
+	font-weight: 500;
+	line-height: 1.5;
+}
+
+.new-chat-footer {
+	padding-top: 6px;
+	border-top: 1px solid var(--border-subtle);
+}
+
+button.new-chat-confirm-btn {
+	width: 100%;
+	min-height: 30px;
+	padding: 0 10px;
+	font-size: 12.5px;
+}
+
+button.new-chat-confirm-btn > span {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
 /* Buttons */
 button {
 	display: inline-flex;
@@ -2125,6 +2315,10 @@ button.attachment-remove {
 		min-width: 28px;
 		padding: 0;
 	}
+	button.new-chat-toggle {
+		width: 20px;
+		min-width: 20px;
+	}
 	.picker-label {
 		max-width: 8.5rem;
 	}
@@ -2953,7 +3147,7 @@ button.home-view-all {
 	}
 }
 
-body:is(.vscode-high-contrast, .vscode-high-contrast-light) :is(.home-composer, .wt-menu, .picker-menu) {
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) :is(.home-composer, .wt-menu, .picker-menu, .new-chat-popover) {
 	border-color: var(--vscode-contrastBorder, var(--fg));
 }
 

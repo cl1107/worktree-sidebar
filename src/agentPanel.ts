@@ -66,7 +66,7 @@ export type SidebarLauncher = {
 		onUpdate?: (partial: { items: SidebarRecentItem[]; errors: Partial<Record<ChatAgent, string>> }) => void,
 	): Promise<{ items: SidebarRecentItem[]; errors: Partial<Record<ChatAgent, string>> }>;
 	startTask?(cwd: string, agent: ChatAgent, text: string, model?: string, effort?: string, images?: DraftImage[], initialPermission?: string): Promise<void>;
-	openRecent?(item: { id: string; state: 'active' | 'history'; agent: SessionAgent; cwd: string; nativeId?: string }): Promise<void>;
+	openRecent?(item: { id: string; state: 'active' | 'history'; agent: SessionAgent; cwd: string; nativeId?: string }, target?: 'sidebar' | 'editor'): Promise<void>;
 	browseSessions?(options: SessionBrowserOptions, onUpdate: (result: SidebarSessionResults) => void): Promise<SidebarSessionResults>;
 	openTui?(cwd: string): Promise<void>;
 	openFreehand?(cwd: string): Promise<void>;
@@ -181,7 +181,7 @@ export class AgentPanel {
 		restored ??= dock?.takeSidebar();
 		this.surface = restored ?? this.editor();
 		if (restored) {
-			if (!('onDidChangeViewState' in restored)) restored.title = this.title;
+			restored.title = this.title;
 			restored.webview.options = this.options;
 		}
 		this.bind();
@@ -250,7 +250,8 @@ export class AgentPanel {
 
 	// Keep the driver alive without retaining a writable reference to the shared view.
 	background() {
-		if (!this.inSidebar) return;
+		if (!this.surface) return;
+		const surface = this.surface;
 		const { options, html } = this.webview;
 		this.unbind();
 		this.snapshot = {
@@ -261,6 +262,7 @@ export class AgentPanel {
 		this.ready = false;
 		this.sidebarId = undefined;
 		this.changed?.();
+		return surface;
 	}
 
 	move(view?: vscode.WebviewView) {
@@ -395,6 +397,7 @@ export class AgentDock implements vscode.WebviewViewProvider {
 		if (this.view && !this.current) {
 			void this.restoreOrRenderEmpty();
 		}
+		this.refreshLauncher();
 	}
 
 	resolveWebviewView(view: vscode.WebviewView) {
@@ -730,7 +733,12 @@ export class AgentDock implements vscode.WebviewViewProvider {
 			publish(empty, false, error instanceof Error ? error.message : String(error)));
 	}
 
-	private async openHomeSession(item: Parameters<NonNullable<SidebarLauncher['openRecent']>>[0]) {
+	async openHistoryItem(id: string, target: 'sidebar' | 'editor') {
+		const item = this.sessionBrowser ? this.sessionBrowser.items.get(id) : this.homeRecent.find(entry => entry.id === id);
+		if (item?.state === 'history') await this.openHomeSession(item, target);
+	}
+
+	private async openHomeSession(item: Parameters<NonNullable<SidebarLauncher['openRecent']>>[0], target: 'sidebar' | 'editor' = 'sidebar') {
 		if (this.openingRecent) return;
 		const listener = this.launcherListener;
 		const source = this.current;
@@ -739,14 +747,14 @@ export class AgentDock implements vscode.WebviewViewProvider {
 		let error: string | undefined;
 		try {
 			if (!this.launcher?.openRecent) throw new Error('Opening sessions is unavailable.');
-			await this.launcher.openRecent(item);
+			await this.launcher.openRecent(item, target);
 		} catch (cause) {
 			error = cause instanceof Error ? cause.message : String(cause);
 		} finally {
 			if (listener === this.launcherListener && source === this.current) {
 				this.openingRecent = false;
 				if (this.view) {
-					void this.view.webview.postMessage({ type: 'homeSessionOpened', id: item.id, error, current: !!source && item.agent !== 'terminal' });
+					void this.view.webview.postMessage({ type: 'homeSessionOpened', id: item.id, error, current: target === 'sidebar' && !!source && item.agent !== 'terminal' });
 				}
 			}
 		}
@@ -957,7 +965,17 @@ export class AgentDock implements vscode.WebviewViewProvider {
 	}
 
 	refreshLauncher() {
-		if (!this.view || !this.launcher) return;
+		if (!this.launcher) return;
+		const editorPanels = [...this.panels].filter(
+			item => !item.inSidebar && !item.inBackground && item.isReady && item.type !== 'worktreeSidebar.freehandGui',
+		);
+		if (editorPanels.length) {
+			const worktrees = this.launcher.worktrees(this.activeFile());
+			for (const editor of editorPanels) {
+				void editor.webview.postMessage({ type: 'sidebarContext', worktrees });
+			}
+		}
+		if (!this.view) return;
 		const panel = this.current;
 		if (panel?.isReady && panel.sidebarId) {
 			this.chatReady(panel);
@@ -1069,9 +1087,14 @@ export class AgentDock implements vscode.WebviewViewProvider {
 	}
 
 	chatReady(panel: AgentPanel) {
-		if (!panel.sidebarId) return;
-		void panel.webview.postMessage({ type: 'sidebarContext', worktrees: this.launcher?.worktrees(this.activeFile()) ?? [] });
-		if (this.pendingHistory) this.showHistory(this.pendingHistory.cwd);
+		if (panel.sidebarId) {
+			void panel.webview.postMessage({ type: 'sidebarContext', worktrees: this.launcher?.worktrees(this.activeFile()) ?? [] });
+			if (this.pendingHistory) this.showHistory(this.pendingHistory.cwd);
+			return;
+		}
+		if (this.launcher && !panel.inBackground && panel.type !== 'worktreeSidebar.freehandGui') {
+			void panel.webview.postMessage({ type: 'sidebarContext', worktrees: this.launcher.worktrees(this.activeFile()) });
+		}
 	}
 
 	handleChatNavigation(panel: AgentPanel, msg: Record<string, unknown>): boolean {
@@ -1080,6 +1103,7 @@ export class AgentDock implements vscode.WebviewViewProvider {
 				this.showHistory();
 				return true;
 			case 'newChat':
+				if (typeof msg.cwd === 'string' || typeof msg.agent === 'string') return false;
 				void this.newChat();
 				return true;
 			case 'closeChat':
@@ -1104,6 +1128,10 @@ export class AgentDock implements vscode.WebviewViewProvider {
 		if (panel === this.returnToFreehand) this.returnToFreehand = undefined;
 		this.syncContext();
 		this.refreshLauncher();
+	}
+
+	activeEditor(type: string) {
+		return [...this.panels].find(panel => panel.type === type && !panel.inSidebar && panel.active);
 	}
 
 	get current() { return [...this.panels].find(panel => panel.inSidebar); }

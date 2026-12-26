@@ -41,6 +41,15 @@ export function codexDeepLink(threadId: string): string {
 	return `codex://threads/${encodeURIComponent(threadId)}`;
 }
 
+export async function copySessionId(sessionId: string | undefined): Promise<void> {
+	if (!sessionId) {
+		void vscode.window.showInformationMessage('Start a chat first to copy its session ID.');
+		return;
+	}
+	await vscode.env.clipboard.writeText(sessionId);
+	void vscode.window.showInformationMessage(`Copied session ID: ${sessionId}`);
+}
+
 export async function renameCodexChat(rpc: StdioRpc, threadId: string, name: string): Promise<void> {
 	await rpc.request('thread/name/set', { threadId, name });
 }

@@ -652,7 +652,7 @@ export class SessionManager implements vscode.Disposable {
 		if (existing) {
 			if (target === 'sidebar' && !existing.inSidebar) {
 				await this.dock.show(existing);
-			} else if (target === 'editor' && existing.inSidebar) {
+			} else if (target === 'editor' && (existing.inSidebar || existing.inBackground)) {
 				existing.move();
 			} else {
 				existing.reveal();

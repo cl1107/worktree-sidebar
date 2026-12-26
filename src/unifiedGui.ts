@@ -1,3 +1,4 @@
+import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { agentEditorHtml } from './agentEditor';
 import { agentIcon } from './agentIcons';
@@ -20,6 +21,7 @@ export type UnifiedOpenOptions = {
 	chat?: ChatIdentity;
 	restored?: Surface;
 	target?: 'sidebar' | 'editor';
+	reuseEditor?: AgentPanel;
 	reuseBlank?: boolean;
 	initialDraft?: string;
 	initialFiles?: readonly string[];
@@ -148,6 +150,7 @@ export class UnifiedGui implements vscode.Disposable {
 		private readonly onOpenHistory: (cwd: string, target: 'sidebar' | 'editor', branch: string) => Promise<void>,
 		private readonly onChange: () => void,
 		private readonly log: vscode.LogOutputChannel,
+		private readonly onOpenNew?: (agent: ChatAgent, cwd: string, target: 'sidebar' | 'editor') => Promise<void>,
 	) {
 		this.media = vscode.Uri.joinPath(extension, 'media');
 	}
@@ -195,7 +198,7 @@ export class UnifiedGui implements vscode.Disposable {
 		if (existing) {
 			if (target === 'sidebar' && !existing.panel.inSidebar) {
 				await this.dock.show(existing.panel);
-			} else if (target === 'editor' && existing.panel.inSidebar) {
+			} else if (target === 'editor' && (existing.panel.inSidebar || existing.panel.inBackground)) {
 				existing.panel.move();
 			} else {
 				existing.panel.reveal();
@@ -249,7 +252,7 @@ export class UnifiedGui implements vscode.Disposable {
 			enableScripts: true,
 			retainContextWhenHidden: true,
 			localResourceRoots: [this.media],
-		}, options?.restored, this.dock);
+		}, options?.restored ?? options?.reuseEditor?.background(), this.dock);
 		panel.iconPath = this.iconFor(agent);
 		let session: UnifiedChatSession;
 		try {
@@ -323,6 +326,14 @@ export class UnifiedGui implements vscode.Disposable {
 
 	async openUnifiedHistory(cwd: string, target: 'sidebar' | 'editor', branch: string): Promise<void> {
 		await this.onOpenHistory(cwd, target, branch);
+	}
+
+	async openNew(agent: ChatAgent, cwd: string, fallbackBranch: string, target: 'sidebar' | 'editor'): Promise<void> {
+		if (this.onOpenNew) {
+			await this.onOpenNew(agent, cwd, target);
+			return;
+		}
+		await this.open(cwd, fallbackBranch, { agent, target });
 	}
 
 	remove(session: UnifiedChatSession): void {
@@ -525,10 +536,25 @@ export class UnifiedChatSession {
 				return;
 			}
 			case 'newChat': {
-				await this.gui.open(this.cwd, this.branch, {
-					agent: this.activeAgent,
-					target: this.panel.inSidebar ? 'sidebar' : 'editor',
-				});
+				const targetAgent: ChatAgent =
+					input.agent === 'codex' || input.agent === 'agy' || input.agent === 'copilot'
+						? input.agent
+						: this.activeAgent;
+				const targetCwd = typeof input.cwd === 'string' && input.cwd ? input.cwd : this.cwd;
+				const targetLocation = this.panel.inSidebar ? 'sidebar' : 'editor';
+				try {
+					if (targetCwd !== this.cwd) {
+						await this.gui.openNew(targetAgent, targetCwd, path.basename(targetCwd), targetLocation);
+					} else {
+						await this.gui.open(this.cwd, this.branch, {
+							agent: targetAgent,
+							target: targetLocation,
+						});
+					}
+				} catch (error) {
+					const err = this.gui.report(error);
+					void vscode.window.showErrorMessage(`Could not start a new chat. ${err}`);
+				}
 				return;
 			}
 			case 'history': {

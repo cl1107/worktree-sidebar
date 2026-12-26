@@ -291,7 +291,7 @@ export type WebviewMessage =
 	| { type: 'draftImages'; images: DraftImage[] }
 	| { type: 'send'; text: string; submission: string; steer: boolean; images: DraftImage[] }
 	| { type: 'stop' }
-	| { type: 'newChat' }
+	| { type: 'newChat'; cwd?: string; agent?: ChatAgentId }
 	| { type: 'closeChat' }
 	| { type: 'history' }
 	| { type: 'older' }

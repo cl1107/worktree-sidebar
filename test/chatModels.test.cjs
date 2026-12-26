@@ -6,7 +6,11 @@ const vscode = {
 	Uri: { joinPath: () => ({ toString: () => 'asset' }) },
 	ViewColumn: { Active: 1 },
 	CancellationTokenSource: class { token = {}; },
+	env: { clipboard: { writeText: async () => {} } },
 	window: {
+		showQuickPick: async () => undefined,
+		showInformationMessage: async () => undefined,
+		showErrorMessage: async () => undefined,
 		createWebviewPanel: () => ({
 			onDidDispose() {}, onDidChangeViewState() {},
 			webview: { asWebviewUri: uri => uri, onDidReceiveMessage() {}, async postMessage() {} },
@@ -675,6 +679,86 @@ test('restored Codex and Antigravity sessions do not publish idle state before a
 
 		resolveAgyAttach({});
 		await new Promise(resolve => setImmediate(resolve));
+	} finally {
+		vscode.window.createWebviewPanel = originalCreate;
+	}
+});
+
+test('chatActions stays available while Codex and Antigravity turns are running and copies session ID', async () => {
+	const log = { error: assert.fail };
+	const originalQuickPick = vscode.window.showQuickPick;
+	const originalInfo = vscode.window.showInformationMessage;
+	const originalWriteText = vscode.env.clipboard.writeText;
+	const picks = [];
+	const copied = [];
+	const notices = [];
+	vscode.window.showQuickPick = async items => {
+		picks.push(items);
+		return 'Copy session ID';
+	};
+	vscode.window.showInformationMessage = async text => { notices.push(text); };
+	vscode.env.clipboard.writeText = async text => { copied.push(text); };
+	try {
+		const agy = new AgyGui({}, 'test', log, () => {}, store(), new ChatDrafts(store(), log), {});
+		agy.create('/tree', 'main', 'agy', 'agy-live-session');
+		const [agySession] = agy.sessions;
+		agySession.busy = true;
+		agySession.prompting = true;
+		agySession.receive({ type: 'chatActions' });
+		await new Promise(resolve => setImmediate(resolve));
+		assert.equal(picks.length, 1);
+		assert.ok(picks[0].includes('Copy session ID'));
+		assert.equal(picks[0].includes('Compact context'), false);
+		assert.equal(copied[0], 'agy-live-session');
+		assert.equal(notices[0], 'Copied session ID: agy-live-session');
+
+		const codex = new CodexGui({}, 'test', log, () => {}, () => undefined, store(), new ChatDrafts(store(), log), {});
+		const codexSession = codex.create('/tree', 'main', 'codex', 'codex-live-thread');
+		codexSession.turn = 'turn-running-1';
+		codexSession.receive({ type: 'chatActions' });
+		await new Promise(resolve => setImmediate(resolve));
+		assert.equal(picks.length, 2);
+		assert.ok(picks[1].includes('Copy session ID'));
+		assert.equal(picks[1].includes('Compact context'), false);
+		assert.equal(picks[1].includes('Fork chat'), false);
+		assert.equal(copied[1], 'codex-live-thread');
+		assert.equal(notices[1], 'Copied session ID: codex-live-thread');
+	} finally {
+		vscode.window.showQuickPick = originalQuickPick;
+		vscode.window.showInformationMessage = originalInfo;
+		vscode.env.clipboard.writeText = originalWriteText;
+	}
+});
+
+test('Antigravity reset publish omits in-flight draftPrompt text and images from composer hydration', () => {
+	const log = { error: assert.fail };
+	const posted = [];
+	const originalCreate = vscode.window.createWebviewPanel;
+	vscode.window.createWebviewPanel = () => ({
+		visible: true,
+		active: true,
+		onDidDispose() {},
+		onDidChangeViewState() {},
+		webview: {
+			asWebviewUri: uri => uri,
+			onDidReceiveMessage() {},
+			async postMessage(message) { posted.push(message); },
+		},
+	});
+	try {
+		const agy = new AgyGui({}, 'test', log, () => {}, store(), new ChatDrafts(store(), log), {});
+		agy.create('/tree', 'main', 'agy', 'agy-inflight');
+		const [session] = agy.sessions;
+		const img = { id: 'img-1', name: 'shot.png', mimeType: 'image/png', data: 'AQID' };
+		session.draftText = '已发出的消息';
+		session.draftImages = [img];
+		session.draftPrompt = { id: 'sub-1', text: '已发出的消息', input: { files: [], images: [img] } };
+		session.ready = true;
+		session.reset = true;
+		session.flushNow();
+		assert.equal(posted.length, 1);
+		assert.equal(posted[0].draft, '');
+		assert.deepEqual(posted[0].draftImages, []);
 	} finally {
 		vscode.window.createWebviewPanel = originalCreate;
 	}
