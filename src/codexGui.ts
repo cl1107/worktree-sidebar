@@ -13,7 +13,7 @@ import {
 	codexLaunchPermission, CodexPermission, codexPermissionLabel, codexPermissionPicker, CodexSkill, codexTurnPermission, readCodexPermission,
 	copyResponse, withFileReferences,
 } from './chatComposer';
-import { ChatDiffs, ContextUsage, codexContextUsage, codexDeepLink, compactCodexChat, copySessionId, forkCodexChat, pickChatName, renameCodexChat, revertCodexChat } from './chatActions';
+import { archiveCodexChat, ChatDiffs, ContextUsage, codexContextUsage, codexDeepLink, compactCodexChat, copySessionId, deleteCodexChat, forkCodexChat, pickChatName, renameCodexChat, revertCodexChat, unarchiveCodexChat } from './chatActions';
 import { ChatDrafts, ChatIdentity, ChatModel, readChatModel, DraftImage, newChatIdentity, readDraftImages } from './chatDrafts';
 import { droppedWorktreeFile, WorktreeCompletion, filterChatCompletions, codexSkillCompletions, CodexSkillCompletion } from './chatCompletion';
 import { codexImageInput, hydrateUserRowImages, readWorktreeChatImage } from './chatImages';
@@ -415,12 +415,12 @@ export class CodexGui implements vscode.Disposable {
 		return server.modelsRequest;
 	}
 
-	async listHistory(cwd: string, preset: Preset, search: string, cursor?: string): Promise<HistoryPage> {
+	async listHistory(cwd: string, preset: Preset, search: string, cursor?: string, archived = false): Promise<HistoryPage> {
 		const name = process.platform === 'win32' && !path.extname(preset.executable) ? preset.executable + '.exe' : preset.executable;
 		const executable = await directExecutable(name);
 		const server = await this.server(executable);
 		try {
-			return await this.threadPage(server, cwd, search, cursor ?? null);
+			return await this.threadPage(server, cwd, search, cursor ?? null, archived);
 		} finally {
 			this.idle(executable);
 		}
@@ -594,9 +594,61 @@ export class CodexGui implements vscode.Disposable {
 		}
 	}
 
-	private async threadPage(server: Server, cwd: string, search: string, cursor: string | null): Promise<HistoryPage> {
+	async archiveThread(cwd: string, preset: Preset, threadId: string): Promise<void> {
+		const open = this.matchingByThread(cwd, threadId);
+		if (open) {
+			open.panel.dispose(true);
+			await open.released;
+		}
+		const name = process.platform === 'win32' && !path.extname(preset.executable) ? preset.executable + '.exe' : preset.executable;
+		const executable = await directExecutable(name);
+		const server = await this.server(executable);
+		try {
+			await archiveCodexChat(server.rpc, threadId);
+			this.notifyTitleChanged(cwd);
+		} finally {
+			this.idle(executable);
+		}
+	}
+
+	async unarchiveThread(cwd: string, preset: Preset, threadId: string): Promise<void> {
+		const name = process.platform === 'win32' && !path.extname(preset.executable) ? preset.executable + '.exe' : preset.executable;
+		const executable = await directExecutable(name);
+		const server = await this.server(executable);
+		try {
+			await unarchiveCodexChat(server.rpc, threadId);
+			this.notifyTitleChanged(cwd);
+		} finally {
+			this.idle(executable);
+		}
+	}
+
+	async deleteThread(cwd: string, preset: Preset, threadId: string): Promise<void> {
+		const open = this.matchingByThread(cwd, threadId);
+		const openChat = open?.chat;
+		if (open) {
+			open.panel.dispose(true);
+			await open.released;
+		}
+		const name = process.platform === 'win32' && !path.extname(preset.executable) ? preset.executable + '.exe' : preset.executable;
+		const executable = await directExecutable(name);
+		const server = await this.server(executable);
+		try {
+			await deleteCodexChat(server.rpc, threadId);
+			this.drafts.clearSession('codex', { key: threadId, cwd, nativeId: threadId });
+			if (openChat) {
+				this.drafts.clearSession('codex', openChat);
+			}
+			this.notifyTitleChanged(cwd);
+		} finally {
+			this.idle(executable);
+		}
+	}
+
+	private async threadPage(server: Server, cwd: string, search: string, cursor: string | null, archived = false): Promise<HistoryPage> {
 		const result = page(await server.rpc.request('thread/list', {
 			cwd, limit: 24, cursor, modelProviders: [], searchTerm: search.trim() || null,
+			...(archived ? { archived: true } : {}),
 		}));
 		const items: HistoryEntry[] = [];
 		for (const value of result.data) {
@@ -620,6 +672,7 @@ export class CodexGui implements vscode.Disposable {
 					cwd,
 					hasNativeName: Boolean(nativeName),
 					rawPreview,
+					archived: archived || undefined,
 				});
 			}
 		}
@@ -1619,6 +1672,7 @@ class CodexSession {
 		this.showingChatActions = true;
 		try {
 			const busy = Boolean(this.turn || this.operation || this.pending.size || this.interrupting);
+			const nativeId = this.nativeId() ?? this.threadId ?? this.chat.nativeId;
 			const choices = [
 				'Copy session ID',
 				'Rename chat',
@@ -1627,13 +1681,22 @@ class CodexSession {
 				...(!busy ? ['Compact context', 'Fork chat'] : []),
 				'Copy deep link',
 				'View worktree diff',
+				...(nativeId ? ['Archive chat', 'Delete chat'] : []),
 			];
 			const choice = await vscode.window.showQuickPick(choices, { title: 'Codex Chat' }, this.cancellation.token);
 			if (!choice || this.closed) {
 				return;
 			}
 			if (choice === 'Copy session ID') {
-				await copySessionId(this.nativeId() ?? this.threadId ?? this.chat.nativeId);
+				await copySessionId(nativeId);
+				return;
+			}
+			if (choice === 'Archive chat' && nativeId) {
+				await vscode.commands.executeCommand('worktreeSidebar.archiveSession', { agent: 'codex', cwd: this.cwd, nativeId });
+				return;
+			}
+			if (choice === 'Delete chat' && nativeId) {
+				await vscode.commands.executeCommand('worktreeSidebar.deleteSession', { agent: 'codex', cwd: this.cwd, nativeId });
 				return;
 			}
 			if (choice === 'Export to Markdown') {

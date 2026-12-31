@@ -235,6 +235,38 @@ export function ProgressIcon(props: IconProps): JSX.Element {
 	);
 }
 
+export function ArchiveIcon(props: IconProps): JSX.Element {
+	return (
+		<svg class={props.class ?? 'icon'} viewBox="0 0 16 16" aria-hidden="true">
+			<rect x="2.25" y="2.75" width="11.5" height="3" rx="0.75" />
+			<path d="M3.25 5.75v6.5a1 1 0 0 0 1 1h7.5a1 1 0 0 0 1-1v-6.5" />
+			<path d="M6.25 8.5h3.5" />
+		</svg>
+	);
+}
+
+export function UnarchiveIcon(props: IconProps): JSX.Element {
+	return (
+		<svg class={props.class ?? 'icon'} viewBox="0 0 16 16" aria-hidden="true">
+			<rect x="2.25" y="2.75" width="11.5" height="3" rx="0.75" />
+			<path d="M3.25 5.75v6.5a1 1 0 0 0 1 1h7.5a1 1 0 0 0 1-1v-6.5" />
+			<path d="M8 11.25V7.75" />
+			<path d="M6.25 9.25 8 7.5l1.75 1.75" />
+		</svg>
+	);
+}
+
+export function TrashIcon(props: IconProps): JSX.Element {
+	return (
+		<svg class={props.class ?? 'icon'} viewBox="0 0 16 16" aria-hidden="true">
+			<path d="M3 4.5h10" />
+			<path d="M6 4.5V3.25a.75.75 0 0 1 .75-.75h2.5a.75.75 0 0 1 .75.75V4.5" />
+			<path d="M4.25 4.5 4.9 12.6a1 1 0 0 0 1 .9h4.2a1 1 0 0 0 1-.9l.65-8.1" />
+			<path d="M6.75 7v4M9.25 7v4" />
+		</svg>
+	);
+}
+
 export function AgentBrandIcon(props: { agent: 'codex' | 'agy' | 'copilot' | 'freehand' | 'terminal'; class?: string }): JSX.Element {
 	// The other agents use the same bundled SVG masks as the Worktrees commands.
 	return (

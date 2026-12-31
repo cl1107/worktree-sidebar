@@ -19,6 +19,7 @@ const FILTER_STATE_KEY = 'worktreeSidebar.sessionFilter';
 export interface SessionFilterState {
 	showActive: boolean;
 	showHistory: boolean;
+	showArchived: boolean;
 	agents: Record<SessionAgent, boolean>;
 }
 
@@ -26,6 +27,7 @@ export function defaultSessionFilter(): SessionFilterState {
 	return {
 		showActive: true,
 		showHistory: false,
+		showArchived: false,
 		agents: {
 			codex: true,
 			agy: true,
@@ -46,6 +48,7 @@ export function normalizeSessionFilter(value: unknown): SessionFilterState {
 	return {
 		showActive: typeof raw.showActive === 'boolean' ? raw.showActive : fallback.showActive,
 		showHistory: typeof raw.showHistory === 'boolean' ? raw.showHistory : fallback.showHistory,
+		showArchived: typeof raw.showArchived === 'boolean' ? raw.showArchived : fallback.showArchived,
 		agents: {
 			codex: typeof rawAgents.codex === 'boolean' ? rawAgents.codex : true,
 			agy: typeof rawAgents.agy === 'boolean' ? rawAgents.agy : true,
@@ -59,7 +62,10 @@ export function normalizeSessionFilter(value: unknown): SessionFilterState {
 export function filterSessionSummaries(items: readonly SessionSummary[], filter: SessionFilterState): SessionSummary[] {
 	return items.filter(item => {
 		if (item.state === 'active' && !filter.showActive) return false;
-		if (item.state === 'history' && !filter.showHistory) return false;
+		if (item.state === 'history') {
+			if (item.archived && !filter.showArchived) return false;
+			if (!item.archived && !filter.showHistory) return false;
+		}
 		return Boolean(filter.agents[item.agent]);
 	});
 }
@@ -88,11 +94,17 @@ export type HistoryGroupNode = {
 	parent: WorktreeNode;
 };
 
+export type ArchivedGroupNode = {
+	kind: 'archivedGroup';
+	parent: WorktreeNode;
+};
+
 export type HistoryMoreNode = {
 	kind: 'historyMore';
 	parent: WorktreeNode;
 	remaining: number;
 	hasRemoteMore: boolean;
+	archived?: boolean;
 };
 
 export type HistoryRetryNode = {
@@ -100,11 +112,13 @@ export type HistoryRetryNode = {
 	parent: WorktreeNode;
 	agent: ChatAgent;
 	error: string;
+	archived?: boolean;
 };
 
 export type HistoryEmptyNode = {
 	kind: 'historyEmpty';
 	parent: WorktreeNode;
+	archived?: boolean;
 };
 
 export type SessionTreeItem =
@@ -112,6 +126,7 @@ export type SessionTreeItem =
 	| SessionNode
 	| ExpandActiveNode
 	| HistoryGroupNode
+	| ArchivedGroupNode
 	| HistoryMoreNode
 	| HistoryRetryNode
 	| HistoryEmptyNode;
@@ -122,6 +137,7 @@ export class SessionTree implements vscode.TreeDataProvider<SessionTreeItem> {
 	private readonly ids = new WeakMap<object, string>();
 	private readonly expandedActive = new Set<string>();
 	private readonly historyLimits = new Map<string, number>();
+	private readonly archivedLimits = new Map<string, number>();
 	private sequence = 0;
 	private filterState: SessionFilterState;
 
@@ -152,19 +168,35 @@ export class SessionTree implements vscode.TreeDataProvider<SessionTreeItem> {
 		return this.filterState.showHistory && this.enabledChatAgents().length > 0;
 	}
 
+	private canShowArchived(): boolean {
+		return this.filterState.showArchived && this.enabledChatAgents().length > 0;
+	}
+
 	expandWorktreeActive(cwd: string): void {
 		this.expandedActive.add(cwd);
 		this.changed.fire(undefined);
 	}
 
-	async loadMoreHistory(node: WorktreeNode): Promise<void> {
-		const current = this.historyLimits.get(node.location) ?? DEFAULT_HISTORY_LIMIT;
+	async toggleArchived(): Promise<void> {
+		this.filterState = {
+			...this.filterState,
+			showArchived: !this.filterState.showArchived,
+		};
+		if (this.workspaceState) {
+			await this.workspaceState.update(FILTER_STATE_KEY, this.filterState);
+		}
+		this.changed.fire(undefined);
+	}
+
+	async loadMoreHistory(node: WorktreeNode, archived = false): Promise<void> {
+		const limits = archived ? this.archivedLimits : this.historyLimits;
+		const current = limits.get(node.location) ?? DEFAULT_HISTORY_LIMIT;
 		const nextLimit = current + HISTORY_PAGE_STEP;
-		this.historyLimits.set(node.location, nextLimit);
+		limits.set(node.location, nextLimit);
 		const agents = this.enabledChatAgents();
-		const batch = await this.manager.listHistory(node.location, { agents });
+		const batch = await this.manager.listHistory(node.location, { agents, archived });
 		if (batch.items.length < nextLimit && batch.hasMore && agents.includes('codex')) {
-			await this.manager.listHistory(node.location, { agents: ['codex'], loadMoreCodex: true });
+			await this.manager.listHistory(node.location, { agents: ['codex'], loadMoreCodex: true, archived });
 		}
 		this.changed.fire(undefined);
 	}
@@ -181,11 +213,12 @@ export class SessionTree implements vscode.TreeDataProvider<SessionTreeItem> {
 
 	async pickFilter(): Promise<void> {
 		type FilterOption = vscode.QuickPickItem & {
-			target?: 'showActive' | 'showHistory' | SessionAgent;
+			target?: 'showActive' | 'showHistory' | 'showArchived' | SessionAgent;
 		};
 		const items: FilterOption[] = [
 			{ label: 'Active', description: 'Open GUI sessions and managed terminals', picked: this.filterState.showActive, target: 'showActive' },
 			{ label: 'History', description: 'Past sessions from Codex, Antigravity, and Copilot', picked: this.filterState.showHistory, target: 'showHistory' },
+			{ label: 'Archived', description: 'Archived sessions from Codex, Antigravity, and Copilot', picked: this.filterState.showArchived, target: 'showArchived' },
 			{ label: 'Agents', kind: vscode.QuickPickItemKind.Separator },
 			{ label: 'Codex', picked: this.filterState.agents.codex, target: 'codex' },
 			{ label: 'Antigravity', picked: this.filterState.agents.agy, target: 'agy' },
@@ -206,6 +239,7 @@ export class SessionTree implements vscode.TreeDataProvider<SessionTreeItem> {
 		this.filterState = {
 			showActive: chosen.has('showActive'),
 			showHistory: chosen.has('showHistory'),
+			showArchived: chosen.has('showArchived'),
 			agents: {
 				codex: chosen.has('codex'),
 				agy: chosen.has('agy'),
@@ -222,10 +256,14 @@ export class SessionTree implements vscode.TreeDataProvider<SessionTreeItem> {
 
 	filterBadge(): string | undefined {
 		const parts: string[] = [];
-		if (this.filterState.showHistory) {
-			parts.push(this.filterState.showActive ? 'Active + History' : 'History');
-		} else if (!this.filterState.showActive) {
+		const sections: string[] = [];
+		if (this.filterState.showActive) sections.push('Active');
+		if (this.filterState.showHistory) sections.push('History');
+		if (this.filterState.showArchived) sections.push('Archived');
+		if (sections.length === 0) {
 			parts.push('None');
+		} else if (sections.length > 1 || !this.filterState.showActive) {
+			parts.push(sections.join(' + '));
 		}
 		const allAgents: SessionAgent[] = ['codex', 'agy', 'copilot', 'freehand', 'terminal'];
 		const enabled = allAgents.filter(agent => this.filterState.agents[agent]);
@@ -239,9 +277,10 @@ export class SessionTree implements vscode.TreeDataProvider<SessionTreeItem> {
 		if (!node) {
 			const allWorktrees = this.tree.repositories.flatMap(repo => repo.worktrees);
 			const showHistory = this.canShowHistory();
+			const showArchived = this.canShowArchived();
 			return allWorktrees.filter(worktree => {
 				if (this.activeForWorktree(worktree).length > 0) return true;
-				return showHistory && worktree.available;
+				return (showHistory || showArchived) && worktree.available;
 			});
 		}
 
@@ -255,13 +294,18 @@ export class SessionTree implements vscode.TreeDataProvider<SessionTreeItem> {
 			if (this.canShowHistory() && node.available) {
 				children.push({ kind: 'historyGroup', parent: node });
 			}
+			if (this.canShowArchived() && node.available) {
+				children.push({ kind: 'archivedGroup', parent: node });
+			}
 			return children;
 		}
 
-		if (node.kind === 'historyGroup') {
+		if (node.kind === 'historyGroup' || node.kind === 'archivedGroup') {
+			const archived = node.kind === 'archivedGroup';
 			const agents = this.enabledChatAgents();
-			const limit = this.historyLimits.get(node.parent.location) ?? DEFAULT_HISTORY_LIMIT;
-			const batch = await this.manager.listHistory(node.parent.location, { agents });
+			const limits = archived ? this.archivedLimits : this.historyLimits;
+			const limit = limits.get(node.parent.location) ?? DEFAULT_HISTORY_LIMIT;
+			const batch = await this.manager.listHistory(node.parent.location, { agents, archived });
 			const items: SessionTreeItem[] = [];
 			const visible = batch.items.slice(0, limit);
 			for (const summary of visible) {
@@ -274,6 +318,7 @@ export class SessionTree implements vscode.TreeDataProvider<SessionTreeItem> {
 					parent: node.parent,
 					remaining,
 					hasRemoteMore: batch.hasMore,
+					archived,
 				});
 			}
 			for (const [agent, err] of Object.entries(batch.errors) as [ChatAgent, string][]) {
@@ -282,10 +327,11 @@ export class SessionTree implements vscode.TreeDataProvider<SessionTreeItem> {
 					parent: node.parent,
 					agent,
 					error: err,
+					archived,
 				});
 			}
 			if (!items.length) {
-				items.push({ kind: 'historyEmpty', parent: node.parent });
+				items.push({ kind: 'historyEmpty', parent: node.parent, archived });
 			}
 			return items;
 		}
@@ -336,22 +382,29 @@ export class SessionTree implements vscode.TreeDataProvider<SessionTreeItem> {
 				item.iconPath = new vscode.ThemeIcon('history');
 				return item;
 			}
+			case 'archivedGroup': {
+				const item = new vscode.TreeItem('Archived', vscode.TreeItemCollapsibleState.Collapsed);
+				item.id = `archived:${node.parent.location}`;
+				item.contextValue = 'archivedGroup';
+				item.iconPath = new vscode.ThemeIcon('archive');
+				return item;
+			}
 			case 'historyMore': {
 				const label = node.remaining > 0 ? `Load more… (${node.remaining}${node.hasRemoteMore ? '+' : ''})` : 'Load more…';
 				const item = new vscode.TreeItem(label, vscode.TreeItemCollapsibleState.None);
-				item.id = `historyMore:${node.parent.location}`;
+				item.id = `${node.archived ? 'archivedMore' : 'historyMore'}:${node.parent.location}`;
 				item.contextValue = 'historyMore';
 				item.iconPath = new vscode.ThemeIcon('ellipsis');
 				item.command = {
 					command: 'worktreeSidebar.loadMoreHistory',
-					title: 'Load More History',
-					arguments: [node.parent],
+					title: node.archived ? 'Load More Archived Sessions' : 'Load More History',
+					arguments: [node.parent, Boolean(node.archived)],
 				};
 				return item;
 			}
 			case 'historyRetry': {
 				const item = new vscode.TreeItem(`Retry ${agentDisplayName(node.agent)} history`, vscode.TreeItemCollapsibleState.None);
-				item.id = `historyRetry:${node.parent.location}:${node.agent}`;
+				item.id = `${node.archived ? 'archivedRetry' : 'historyRetry'}:${node.parent.location}:${node.agent}`;
 				item.contextValue = 'historyRetry';
 				item.iconPath = new vscode.ThemeIcon('warning');
 				item.description = 'Unavailable';
@@ -364,8 +417,8 @@ export class SessionTree implements vscode.TreeDataProvider<SessionTreeItem> {
 				return item;
 			}
 			case 'historyEmpty': {
-				const item = new vscode.TreeItem('No history sessions', vscode.TreeItemCollapsibleState.None);
-				item.id = `historyEmpty:${node.parent.location}`;
+				const item = new vscode.TreeItem(node.archived ? 'No archived sessions' : 'No history sessions', vscode.TreeItemCollapsibleState.None);
+				item.id = `${node.archived ? 'archivedEmpty' : 'historyEmpty'}:${node.parent.location}`;
 				item.contextValue = 'historyEmpty';
 				return item;
 			}
@@ -387,8 +440,8 @@ export class SessionTree implements vscode.TreeDataProvider<SessionTreeItem> {
 					item.contextValue = 'terminalSession';
 					item.iconPath = new vscode.ThemeIcon('terminal');
 				} else {
-					item.id = `hist:${summary.id}`;
-					item.contextValue = 'historySession';
+					item.id = `${summary.archived ? 'arch' : 'hist'}:${summary.id}`;
+					item.contextValue = summary.archived ? 'archivedSession' : 'historySession';
 					item.iconPath = this.manager.iconForAgent(summary.agent);
 					item.description = relativeHistoryTime(summary.updatedAt) || agentDisplayName(summary.agent);
 				}
@@ -408,8 +461,11 @@ export class SessionTree implements vscode.TreeDataProvider<SessionTreeItem> {
 								? 'Unread'
 								: 'Idle';
 					tooltipLines.push(`Status: ${status}${summary.location === 'sidebar' ? ' · Secondary Side Bar' : ''}`);
-				} else if (summary.updatedAt !== undefined) {
-					tooltipLines.push(`Updated: ${historyTime(summary.updatedAt)}`);
+				} else {
+					if (summary.archived) tooltipLines.push('Status: Archived');
+					if (summary.updatedAt !== undefined) {
+						tooltipLines.push(`Updated: ${historyTime(summary.updatedAt)}`);
+					}
 				}
 				item.tooltip = tooltipLines.join('\n');
 				item.command = {

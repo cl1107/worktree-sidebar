@@ -40,13 +40,14 @@ export type SidebarRecentItem = {
 	title: string;
 	timeLabel?: string;
 	state: 'active' | 'history';
+	archived?: boolean;
 	location?: 'editor' | 'sidebar';
 	working: boolean;
 	waitingApproval: boolean;
 	unread: boolean;
 };
 
-type SessionBrowserOptions = { cwd?: string; query: string; force?: boolean; loadMore?: boolean; signal: AbortSignal };
+type SessionBrowserOptions = { cwd?: string; query: string; archived?: boolean; force?: boolean; loadMore?: boolean; signal: AbortSignal };
 type SidebarSessionResults = {
 	items: SidebarRecentItem[];
 	errors: Partial<Record<ChatAgent, string>>;
@@ -66,8 +67,11 @@ export type SidebarLauncher = {
 		onUpdate?: (partial: { items: SidebarRecentItem[]; errors: Partial<Record<ChatAgent, string>> }) => void,
 	): Promise<{ items: SidebarRecentItem[]; errors: Partial<Record<ChatAgent, string>> }>;
 	startTask?(cwd: string, agent: ChatAgent, text: string, model?: string, effort?: string, images?: DraftImage[], initialPermission?: string): Promise<void>;
-	openRecent?(item: { id: string; state: 'active' | 'history'; agent: SessionAgent; cwd: string; nativeId?: string }, target?: 'sidebar' | 'editor'): Promise<void>;
+	openRecent?(item: { id: string; state: 'active' | 'history'; agent: SessionAgent; cwd: string; nativeId?: string; archived?: boolean }, target?: 'sidebar' | 'editor'): Promise<void>;
 	browseSessions?(options: SessionBrowserOptions, onUpdate: (result: SidebarSessionResults) => void): Promise<SidebarSessionResults>;
+	archiveSession?(item: SidebarRecentItem): Promise<boolean>;
+	unarchiveSession?(item: SidebarRecentItem): Promise<boolean>;
+	deleteSession?(item: SidebarRecentItem): Promise<boolean>;
 	openTui?(cwd: string): Promise<void>;
 	openFreehand?(cwd: string): Promise<void>;
 	retryHistory?(cwd: string, agent: ChatAgent): void;
@@ -364,6 +368,7 @@ export class AgentDock implements vscode.WebviewViewProvider {
 	private modelsRequest = 0;
 	private modelsController?: AbortController;
 	private openingRecent = false;
+	private mutatingSession = false;
 	private sessionBrowser?: {
 		request: number;
 		controller: AbortController;
@@ -428,6 +433,7 @@ export class AgentDock implements vscode.WebviewViewProvider {
 		this.modelsController?.abort();
 		this.modelsController = undefined;
 		this.openingRecent = false;
+		this.mutatingSession = false;
 	}
 
 	detachLauncher() {
@@ -728,7 +734,7 @@ export class AgentDock implements vscode.WebviewViewProvider {
 			return;
 		}
 		void launcher.browseSessions({
-			cwd, query, force: msg.force === true, loadMore: msg.loadMore === true, signal: browser.controller.signal,
+			cwd, query, archived: msg.archived === true, force: msg.force === true, loadMore: msg.loadMore === true, signal: browser.controller.signal,
 		}, result => publish(result, true)).then(result => publish(result, false)).catch(error =>
 			publish(empty, false, error instanceof Error ? error.message : String(error)));
 	}
@@ -736,6 +742,68 @@ export class AgentDock implements vscode.WebviewViewProvider {
 	async openHistoryItem(id: string, target: 'sidebar' | 'editor') {
 		const item = this.sessionBrowser ? this.sessionBrowser.items.get(id) : this.homeRecent.find(entry => entry.id === id);
 		if (item?.state === 'history') await this.openHomeSession(item, target);
+	}
+
+	async mutateHistoryItem(id: string, action: 'archive' | 'unarchive' | 'delete', request?: number) {
+		if (this.mutatingSession || this.openingRecent) return;
+		const browser = this.sessionBrowser;
+		let item: SidebarRecentItem | undefined;
+		if (request !== undefined) {
+			item = browser && browser.request === request ? browser.items.get(id) : undefined;
+		} else {
+			item = browser ? browser.items.get(id) : this.homeRecent.find(entry => entry.id === id);
+		}
+		if (!item) {
+			void this.view?.webview.postMessage({
+				type: 'homeSessionMutated',
+				id,
+				action,
+				done: false,
+				error: 'This session is no longer in the list. Refresh and try again.',
+			});
+			return;
+		}
+		const handler = action === 'archive'
+			? this.launcher?.archiveSession
+			: action === 'unarchive'
+				? this.launcher?.unarchiveSession
+				: this.launcher?.deleteSession;
+		if (!handler) {
+			void this.view?.webview.postMessage({
+				type: 'homeSessionMutated',
+				id,
+				action,
+				done: false,
+				error: 'This session action is unavailable.',
+			});
+			return;
+		}
+		this.mutatingSession = true;
+		let done = false;
+		let error: string | undefined;
+		try {
+			done = await handler(item);
+		} catch (cause) {
+			error = cause instanceof Error ? cause.message : String(cause);
+		} finally {
+			this.mutatingSession = false;
+			if (done) {
+				if (this.sessionBrowser === browser) {
+					browser?.items.delete(id);
+				}
+				this.homeRecent = this.homeRecent.filter(entry => entry.id !== id);
+				if (!this.current && this.homeReady) {
+					if (this.homeRecentExpanded && this.homeSelectedCwd) {
+						this.loadHomeRecent(this.homeSelectedCwd);
+					} else {
+						this.postHomeState();
+					}
+				}
+			}
+			if (this.view) {
+				void this.view.webview.postMessage({ type: 'homeSessionMutated', id, action, done, error });
+			}
+		}
 	}
 
 	private async openHomeSession(item: Parameters<NonNullable<SidebarLauncher['openRecent']>>[0], target: 'sidebar' | 'editor' = 'sidebar') {
@@ -918,6 +986,7 @@ export class AgentDock implements vscode.WebviewViewProvider {
 					await this.openHomeSession({
 						id: msg.id, state: msg.state, agent: msg.agent, cwd: msg.cwd,
 						nativeId: typeof msg.nativeId === 'string' ? msg.nativeId : undefined,
+						archived: msg.archived === true ? true : undefined,
 					});
 				}
 				return;
@@ -937,6 +1006,20 @@ export class AgentDock implements vscode.WebviewViewProvider {
 					await this.openHomeSession(item);
 				} else if (typeof msg.id === 'string') {
 					void this.view?.webview.postMessage({ type: 'homeSessionOpened', id: msg.id, error: 'This session is no longer in the list. Refresh and try again.' });
+				}
+				return;
+			}
+			case 'archiveHomeSession':
+			case 'unarchiveHomeSession':
+			case 'deleteHomeSession': {
+				if (typeof msg.id === 'string') {
+					const action = msg.type === 'archiveHomeSession'
+						? 'archive'
+						: msg.type === 'unarchiveHomeSession'
+							? 'unarchive'
+							: 'delete';
+					const request = typeof msg.request === 'number' ? msg.request : undefined;
+					await this.mutateHistoryItem(msg.id, action, request);
 				}
 				return;
 			}
@@ -1117,6 +1200,9 @@ export class AgentDock implements vscode.WebviewViewProvider {
 			case 'queryHomeSessions':
 			case 'closeHomeSessions':
 			case 'openHomeSession':
+			case 'archiveHomeSession':
+			case 'unarchiveHomeSession':
+			case 'deleteHomeSession':
 				void this.handleLauncherMessage(msg);
 				return true;
 			default: return false;

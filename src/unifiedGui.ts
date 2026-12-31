@@ -121,8 +121,8 @@ class ProxySurface {
 		}
 	}
 
-	dispose() {
-		if (!this.detached) this.realPanel.dispose();
+	dispose(userInitiated = false) {
+		if (!this.detached) this.realPanel.dispose(userInitiated);
 	}
 
 	detach() {

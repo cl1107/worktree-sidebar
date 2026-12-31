@@ -10,6 +10,7 @@ export type HistoryEntry = {
 	cwd?: string;
 	hasNativeName?: boolean;
 	rawPreview?: string;
+	archived?: boolean;
 };
 
 export type HistoryPage = {
@@ -31,6 +32,48 @@ export function agentDisplayName(agent: SessionAgent): string {
 
 export function sessionDedupKey(agent: ChatAgent, cwd: string, nativeId: string): string {
 	return `${agent}\0${cwd}\0${nativeId}`;
+}
+
+export const ARCHIVED_SESSIONS_KEY = 'worktreeSidebar.archivedSessions';
+
+export type ArchiveMemento = {
+	get<T>(key: string, defaultValue: T): T;
+	update(key: string, value: unknown): Thenable<void>;
+};
+
+export class ArchivedSessions {
+	private readonly keys: Set<string>;
+
+	constructor(private readonly store?: ArchiveMemento) {
+		const saved = store?.get<unknown>(ARCHIVED_SESSIONS_KEY, []);
+		this.keys = new Set(Array.isArray(saved) ? saved.filter((item): item is string => typeof item === 'string' && item.length > 0) : []);
+	}
+
+	isArchived(agent: ChatAgent, cwd: string, nativeId: string): boolean {
+		return this.keys.has(sessionDedupKey(agent, cwd, nativeId));
+	}
+
+	async archive(agent: ChatAgent, cwd: string, nativeId: string): Promise<void> {
+		const key = sessionDedupKey(agent, cwd, nativeId);
+		if (this.keys.has(key)) return;
+		this.keys.add(key);
+		await this.persist();
+	}
+
+	async unarchive(agent: ChatAgent, cwd: string, nativeId: string): Promise<void> {
+		const key = sessionDedupKey(agent, cwd, nativeId);
+		if (!this.keys.delete(key)) return;
+		await this.persist();
+	}
+
+	async remove(agent: ChatAgent, cwd: string, nativeId: string): Promise<void> {
+		await this.unarchive(agent, cwd, nativeId);
+	}
+
+	private async persist(): Promise<void> {
+		if (!this.store) return;
+		await this.store.update(ARCHIVED_SESSIONS_KEY, [...this.keys].sort());
+	}
 }
 
 export function historyTime(timestamp: number): string {

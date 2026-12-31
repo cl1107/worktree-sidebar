@@ -20,7 +20,7 @@ import { parseChatImages } from './chatImages';
 import { droppedWorktreeFile, WorktreeForFile, WorktreeCompletion, filterChatCompletions } from './chatCompletion';
 import { ChatDrafts, ChatIdentity, ChatModel, DraftImage, newChatIdentity, readChatModel, readDraftImages } from './chatDrafts';
 import { ApprovalForm, ApprovalFormField, ApprovalFormSubmission, openApprovalUrl, readApprovalFormSubmission, validateApprovalFormSubmission } from './chatQuestions';
-import { CopilotHost, CopilotInputScope, copilotAllHistory, copilotHistory, localTransport } from './copilotHost';
+import { CopilotHost, CopilotInputScope, copilotAllHistory, copilotDeleteSession, copilotHistory, copilotSetSessionArchived, localTransport } from './copilotHost';
 import { available, canonical, contains } from './git';
 import { ChatDriver, HandoffMessage, HandoffSnapshot } from './handoff';
 import { exportSessionToMarkdown, SessionExportData } from './sessionExport';
@@ -399,6 +399,42 @@ export class CopilotGui {
 				session.applyExternalTitle(trimmed);
 				await this.drafts?.rename('copilot', session.chat, trimmed);
 			}
+		}
+		this.notifyTitleChanged(cwd);
+	}
+
+	async closeSessionById(cwd: string, sessionId: string): Promise<ChatIdentity | undefined> {
+		for (const [panel, session] of this.sessionPanels) {
+			if (panel.cwd === cwd && (session.chat.nativeId === sessionId || session.nativeId() === sessionId)) {
+				const chat = session.chat;
+				panel.dispose(true);
+				await session.dispose().catch(() => {});
+				return chat;
+			}
+		}
+		return undefined;
+	}
+
+	async setSessionArchived(cwd: string, sessionId: string, archived: boolean): Promise<boolean> {
+		if (archived) {
+			await this.closeSessionById(cwd, sessionId);
+		}
+		let nativeOk = false;
+		try {
+			nativeOk = await copilotSetSessionArchived(await connectCopilot(), sessionId, archived);
+		} catch {
+			nativeOk = false;
+		}
+		this.notifyTitleChanged(cwd);
+		return nativeOk;
+	}
+
+	async deleteSession(cwd: string, sessionId: string): Promise<void> {
+		const openChat = await this.closeSessionById(cwd, sessionId);
+		await copilotDeleteSession(await connectCopilot(), sessionId);
+		this.drafts?.clearSession('copilot', { key: sessionId, cwd, nativeId: sessionId });
+		if (openChat) {
+			this.drafts?.clearSession('copilot', openChat);
 		}
 		this.notifyTitleChanged(cwd);
 	}
@@ -1040,13 +1076,25 @@ class CopilotSession {
 				if (this.closed || this.showingChatActions) break;
 				this.showingChatActions = true;
 				try {
+					const nativeId = this.nativeId() ?? this.chat.nativeId ?? this.host.sessionId;
+					const choices = [
+						'Copy session ID',
+						'Rename chat',
+						'Generate title with AI',
+						'Export to Markdown',
+						...(nativeId ? ['Archive chat', 'Delete chat'] : []),
+					];
 					const choice = await vscode.window.showQuickPick(
-						['Copy session ID', 'Rename chat', 'Generate title with AI', 'Export to Markdown'],
+						choices,
 						{ title: 'Copilot Chat' },
 					);
 					if (this.closed || !choice) break;
 					if (choice === 'Copy session ID') {
-						await copySessionId(this.nativeId() ?? this.chat.nativeId ?? this.host.sessionId);
+						await copySessionId(nativeId);
+					} else if (choice === 'Archive chat' && nativeId) {
+						await vscode.commands.executeCommand('worktreeSidebar.archiveSession', { agent: 'copilot', cwd: this.panel.cwd, nativeId });
+					} else if (choice === 'Delete chat' && nativeId) {
+						await vscode.commands.executeCommand('worktreeSidebar.deleteSession', { agent: 'copilot', cwd: this.panel.cwd, nativeId });
 					} else if (choice === 'Rename chat') {
 						await this.renameInteractive();
 					} else if (choice === 'Generate title with AI') {

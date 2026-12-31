@@ -80,6 +80,7 @@ export function SessionHome(props: { sidebarId?: string; cwd: string }): JSX.Ele
 	const [previewImage, setPreviewImage] = createSignal<{ src: string; name: string } | null>(null);
 	const [submitting, setSubmitting] = createSignal(false);
 	const [openingId, setOpeningId] = createSignal('');
+	const [mutatingId, setMutatingId] = createSignal('');
 	const [browser, setBrowser] = createSignal<{ cwd?: string } | null>(null);
 	let browserRequest = 0;
 	let browserTrigger: HTMLButtonElement | undefined;
@@ -378,7 +379,7 @@ export function SessionHome(props: { sidebarId?: string; cwd: string }): JSX.Ele
 	}
 
 	function openRecentItem(item: HomeRecentItem): void {
-		if (openingId()) return;
+		if (openingId() || mutatingId()) return;
 		if (draftTimer !== undefined) persistDraft(draft(), images());
 		setOpeningId(item.id);
 		post({
@@ -388,6 +389,17 @@ export function SessionHome(props: { sidebarId?: string; cwd: string }): JSX.Ele
 			agent: item.agent,
 			cwd: item.cwd,
 			nativeId: item.nativeId,
+			archived: item.archived,
+		});
+	}
+
+	function mutateRecentItem(item: HomeRecentItem, action: 'archive' | 'delete'): void {
+		if (openingId() || mutatingId()) return;
+		setMutatingId(item.id);
+		setError('');
+		post({
+			type: action === 'archive' ? 'archiveHomeSession' : 'deleteHomeSession',
+			id: item.id,
 		});
 	}
 
@@ -423,6 +435,11 @@ export function SessionHome(props: { sidebarId?: string; cwd: string }): JSX.Ele
 			if (data?.type === 'homeSessionOpened' && openingId() === data.id) {
 				setOpeningId('');
 				setError(data.error ?? '');
+			}
+			if (data?.type === 'homeSessionMutated') {
+				if (mutatingId() === data.id) setMutatingId('');
+				if (data.error) setError(data.error);
+				if (data.done) setRecent(prev => prev.filter(item => item.id !== data.id));
 			}
 			if (!data || data.type !== 'homeState') return;
 			const nextWorktrees = Array.isArray(data.worktrees) ? data.worktrees : [];
@@ -621,7 +638,14 @@ export function SessionHome(props: { sidebarId?: string; cwd: string }): JSX.Ele
 							<div class="home-recent-list">
 								<For each={recent()} keyed={item => item.id}>
 									{item => (
-										<SessionRow item={item()} openingId={openingId()} open={() => openRecentItem(item())} />
+										<SessionRow
+											item={item()}
+											openingId={openingId()}
+											mutatingId={mutatingId()}
+											open={() => openRecentItem(item())}
+											onArchive={() => mutateRecentItem(item(), 'archive')}
+											onDelete={() => mutateRecentItem(item(), 'delete')}
+										/>
 									)}
 								</For>
 							</div>

@@ -41,6 +41,9 @@ function isChatState(state: Snapshot['state']): state is ChatState {
 	return 'turns' in state && Array.isArray(state.turns) && typeof state.resource === 'string';
 }
 
+// SessionStatus.IsArchived bit from @microsoft/agent-host-protocol.
+const SESSION_STATUS_ARCHIVED = 64;
+
 export async function copilotHistory(transport: AhpTransport, cwd: string, signal?: AbortSignal) {
 	const all = await copilotAllHistory(transport, signal);
 	return { items: all.items.filter(item => item.cwd === cwd) };
@@ -73,6 +76,7 @@ export async function copilotAllHistory(transport: AhpTransport, signal?: AbortS
 				const updatedAt = Number.isFinite(parsedTime) ? parsedTime : undefined;
 				const rawTitle = session.title?.trim() || undefined;
 				const hasNativeName = Boolean(rawTitle && !needsAutoTitle(rawTitle));
+				const archived = typeof session.status === 'number' && (session.status & SESSION_STATUS_ARCHIVED) !== 0;
 				items.push({
 					sessionId: session.resource,
 					label: (hasNativeName ? rawTitle : sanitizeSessionTitle(rawTitle)) || 'Untitled session',
@@ -82,6 +86,7 @@ export async function copilotAllHistory(transport: AhpTransport, signal?: AbortS
 					cwd: folderPath,
 					hasNativeName,
 					rawPreview: rawTitle,
+					archived: archived || undefined,
 				});
 			}
 			cursor = page.nextCursor;
@@ -90,6 +95,61 @@ export async function copilotAllHistory(transport: AhpTransport, signal?: AbortS
 		return { items };
 	} finally {
 		await client.shutdown();
+	}
+}
+
+export async function copilotDeleteSession(transport: AhpTransport, sessionId: string): Promise<void> {
+	const { AhpClient } = await import('@microsoft/agent-host-protocol/client');
+	const { PROTOCOL_VERSION } = await import('@microsoft/agent-host-protocol');
+	const client = new AhpClient(transport);
+	client.connect();
+	try {
+		await client.initialize({ clientId: randomUUID(), protocolVersions: [PROTOCOL_VERSION] });
+		await client.request('disposeSession', { channel: sessionId });
+	} finally {
+		await client.shutdown();
+	}
+}
+
+export async function copilotSetSessionArchived(transport: AhpTransport, sessionId: string, isArchived: boolean): Promise<boolean> {
+	const { AhpClient } = await import('@microsoft/agent-host-protocol/client');
+	const { ActionType, PROTOCOL_VERSION } = await import('@microsoft/agent-host-protocol');
+	const client = new AhpClient(transport);
+	client.connect();
+	try {
+		const clientId = randomUUID();
+		await client.initialize({ clientId, protocolVersions: [PROTOCOL_VERSION] });
+		const { subscription } = await client.subscribe(sessionId);
+		const { clientSeq } = client.dispatch(sessionId, {
+			type: ActionType.SessionIsArchivedChanged,
+			isArchived,
+		});
+		const timeoutMs = 4000;
+		const ack = (async () => {
+			for await (const event of subscription) {
+				if (event.type !== 'action') continue;
+				const { action, channel, rejectionReason, origin } = event.params;
+				if (channel !== sessionId || action.type !== ActionType.SessionIsArchivedChanged) continue;
+				if (origin && origin.clientId === clientId && origin.clientSeq === clientSeq) {
+					return !rejectionReason;
+				}
+			}
+			return false;
+		})();
+		let timer: NodeJS.Timeout | undefined;
+		const timeout = new Promise<boolean>(resolve => {
+			timer = setTimeout(() => resolve(false), timeoutMs);
+			timer.unref?.();
+		});
+		try {
+			return await Promise.race([ack, timeout]);
+		} finally {
+			clearTimeout(timer);
+		}
+	} catch {
+		return false;
+	} finally {
+		await client.shutdown().catch(() => {});
 	}
 }
 

@@ -944,3 +944,153 @@ test('UnifiedGui newChat supports default current worktree, switching agent in c
 
 	gui.dispose();
 });
+
+test('ArchivedSessions persists archive state and SessionManager partitions regular vs archived history across all agents', async () => {
+	const storeData = new Map();
+	const memento = {
+		get: (key, fallback) => (storeData.has(key) ? storeData.get(key) : fallback),
+		update: async (key, value) => { storeData.set(key, value); },
+	};
+	const archivedStore = new sessionHistory.ArchivedSessions(memento);
+	await archivedStore.archive('agy', '/wt/main', 'a-arch');
+	await archivedStore.archive('copilot', '/wt/main', 'p-local-arch');
+
+	// Reload from the same memento to verify persistence
+	const reloaded = new sessionHistory.ArchivedSessions(memento);
+	assert.equal(reloaded.isArchived('agy', '/wt/main', 'a-arch'), true);
+	assert.equal(reloaded.isArchived('agy', '/wt/other', 'a-arch'), false);
+	assert.equal(reloaded.isArchived('copilot', '/wt/main', 'p-local-arch'), true);
+
+	const dock = new agentPanelMod.AgentDock(createContext());
+	const terminals = { openTerminals: () => [] };
+	const unarchivedCalls = [];
+	const resumedCalls = [];
+	const codexArchiveFlags = [];
+
+	const manager = new sessionManagerMod.SessionManager(
+		{ toString: () => 'ext' },
+		dock,
+		terminals,
+		{
+			listCodex: async (cwd, _search, _cursor, _signal, archived) => {
+				codexArchiveFlags.push(Boolean(archived));
+				return {
+					items: archived
+						? [{ sessionId: 'c-arch', label: 'Codex archived', updatedAt: 500, agent: 'codex', cwd, archived: true }]
+						: [{ sessionId: 'c-live', label: 'Codex live', updatedAt: 600, agent: 'codex', cwd }],
+				};
+			},
+			listAgy: async cwd => ({
+				items: [
+					{ sessionId: 'a-live', label: 'Agy live', updatedAt: 550, agent: 'agy', cwd },
+					{ sessionId: 'a-arch', label: 'Agy archived', updatedAt: 450, agent: 'agy', cwd },
+				],
+			}),
+			listCopilotAll: async () => ({
+				items: [
+					{ sessionId: 'p-live', label: 'Copilot live', updatedAt: 520, agent: 'copilot', cwd: '/wt/main' },
+					{ sessionId: 'p-native-arch', label: 'Copilot native archived', updatedAt: 480, agent: 'copilot', cwd: '/wt/main', archived: true },
+					{ sessionId: 'p-local-arch', label: 'Copilot local archived', updatedAt: 470, agent: 'copilot', cwd: '/wt/main' },
+				],
+			}),
+		},
+		{
+			worktrees: () => [{ location: '/wt/main', available: true, entry: { path: '/wt/main', branch: 'refs/heads/main' } }],
+			resume: async (agent, cwd, sessionId) => { resumedCalls.push([agent, cwd, sessionId]); },
+			unarchiveSession: async (summary, opts) => {
+				unarchivedCalls.push([summary.agent, summary.nativeId, Boolean(opts?.silent)]);
+				await reloaded.unarchive(summary.agent, summary.cwd, summary.nativeId);
+				return true;
+			},
+		},
+		{ warn() {}, error() {} },
+		reloaded,
+	);
+
+	// Regular history excludes archived items from all 3 agents
+	const regular = await manager.listHistory('/wt/main');
+	assert.deepEqual(regular.items.map(item => item.nativeId), ['c-live', 'a-live', 'p-live']);
+	assert.ok(regular.items.every(item => !item.archived));
+
+	// Archived history returns Codex native archived, Agy local archived, and Copilot native + local archived
+	const archived = await manager.listHistory('/wt/main', { archived: true });
+	assert.deepEqual(archived.items.map(item => item.nativeId), ['c-arch', 'p-native-arch', 'p-local-arch', 'a-arch']);
+	assert.ok(archived.items.every(item => item.archived === true));
+	assert.deepEqual(codexArchiveFlags, [false, true]);
+
+	// browseSessions({ archived: true }) omits active panels and returns only archived items
+	const panel = new agentPanelMod.AgentPanel('/wt/main', 'worktreeSidebar.agentGui', 'Codex · main #1', { enableScripts: true }, undefined, dock);
+	panel.updateSession('Active session', false, { agentId: 'codex', nativeId: 'c-open', isBlank: false });
+	const browsedArchived = await manager.browseSessions(
+		{ cwd: '/wt/main', query: '', archived: true, signal: new AbortController().signal },
+		() => {},
+	);
+	assert.deepEqual(browsedArchived.items.map(item => item.nativeId), ['c-arch', 'p-native-arch', 'p-local-arch', 'a-arch']);
+
+	// Focusing an archived session silently unarchives it before resuming
+	await manager.focusSession(archived.items[3]);
+	assert.deepEqual(unarchivedCalls, [['agy', 'a-arch', true]]);
+	assert.deepEqual(resumedCalls, [['agy', '/wt/main', 'a-arch']]);
+	assert.equal(reloaded.isArchived('agy', '/wt/main', 'a-arch'), false);
+
+	panel.dispose();
+	manager.dispose();
+});
+
+test('SessionTree supports showArchived filter, toggleArchived, and archivedGroup/archivedSession nodes', async () => {
+	const store = new Map();
+	const workspaceState = {
+		get: key => store.get(key),
+		update: async (key, value) => { store.set(key, value); },
+	};
+	const dock = new agentPanelMod.AgentDock(createContext());
+	const worktreeNode = { kind: 'worktree', location: '/wt/main', available: true, entry: { path: '/wt/main', branch: 'refs/heads/main' } };
+	const archivedStore = new sessionHistory.ArchivedSessions();
+	await archivedStore.archive('agy', '/wt/main', 'a-arch');
+
+	const manager = new sessionManagerMod.SessionManager(
+		{ toString: () => 'ext' },
+		dock,
+		{ openTerminals: () => [] },
+		{
+			listCodex: async (cwd, _search, _cursor, _signal, archived) => ({
+				items: archived ? [{ sessionId: 'c-arch', label: 'Archived Codex', updatedAt: 200, agent: 'codex', cwd, archived: true }] : [],
+			}),
+			listAgy: async cwd => ({ items: [{ sessionId: 'a-arch', label: 'Archived Agy', updatedAt: 100, agent: 'agy', cwd }] }),
+			listCopilotAll: async () => ({ items: [] }),
+		},
+		{
+			worktrees: () => [worktreeNode],
+			resume: async () => {},
+		},
+		{ warn() {}, error() {} },
+		archivedStore,
+	);
+
+	const sessionTree = new sessionTreeMod.SessionTree(
+		{ repositories: [{ worktrees: [worktreeNode] }] },
+		manager,
+		workspaceState,
+	);
+
+	assert.equal(sessionTree.filter.showArchived, false);
+	assert.deepEqual(await sessionTree.getChildren(), []);
+
+	await sessionTree.toggleArchived();
+	assert.equal(sessionTree.filter.showArchived, true);
+	assert.equal(sessionTree.filterBadge(), 'Active + Archived');
+
+	const roots = await sessionTree.getChildren();
+	assert.equal(roots.length, 1);
+	const children = await sessionTree.getChildren(roots[0]);
+	assert.equal(children.length, 1);
+	assert.equal(children[0].kind, 'archivedGroup');
+	assert.equal(sessionTree.getTreeItem(children[0]).contextValue, 'archivedGroup');
+
+	const archivedNodes = await sessionTree.getChildren(children[0]);
+	assert.deepEqual(archivedNodes.map(n => n.summary.nativeId), ['c-arch', 'a-arch']);
+	assert.equal(sessionTree.getTreeItem(archivedNodes[0]).contextValue, 'archivedSession');
+	assert.equal(sessionTree.getTreeItem(archivedNodes[1]).contextValue, 'archivedSession');
+
+	manager.dispose();
+});

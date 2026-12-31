@@ -94,6 +94,27 @@ export class ChatDrafts {
 		return this.store.update('chatName:' + this.key(agent, chat), name);
 	}
 
+	clearSession(agent: string, chat: ChatIdentity): void {
+		const keys = new Set([this.key(agent, chat)]);
+		if (chat.nativeId) {
+			keys.add(this.key(agent, { ...chat, nativeId: undefined }));
+		}
+		let draftRemoved = false;
+		for (const key of keys) {
+			if (this.drafts.delete(key)) {
+				draftRemoved = true;
+			}
+			this.write('chatQueue:' + key, undefined);
+			this.write('chatModel:' + key, undefined);
+			this.write('chatName:' + key, undefined);
+			this.write(this.imagesKey(key), undefined);
+		}
+		this.write(`chatPermission:${agent}:${chat.key}`, undefined);
+		if (draftRemoved) {
+			this.write('chatDrafts', [...this.drafts.entries()]);
+		}
+	}
+
 	private imagesKey(key: string): string {
 		return 'chatImages:' + key;
 	}

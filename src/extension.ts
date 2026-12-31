@@ -21,7 +21,7 @@ import { AgyGui } from './agyGui';
 import { CodexGui, useCodexGui } from './codexGui';
 import { FreehandGui, freehandWebviewType, readFreehandPanelState, useFreehandWeb } from './freehandGui';
 import { available, canonical, contains, MoveEndpoint, OccupiedBranch, remotes, Repository, RepositoryQueue, syncBranch, syncTarget, Worktree } from './git';
-import { agentDisplayName, CHAT_AGENTS, ChatAgent, relativeHistoryTime } from './sessionHistory';
+import { agentDisplayName, ArchivedSessions, CHAT_AGENTS, ChatAgent, relativeHistoryTime } from './sessionHistory';
 import { exportSessionToMarkdown, SessionExportData } from './sessionExport';
 import { ConcurrencyLimiter, SessionManager, SessionSummary } from './sessionManager';
 import { SessionNamer } from './sessionNaming';
@@ -50,6 +50,7 @@ export async function activate(context: vscode.ExtensionContext) {
 	const terminals = new Terminals(context.extensionUri, () => tree.changed.fire(undefined));
 	const version = String(context.extension.packageJSON.version);
 	const drafts = new ChatDrafts(context.workspaceState, log);
+	const archivedSessions = new ArchivedSessions(context.globalState);
 	const sessionNamer = new SessionNamer(context.secrets, log);
 	const chatDiffs = new ChatDiffs();
 	const media = vscode.Uri.joinPath(context.extensionUri, 'media');
@@ -281,6 +282,160 @@ export async function activate(context: vscode.ExtensionContext) {
 		await exportSessionToMarkdown(() => loadSessionExportData(target));
 	}
 
+	function summaryFromRef(ref: { agent: ChatAgent; cwd: string; nativeId: string; title?: string; archived?: boolean }): SessionSummary {
+		const active = sessionManager.activeSessions(ref.cwd).find(
+			item => item.agent === ref.agent && item.nativeId === ref.nativeId,
+		);
+		if (active) {
+			return active;
+		}
+		return {
+			id: `${ref.agent}\0${ref.cwd}\0${ref.nativeId}`,
+			cwd: ref.cwd,
+			worktreeLabel: sessionManager.worktreeLabel(ref.cwd),
+			agent: ref.agent,
+			nativeId: ref.nativeId,
+			title: ref.title || ref.nativeId,
+			state: 'history',
+			archived: ref.archived,
+			working: false,
+			waitingApproval: false,
+			unread: false,
+		};
+	}
+
+	async function archiveSummary(summary: SessionSummary): Promise<boolean> {
+		if (summary.agent === 'terminal' || summary.agent === 'freehand') {
+			void vscode.window.showInformationMessage('Archiving is available for Codex, Antigravity, and Copilot sessions.');
+			return false;
+		}
+		if (!summary.nativeId) {
+			void vscode.window.showInformationMessage('This session has no saved history yet. Close it instead.');
+			return false;
+		}
+		if (summary.working || summary.waitingApproval) {
+			const confirm = 'Archive Session';
+			if (await vscode.window.showWarningMessage(
+				confirm,
+				{
+					modal: true,
+					detail: `${summary.title}\n${agentDisplayName(summary.agent)} · ${summary.worktreeLabel}\nThis session is currently active. Close and archive it?`,
+				},
+				confirm,
+			) !== confirm) {
+				return false;
+			}
+		}
+		const sessionId = summary.nativeId;
+		if (summary.agent === 'codex') {
+			await verifyCwdForHistory(summary.cwd);
+			await codex.archiveThread(summary.cwd, terminals.get('codex'), sessionId);
+		} else if (summary.agent === 'agy') {
+			agy.closeSessionById(summary.cwd, sessionId);
+			await archivedSessions.archive('agy', summary.cwd, sessionId);
+		} else {
+			const nativeOk = await copilot.setSessionArchived(summary.cwd, sessionId, true);
+			if (!nativeOk) {
+				await archivedSessions.archive('copilot', summary.cwd, sessionId);
+			}
+		}
+		sessionManager.invalidateHistory(summary.cwd, summary.agent);
+		dock.refreshLauncher();
+		void vscode.window.showInformationMessage(`Archived "${summary.title}".`, 'Undo').then(choice => {
+			if (choice === 'Undo') {
+				void unarchiveSummary({ ...summary, state: 'history', archived: true, panel: undefined }, { silent: true }).catch(error => {
+					log.error(String(error));
+					void vscode.window.showErrorMessage(`Could not undo archive: ${error instanceof Error ? error.message : String(error)}`);
+				});
+			}
+		});
+		return true;
+	}
+
+	async function unarchiveSummary(summary: SessionSummary, options?: { silent?: boolean }): Promise<boolean> {
+		if (summary.agent === 'terminal' || summary.agent === 'freehand' || !summary.nativeId) {
+			return false;
+		}
+		const sessionId = summary.nativeId;
+		if (summary.agent === 'codex') {
+			await verifyCwdForHistory(summary.cwd);
+			await codex.unarchiveThread(summary.cwd, terminals.get('codex'), sessionId);
+		} else if (summary.agent === 'agy') {
+			await archivedSessions.unarchive('agy', summary.cwd, sessionId);
+		} else {
+			await archivedSessions.unarchive('copilot', summary.cwd, sessionId);
+			await copilot.setSessionArchived(summary.cwd, sessionId, false);
+		}
+		sessionManager.invalidateHistory(summary.cwd, summary.agent);
+		dock.refreshLauncher();
+		if (!options?.silent) {
+			void vscode.window.showInformationMessage(`Unarchived "${summary.title}".`);
+		}
+		return true;
+	}
+
+	async function deleteSummary(summary: SessionSummary): Promise<boolean> {
+		if (summary.agent === 'terminal' || summary.agent === 'freehand') {
+			void vscode.window.showInformationMessage('Deleting history is available for Codex, Antigravity, and Copilot sessions.');
+			return false;
+		}
+		if (!summary.nativeId) {
+			void vscode.window.showInformationMessage('This session has no saved history yet. Close it instead.');
+			return false;
+		}
+		const confirm = 'Delete Session';
+		const detailLines = [
+			summary.title,
+			`${agentDisplayName(summary.agent)} · ${summary.worktreeLabel}`,
+			summary.state === 'active'
+				? 'This active session will be closed and its conversation history permanently deleted. This cannot be undone.'
+				: 'Permanently delete this session and its conversation history? This cannot be undone.',
+		];
+		if (await vscode.window.showWarningMessage(confirm, { modal: true, detail: detailLines.join('\n') }, confirm) !== confirm) {
+			return false;
+		}
+		const sessionId = summary.nativeId;
+		if (summary.agent === 'codex') {
+			await verifyCwdForHistory(summary.cwd);
+			await codex.deleteThread(summary.cwd, terminals.get('codex'), sessionId);
+		} else if (summary.agent === 'agy') {
+			await verifyCwdForHistory(summary.cwd);
+			await agy.deleteSession(summary.cwd, terminals.get('agy'), sessionId);
+			await archivedSessions.remove('agy', summary.cwd, sessionId);
+		} else {
+			await copilot.deleteSession(summary.cwd, sessionId);
+			await archivedSessions.remove('copilot', summary.cwd, sessionId);
+		}
+		sessionManager.invalidateHistory(summary.cwd, summary.agent);
+		dock.refreshLauncher();
+		void vscode.window.showInformationMessage(`Deleted "${summary.title}".`);
+		return true;
+	}
+
+	async function pickManageableActiveSession(title: string): Promise<SessionSummary | undefined> {
+		const manageable = sessionManager.activeSessions()
+			.filter(item => (item.agent === 'codex' || item.agent === 'agy' || item.agent === 'copilot') && Boolean(item.nativeId));
+		if (!manageable.length) {
+			void vscode.window.showInformationMessage('No saved active Codex, Antigravity, or Copilot session found.');
+			return undefined;
+		}
+		const currentPanel = dock.current;
+		const focused = (currentPanel && manageable.find(item => item.panel === currentPanel))
+			?? (manageable.length === 1 ? manageable[0] : undefined);
+		if (focused) {
+			return focused;
+		}
+		const picked = await vscode.window.showQuickPick(
+			manageable.map(item => ({
+				label: item.title,
+				description: `${agentDisplayName(item.agent)} · ${item.worktreeLabel}`,
+				summary: item,
+			})),
+			{ title, placeHolder: 'Choose a session' },
+		);
+		return picked?.summary;
+	}
+
 	async function backfillCodexHistoryTitles(scopeCwd?: string): Promise<void> {
 		const availableWorktrees = tree.repositories.flatMap(repo => repo.worktrees).filter(node => node.available);
 		let targets: WorktreeNode[];
@@ -428,9 +583,9 @@ export async function activate(context: vscode.ExtensionContext) {
 		dock,
 		terminals,
 		{
-			listCodex: async (cwd, search, cursor) => {
+			listCodex: async (cwd, search, cursor, _signal, archived) => {
 				await verifyCwdForHistory(cwd);
-				return codex.listHistory(cwd, terminals.get('codex'), search, cursor);
+				return codex.listHistory(cwd, terminals.get('codex'), search, cursor, archived);
 			},
 			listAgy: async (cwd, signal) => {
 				await verifyCwdForHistory(cwd);
@@ -463,8 +618,12 @@ export async function activate(context: vscode.ExtensionContext) {
 			openNew: openNewWorktreeChat,
 			generateTitle: generateTitleForSummary,
 			backfillCodexTitles: backfillCodexHistoryTitles,
+			archiveSession: archiveSummary,
+			unarchiveSession: unarchiveSummary,
+			deleteSession: deleteSummary,
 		},
 		log,
+		archivedSessions,
 	);
 	codex.setNamer(sessionNamer, cwd => sessionManager.invalidateHistory(cwd, 'codex'));
 	agy.setNamer(sessionNamer, cwd => sessionManager.invalidateHistory(cwd, 'agy'));
@@ -704,6 +863,47 @@ export async function activate(context: vscode.ExtensionContext) {
 		if (node?.summary?.panel) node.summary.panel.dispose(true);
 		else if (node?.summary?.terminal) node.summary.terminal.dispose();
 	});
+	type SessionActionArg = SessionNode | { historyItemId: string } | { agent: ChatAgent; cwd: string; nativeId: string; title?: string; archived?: boolean };
+	register<SessionActionArg>('archiveSession', async node => {
+		if (node && 'historyItemId' in node) {
+			await dock.mutateHistoryItem(node.historyItemId, 'archive');
+			return;
+		}
+		const summary = node && 'summary' in node
+			? node.summary
+			: node && 'nativeId' in node
+				? summaryFromRef(node)
+				: await pickManageableActiveSession('Archive Session');
+		if (summary) await archiveSummary(summary);
+	});
+	register<SessionActionArg>('unarchiveSession', async node => {
+		if (node && 'historyItemId' in node) {
+			await dock.mutateHistoryItem(node.historyItemId, 'unarchive');
+			return;
+		}
+		const summary = node && 'summary' in node
+			? node.summary
+			: node && 'nativeId' in node
+				? summaryFromRef({ ...node, archived: true })
+				: undefined;
+		if (summary) await unarchiveSummary(summary);
+	});
+	register<SessionActionArg>('deleteSession', async node => {
+		if (node && 'historyItemId' in node) {
+			await dock.mutateHistoryItem(node.historyItemId, 'delete');
+			return;
+		}
+		const summary = node && 'summary' in node
+			? node.summary
+			: node && 'nativeId' in node
+				? summaryFromRef(node)
+				: await pickManageableActiveSession('Delete Session');
+		if (summary) await deleteSummary(summary);
+	});
+	register('toggleArchivedSessions', async () => {
+		await sessions.toggleArchived();
+		sessionView.description = sessions.filterBadge();
+	});
 	register<SessionNode>('generateSessionTitle', async node => {
 		if (!node?.summary) return;
 		const title = await generateTitleForSummary(node.summary);
@@ -738,8 +938,8 @@ export async function activate(context: vscode.ExtensionContext) {
 	register<string>('expandWorktreeSessions', cwd => {
 		if (typeof cwd === 'string') sessions.expandWorktreeActive(cwd);
 	});
-	register<WorktreeNode>('loadMoreHistory', async node => {
-		if (node?.kind === 'worktree') await sessions.loadMoreHistory(node);
+	register<WorktreeNode>('loadMoreHistory', async (node, archived) => {
+		if (node?.kind === 'worktree') await sessions.loadMoreHistory(node, archived === true);
 	});
 	register<string>('retryHistoryAgent', (cwd, agent) => {
 		if (typeof cwd === 'string' && (agent === 'codex' || agent === 'agy' || agent === 'copilot')) {
@@ -873,6 +1073,7 @@ export async function activate(context: vscode.ExtensionContext) {
 			title: summary.title,
 			timeLabel: summary.state === 'history' ? relativeHistoryTime(summary.updatedAt) : undefined,
 			state: summary.state,
+			archived: summary.archived,
 			location: summary.location,
 			working: summary.working,
 			waitingApproval: summary.waitingApproval,
@@ -1026,6 +1227,14 @@ export async function activate(context: vscode.ExtensionContext) {
 				}
 			}
 			if (item.nativeId && (item.agent === 'codex' || item.agent === 'agy' || item.agent === 'copilot')) {
+				if (item.archived) {
+					await unarchiveSummary(summaryFromRef({
+						agent: item.agent,
+						cwd: item.cwd,
+						nativeId: item.nativeId,
+						archived: true,
+					}), { silent: true });
+				}
 				await sessionManager.resumeHistory(item.agent, item.cwd, item.nativeId, target);
 				return;
 			}
@@ -1036,6 +1245,41 @@ export async function activate(context: vscode.ExtensionContext) {
 				...result, items: result.items.map(toSidebarRecentItem),
 			});
 			return serialize(await sessionManager.browseSessions(options, result => onUpdate(serialize(result))));
+		},
+		async archiveSession(item) {
+			if (!item.nativeId || (item.agent !== 'codex' && item.agent !== 'agy' && item.agent !== 'copilot')) {
+				return false;
+			}
+			return archiveSummary(summaryFromRef({
+				agent: item.agent,
+				cwd: item.cwd,
+				nativeId: item.nativeId,
+				title: item.title,
+			}));
+		},
+		async unarchiveSession(item) {
+			if (!item.nativeId || (item.agent !== 'codex' && item.agent !== 'agy' && item.agent !== 'copilot')) {
+				return false;
+			}
+			return unarchiveSummary(summaryFromRef({
+				agent: item.agent,
+				cwd: item.cwd,
+				nativeId: item.nativeId,
+				title: item.title,
+				archived: true,
+			}));
+		},
+		async deleteSession(item) {
+			if (!item.nativeId || (item.agent !== 'codex' && item.agent !== 'agy' && item.agent !== 'copilot')) {
+				return false;
+			}
+			return deleteSummary(summaryFromRef({
+				agent: item.agent,
+				cwd: item.cwd,
+				nativeId: item.nativeId,
+				title: item.title,
+				archived: item.archived,
+			}));
 		},
 		async openTui(cwd) {
 			const node = tree.activeWorktree(cwd);

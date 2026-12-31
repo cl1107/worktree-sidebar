@@ -4,7 +4,9 @@ import { HistoryEntry, HistoryPage, historyTime } from './sessionHistory';
 import { needsAutoTitle, sanitizeSessionTitle, SessionNamer } from './sessionNaming';
 import { AgentDock, AgentPanel, Surface } from './agentPanel';
 import { ChatDriver, HandoffMessage, HandoffSnapshot } from './handoff';
+import { execFile } from 'node:child_process';
 import * as path from 'node:path';
+import { promisify } from 'node:util';
 import * as vscode from 'vscode';
 import { agyCompactCommand, agyContextUsage, agyFileSnapshots, ChatDiffs, ContextUsage, copySessionId, FileSnapshot, pickChatName } from './chatActions';
 import { ChatDrafts, ChatIdentity, ChatModel, readChatModel, DraftImage, newChatIdentity, readDraftImages } from './chatDrafts';
@@ -86,6 +88,34 @@ export class AgyGui implements vscode.Disposable {
 		if (open) {
 			open.applyExternalTitle(trimmed);
 			await this.drafts.rename('agy', open.chat, trimmed);
+		}
+		this.notifyTitleChanged(cwd);
+	}
+
+	closeSessionById(cwd: string, sessionId: string): ChatIdentity | undefined {
+		const open = this.matching(cwd).find(session => session.sessionId === sessionId || session.chat.nativeId === sessionId);
+		if (!open) return undefined;
+		const chat = open.chat;
+		open.panel.dispose(true);
+		return chat;
+	}
+
+	async deleteSession(cwd: string, preset: Preset, sessionId: string): Promise<void> {
+		const trimmed = sessionId.trim();
+		if (!trimmed || trimmed.startsWith('-')) {
+			throw new Error('Invalid Antigravity session ID.');
+		}
+		const openChat = this.closeSessionById(cwd, trimmed);
+		const name = process.platform === 'win32' && !path.extname(preset.executable) ? preset.executable + '.exe' : preset.executable;
+		const executable = await directExecutable(name);
+		await promisify(execFile)(executable, ['conversations', 'clean', '--yes', trimmed], {
+			cwd,
+			timeout: 30000,
+			env: { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: 'true' },
+		});
+		this.drafts.clearSession('agy', { key: trimmed, cwd, nativeId: trimmed });
+		if (openChat) {
+			this.drafts.clearSession('agy', openChat);
 		}
 		this.notifyTitleChanged(cwd);
 	}
@@ -1369,6 +1399,7 @@ class AgySession {
 		this.showingChatActions = true;
 		try {
 			const busy = this.busy || this.prompting || this.approvals.size > 0;
+			const nativeId = this.nativeId() ?? this.sessionId ?? this.chat.nativeId;
 			const choices = [
 				'Copy session ID',
 				'Rename chat',
@@ -1376,6 +1407,7 @@ class AgySession {
 				'Export to Markdown',
 				...(!busy && this.sessionId ? ['Compact context'] : []),
 				'View worktree diff',
+				...(nativeId ? ['Archive chat', 'Delete chat'] : []),
 			];
 			const choice = await vscode.window.showQuickPick(choices,
 				{ title: 'Antigravity Chat' }, this.cancellation.token);
@@ -1383,7 +1415,11 @@ class AgySession {
 				return;
 			}
 			if (choice === 'Copy session ID') {
-				await copySessionId(this.nativeId() ?? this.sessionId ?? this.chat.nativeId);
+				await copySessionId(nativeId);
+			} else if (choice === 'Archive chat' && nativeId) {
+				await vscode.commands.executeCommand('worktreeSidebar.archiveSession', { agent: 'agy', cwd: this.cwd, nativeId });
+			} else if (choice === 'Delete chat' && nativeId) {
+				await vscode.commands.executeCommand('worktreeSidebar.deleteSession', { agent: 'agy', cwd: this.cwd, nativeId });
 			} else if (choice === 'Export to Markdown') {
 				await exportSessionToMarkdown(() => this.exportSessionData(), this.cancellation.token);
 			} else if (choice === 'View worktree diff') {

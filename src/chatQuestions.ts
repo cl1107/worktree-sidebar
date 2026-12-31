@@ -156,17 +156,19 @@ export type SelectOption = {
 	description?: string;
 };
 
+export type ElicitationTextField = {
+	id: string;
+	kind: 'text';
+	title?: string;
+	description?: string;
+	required: boolean;
+	minLength?: number;
+	maxLength?: number;
+	defaultValue?: string;
+};
+
 export type ElicitationField =
-	| {
-		id: string;
-		kind: 'text';
-		title?: string;
-		description?: string;
-		required: boolean;
-		minLength?: number;
-		maxLength?: number;
-		defaultValue?: string;
-	}
+	| ElicitationTextField
 	| {
 		id: string;
 		kind: 'number' | 'integer';
@@ -193,6 +195,7 @@ export type ElicitationField =
 		required: boolean;
 		options: SelectOption[];
 		defaultValue?: string;
+		otherField?: ElicitationTextField;
 	}
 	| {
 		id: string;
@@ -204,6 +207,7 @@ export type ElicitationField =
 		minItems?: number;
 		maxItems?: number;
 		defaultValue?: string[];
+		otherField?: ElicitationTextField;
 	};
 
 export type ParsedElicitation = {
@@ -256,6 +260,84 @@ function parseEnumOptions(values: unknown, names?: unknown): SelectOption[] {
 		options.push({ value, label });
 	}
 	return options;
+}
+
+const OTHER_TITLE_RE = /^other(?:\s*\(.*\))?$/i;
+const OTHER_DESC_RE = /^optional\s+free-?form\s+answer\s+to:\s*(.+)$/i;
+
+type ElicitationSelectField = Extract<ElicitationField, { kind: 'single-select' | 'multi-select' }>;
+
+function canAcceptOtherField(field: ElicitationField): field is ElicitationSelectField {
+	if (field.kind !== 'single-select' && field.kind !== 'multi-select') return false;
+	if (field.otherField) return false;
+	if (field.kind === 'single-select') return !field.required;
+	return !field.required || (field.minItems ?? 0) === 0;
+}
+
+function isOtherIdPair(selectId: string, textId: string): boolean {
+	if (!textId.startsWith(selectId)) return false;
+	const suffix = textId.slice(selectId.length);
+	return suffix.length > 0 && /^[_.-]?other$/i.test(suffix);
+}
+
+function matchesExplicitOtherField(select: ElicitationSelectField, text: ElicitationTextField): boolean {
+	const title = text.title?.trim();
+	const desc = text.description?.trim();
+	const isOtherTitle = !title || OTHER_TITLE_RE.test(title);
+
+	if (isOtherTitle && desc) {
+		const match = OTHER_DESC_RE.exec(desc);
+		if (match) {
+			const target = match[1].trim();
+			if (target && (target === select.title?.trim() || target === select.description?.trim() || target === select.id)) {
+				return true;
+			}
+		}
+	}
+
+	if (isOtherIdPair(select.id, text.id)) {
+		if (isOtherTitle || /\bother\b/i.test(title) || Boolean(desc && OTHER_DESC_RE.test(desc))) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
+function matchesAdjacentGenericOtherField(text: ElicitationTextField): boolean {
+	const title = text.title?.trim();
+	const desc = text.description?.trim();
+	if (desc && OTHER_DESC_RE.test(desc)) return false;
+	return (!title || OTHER_TITLE_RE.test(title)) && /^other$/i.test(text.id);
+}
+
+function mergeElicitationOtherFields(rawFields: ElicitationField[]): ElicitationField[] {
+	const merged: ElicitationField[] = [];
+	const findTarget = (text: ElicitationTextField): ElicitationSelectField | undefined => {
+		for (let i = merged.length - 1; i >= 0; i--) {
+			const candidate = merged[i];
+			if (canAcceptOtherField(candidate) && matchesExplicitOtherField(candidate, text)) {
+				return candidate;
+			}
+		}
+		const prev = merged.at(-1);
+		if (prev && canAcceptOtherField(prev) && matchesAdjacentGenericOtherField(text)) {
+			return prev;
+		}
+		return undefined;
+	};
+
+	for (const field of rawFields) {
+		if (field.kind === 'text' && !field.required && field.defaultValue === undefined) {
+			const target = findTarget(field);
+			if (target) {
+				target.otherField = field;
+				continue;
+			}
+		}
+		merged.push(field);
+	}
+	return merged;
 }
 
 export function parseElicitationParams(params: Record<string, unknown>): ParsedElicitation {
@@ -351,7 +433,7 @@ export function parseElicitationParams(params: Record<string, unknown>): ParsedE
 		}
 	}
 	const mode: 'form' | 'url' = rawMode === 'url' || (rawMode !== 'form' && Boolean(url) && fields.length === 0) ? 'url' : 'form';
-	return { mode, message, url: mode === 'url' ? url : undefined, fields: mode === 'form' ? fields : [] };
+	return { mode, message, url: mode === 'url' ? url : undefined, fields: mode === 'form' ? mergeElicitationOtherFields(fields) : [] };
 }
 
 export function elicitationApprovalView(key: string, agentLabel: string, params: Record<string, unknown>): QuestionApprovalView {
@@ -379,10 +461,11 @@ export function elicitationApprovalView(key: string, agentLabel: string, params:
 		];
 	} else if (parsed.fields.length === 1 && parsed.fields[0].kind === 'single-select'
 		&& parsed.fields[0].options.length > 0 && parsed.fields[0].options.length <= 4) {
-		decisions = [
-			...parsed.fields[0].options.map((option, index) => ({ id: `option:${index}`, label: option.label })),
-			{ id: 'decline', label: 'Dismiss' },
-		];
+		decisions = parsed.fields[0].options.map((option, index) => ({ id: `option:${index}`, label: option.label }));
+		if (parsed.fields[0].otherField) {
+			decisions.push({ id: 'custom', label: 'Other…' });
+		}
+		decisions.push({ id: 'decline', label: 'Dismiss' });
 	} else if (parsed.fields.length === 1 && parsed.fields[0].kind === 'boolean') {
 		decisions = [
 			{ id: 'bool:true', label: 'Yes' },
@@ -438,7 +521,7 @@ export function elicitationApprovalView(key: string, agentLabel: string, params:
 					title: field.title,
 					description: field.description,
 					required: field.required,
-					allowCustom: false,
+					allowCustom: Boolean(field.otherField),
 					options: field.options.map(option => ({
 						value: option.value,
 						label: option.label,
@@ -453,7 +536,7 @@ export function elicitationApprovalView(key: string, agentLabel: string, params:
 					title: field.title,
 					description: field.description,
 					required: field.required,
-					allowCustom: false,
+					allowCustom: Boolean(field.otherField),
 					options: field.options.map(option => ({
 						value: option.value,
 						label: option.label,
@@ -498,7 +581,36 @@ export async function resolveElicitationSubmission(
 		await openApprovalUrl(parsed.url);
 		return { action: 'accept' };
 	}
-	return { action: 'accept', content: Object.fromEntries(Object.entries(answers).map(([id, answer]) => [id, answer.value])) };
+	const content: Record<string, unknown> = {};
+	const fieldById = new Map(parsed.fields.map(field => [field.id, field]));
+	for (const [id, answer] of Object.entries(answers)) {
+		const field = fieldById.get(id);
+		if (!field) continue;
+		if ((field.kind === 'single-select' || field.kind === 'multi-select') && field.otherField) {
+			if (answer.custom !== undefined) {
+				const customLength = [...answer.custom].length;
+				if ((field.otherField.minLength !== undefined && customLength < field.otherField.minLength)
+					|| (field.otherField.maxLength !== undefined && customLength > field.otherField.maxLength)) {
+					const label = field.otherField.title || field.otherField.description || field.otherField.id;
+					throw new Error(`Check the answer for “${label}”.`);
+				}
+				content[field.otherField.id] = answer.custom;
+			}
+			if (field.kind === 'single-select') {
+				if (answer.value !== undefined) {
+					content[id] = answer.value;
+				}
+			} else {
+				const selected = Array.isArray(answer.value) ? answer.value : [];
+				if (selected.length > 0 || answer.custom === undefined || field.required) {
+					content[id] = selected;
+				}
+			}
+			continue;
+		}
+		content[id] = answer.value;
+	}
+	return { action: 'accept', content };
 }
 
 async function promptElicitationField(
@@ -506,7 +618,7 @@ async function promptElicitationField(
 	prefix: string,
 	contextMessage: string,
 	token: vscode.CancellationToken,
-): Promise<{ skipped: boolean; value?: unknown } | undefined> {
+): Promise<{ skipped: boolean; value?: unknown; otherValue?: string } | undefined> {
 	const title = prefix + (field.title || field.id);
 	const prompt = field.description || contextMessage || field.title || field.id;
 	switch (field.kind) {
@@ -561,16 +673,22 @@ async function promptElicitationField(
 			return { skipped: false, value: Boolean(choice.value) };
 		}
 		case 'single-select': {
-			const items: (vscode.QuickPickItem & { optionValue?: string; skip?: boolean })[] = field.options.map(option => ({
+			const items: (vscode.QuickPickItem & { optionValue?: string; other?: boolean; skip?: boolean })[] = field.options.map(option => ({
 				label: option.label,
 				description: option.value === field.defaultValue ? 'Default' : undefined,
 				detail: option.description,
 				optionValue: option.value,
 			}));
+			if (field.otherField) items.push({ label: 'Enter a different answer…', other: true });
 			if (!field.required) items.push({ label: 'Skip', skip: true });
 			const choice = await vscode.window.showQuickPick(items, { title, placeHolder: prompt, matchOnDetail: true }, token);
 			if (!choice) return undefined;
 			if (choice.skip) return { skipped: true };
+			if (choice.other && field.otherField) {
+				const custom = await promptElicitationField({ ...field.otherField, required: true }, prefix, contextMessage, token);
+				if (!custom || custom.skipped || typeof custom.value !== 'string') return undefined;
+				return { skipped: false, otherValue: custom.value };
+			}
 			return { skipped: false, value: choice.optionValue };
 		}
 		case 'multi-select': {
@@ -589,8 +707,20 @@ async function promptElicitationField(
 			}, token);
 			if (!picked) return undefined;
 			const values = picked.map(item => item.optionValue);
-			if (!values.length && !field.required) return { skipped: true };
-			return { skipped: false, value: values };
+			let otherValue: string | undefined;
+			if (field.otherField) {
+				const custom = await promptElicitationField(field.otherField, prefix, contextMessage, token);
+				if (!custom) return undefined;
+				if (!custom.skipped && typeof custom.value === 'string' && custom.value.trim()) {
+					otherValue = custom.value.trim();
+				}
+			}
+			if (!values.length && !otherValue && !field.required) return { skipped: true };
+			return {
+				skipped: false,
+				value: values.length > 0 || !otherValue || field.required ? values : undefined,
+				...(otherValue ? { otherValue } : {}),
+			};
 		}
 	}
 }
@@ -614,6 +744,12 @@ export async function resolveElicitationDecision(
 		if (!option) return undefined;
 		return { action: 'accept', content: { [parsed.fields[0].id]: option.value } };
 	}
+	if (decision === 'custom' && parsed.fields.length === 1 && parsed.fields[0].kind === 'single-select' && parsed.fields[0].otherField) {
+		const otherField = parsed.fields[0].otherField;
+		const answered = await promptElicitationField({ ...otherField, required: true }, '', parsed.message, token);
+		if (!answered || answered.skipped) return undefined;
+		return { action: 'accept', content: { [otherField.id]: answered.value } };
+	}
 	if ((decision === 'bool:true' || decision === 'bool:false') && parsed.fields.length === 1 && parsed.fields[0].kind === 'boolean') {
 		return { action: 'accept', content: { [parsed.fields[0].id]: decision === 'bool:true' } };
 	}
@@ -626,7 +762,12 @@ export async function resolveElicitationDecision(
 		const answered = await promptElicitationField(field, prefix, parsed.message, token);
 		if (!answered) return undefined;
 		if (!answered.skipped) {
-			content[field.id] = answered.value;
+			if (answered.value !== undefined) {
+				content[field.id] = answered.value;
+			}
+			if (answered.otherValue !== undefined && (field.kind === 'single-select' || field.kind === 'multi-select') && field.otherField) {
+				content[field.otherField.id] = answered.otherValue;
+			}
 		}
 	}
 	return { action: 'accept', content };

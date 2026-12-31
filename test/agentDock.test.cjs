@@ -778,3 +778,113 @@ test('history can reuse the active chat editor without routing messages to its p
 	assert.equal(editor.disposed, false);
 	second.dispose();
 });
+
+test('AgentDock browses archived sessions and handles archive, unarchive, and delete mutations cleanly', async () => {
+	const context = createContext();
+	const dock = new AgentDock(context);
+	const browsedRequests = [];
+	const mutations = [];
+	const regularItem = {
+		id: 'codex\0/repo/a\0c1',
+		cwd: '/repo/a',
+		worktreeLabel: 'main',
+		agent: 'codex',
+		nativeId: 'c1',
+		title: 'Fix login bug',
+		timeLabel: '10:00',
+		state: 'history',
+		working: false,
+		waitingApproval: false,
+		unread: false,
+	};
+	const archivedItem = {
+		...regularItem,
+		id: 'agy\0/repo/a\0a1',
+		agent: 'agy',
+		nativeId: 'a1',
+		title: 'Archived refactor',
+		archived: true,
+	};
+
+	dock.setLauncher({
+		restore: async () => false,
+		worktrees: () => [{ cwd: '/repo/a', label: 'main', selected: true }],
+		agents: () => [{ id: 'codex', label: 'Codex' }, { id: 'agy', label: 'Antigravity' }],
+		browseSessions: async (options) => {
+			browsedRequests.push({ archived: Boolean(options.archived), query: options.query });
+			return {
+				items: options.archived ? [archivedItem] : [regularItem],
+				errors: {},
+				hasMore: false,
+			};
+		},
+		archiveSession: async item => {
+			mutations.push(['archive', item.id]);
+			return true;
+		},
+		unarchiveSession: async item => {
+			mutations.push(['unarchive', item.id]);
+			return true;
+		},
+		deleteSession: async item => {
+			mutations.push(['delete', item.id]);
+			return false; // Simulate user cancelling delete confirmation
+		},
+	});
+
+	const view = createFakeView();
+	dock.resolveWebviewView(view);
+	view.webview.emit({ type: 'ready' });
+	await new Promise(resolve => setImmediate(resolve));
+
+	// Browse regular sessions and archive one
+	view.webview.emit({ type: 'queryHomeSessions', request: 1, cwd: '/repo/a', query: '' });
+	await new Promise(resolve => setImmediate(resolve));
+	assert.deepEqual(browsedRequests.at(-1), { archived: false, query: '' });
+
+	view.webview.emit({ type: 'archiveHomeSession', request: 1, id: regularItem.id });
+	await new Promise(resolve => setImmediate(resolve));
+	assert.deepEqual(mutations.at(-1), ['archive', regularItem.id]);
+	assert.deepEqual(view.webview.posted.at(-1), {
+		type: 'homeSessionMutated',
+		id: regularItem.id,
+		action: 'archive',
+		done: true,
+		error: undefined,
+	});
+
+	// Stale request ID is rejected safely
+	view.webview.emit({ type: 'deleteHomeSession', request: 99, id: regularItem.id });
+	await new Promise(resolve => setImmediate(resolve));
+	assert.equal(view.webview.posted.at(-1).type, 'homeSessionMutated');
+	assert.equal(view.webview.posted.at(-1).done, false);
+	assert.match(view.webview.posted.at(-1).error, /no longer in the list/i);
+
+	// Switch to Archived tab, cancel delete, then unarchive
+	view.webview.emit({ type: 'queryHomeSessions', request: 2, cwd: '/repo/a', query: '', archived: true });
+	await new Promise(resolve => setImmediate(resolve));
+	assert.deepEqual(browsedRequests.at(-1), { archived: true, query: '' });
+
+	view.webview.emit({ type: 'deleteHomeSession', request: 2, id: archivedItem.id });
+	await new Promise(resolve => setImmediate(resolve));
+	assert.deepEqual(mutations.at(-1), ['delete', archivedItem.id]);
+	assert.deepEqual(view.webview.posted.at(-1), {
+		type: 'homeSessionMutated',
+		id: archivedItem.id,
+		action: 'delete',
+		done: false,
+		error: undefined,
+	});
+
+	// Cancelled delete leaves item in browser map so unarchive still finds it
+	view.webview.emit({ type: 'unarchiveHomeSession', request: 2, id: archivedItem.id });
+	await new Promise(resolve => setImmediate(resolve));
+	assert.deepEqual(mutations.at(-1), ['unarchive', archivedItem.id]);
+	assert.deepEqual(view.webview.posted.at(-1), {
+		type: 'homeSessionMutated',
+		id: archivedItem.id,
+		action: 'unarchive',
+		done: true,
+		error: undefined,
+	});
+});

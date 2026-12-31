@@ -2,7 +2,7 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const { pathToFileURL } = require('node:url');
 const { setImmediate } = require('node:timers/promises');
-const { CopilotHost, copilotHistory } = require('../out/copilotHost');
+const { CopilotHost, copilotAllHistory, copilotDeleteSession, copilotHistory, copilotSetSessionArchived } = require('../out/copilotHost');
 
 test('Copilot binds the worktree, streams responses, confirms a tool, cancels and retains the conversation', async () => {
 	const { InMemoryTransport } = await import('@microsoft/agent-host-protocol/client');
@@ -289,4 +289,74 @@ test('Copilot completes input requests and clears state on unexpected disconnect
 	assert.equal(host.connected, false);
 	assert.equal(host.state, undefined);
 	assert.throws(() => host.send('After disconnect', 't2'), /not ready|disconnected/i);
+});
+
+test('Copilot history reads archived bit, deletes via disposeSession, and handles native archive ack/rejection', async () => {
+	const { InMemoryTransport } = await import('@microsoft/agent-host-protocol/client');
+	const cwdUri = pathToFileURL(process.cwd()).href;
+
+	// 1. copilotAllHistory exposes archived flag from SessionStatus.IsArchived (64)
+	{
+		const [transport, server] = InMemoryTransport.pair();
+		const listing = copilotAllHistory(transport);
+		const init = JSON.parse((await server.recv()).text);
+		server.send({ jsonrpc: '2.0', id: init.id, result: { protocolVersion: init.params.protocolVersions[0], snapshots: [], serverSeq: 0 } });
+		const listReq = JSON.parse((await server.recv()).text);
+		assert.equal(listReq.method, 'listSessions');
+		server.send({
+			jsonrpc: '2.0',
+			id: listReq.id,
+			result: {
+				items: [
+					{ resource: 'copilotcli:/1', provider: 'copilotcli', title: 'Live chat', status: 1, workingDirectories: [cwdUri], modifiedAt: '2026-01-02T00:00:00Z' },
+					{ resource: 'copilotcli:/2', provider: 'copilotcli', title: 'Archived chat', status: 65, workingDirectories: [cwdUri], modifiedAt: '2026-01-01T00:00:00Z' },
+				],
+			},
+		});
+		const result = await listing;
+		assert.deepEqual(
+			result.items.map(item => [item.sessionId, Boolean(item.archived)]),
+			[['copilotcli:/1', false], ['copilotcli:/2', true]],
+		);
+	}
+
+	// 2. copilotDeleteSession invokes disposeSession
+	{
+		const [transport, server] = InMemoryTransport.pair();
+		const deleting = copilotDeleteSession(transport, 'copilotcli:/2');
+		const init = JSON.parse((await server.recv()).text);
+		server.send({ jsonrpc: '2.0', id: init.id, result: { protocolVersion: init.params.protocolVersions[0], snapshots: [], serverSeq: 0 } });
+		const disposeReq = JSON.parse((await server.recv()).text);
+		assert.equal(disposeReq.method, 'disposeSession');
+		assert.equal(disposeReq.params.channel, 'copilotcli:/2');
+		server.send({ jsonrpc: '2.0', id: disposeReq.id, result: {} });
+		await deleting;
+	}
+
+	// 3. copilotSetSessionArchived returns true on ack and false on rejection
+	for (const rejected of [false, true]) {
+		const [transport, server] = InMemoryTransport.pair();
+		const archiving = copilotSetSessionArchived(transport, 'copilotcli:/1', true);
+		const init = JSON.parse((await server.recv()).text);
+		server.send({ jsonrpc: '2.0', id: init.id, result: { protocolVersion: init.params.protocolVersions[0], snapshots: [], serverSeq: 0 } });
+		const sub = JSON.parse((await server.recv()).text);
+		assert.equal(sub.method, 'subscribe');
+		assert.equal(sub.params.channel, 'copilotcli:/1');
+		server.send({ jsonrpc: '2.0', id: sub.id, result: { snapshot: { resource: 'copilotcli:/1', fromSeq: 0, state: { provider: 'copilotcli' } } } });
+		const dispatch = JSON.parse((await server.recv()).text);
+		assert.equal(dispatch.method, 'dispatchAction');
+		assert.deepEqual(dispatch.params.action, { type: 'session/isArchivedChanged', isArchived: true });
+		server.send({
+			jsonrpc: '2.0',
+			method: 'action',
+			params: {
+				channel: 'copilotcli:/1',
+				action: dispatch.params.action,
+				serverSeq: 1,
+				origin: { clientId: init.params.clientId, clientSeq: dispatch.params.clientSeq },
+				...(rejected ? { rejectionReason: 'Unsupported' } : {}),
+			},
+		});
+		assert.equal(await archiving, !rejected);
+	}
 });

@@ -22,6 +22,7 @@ export type HomeRecentItem = {
 	title: string;
 	timeLabel?: string;
 	state: 'active' | 'history';
+	archived?: boolean;
 	location?: 'editor' | 'sidebar';
 	working: boolean;
 	waitingApproval: boolean;
@@ -258,6 +259,7 @@ export type HostMessage =
 		error?: string;
 	}
 	| { type: 'homeSessionOpened'; id: string; current?: boolean; error?: string }
+	| { type: 'homeSessionMutated'; id: string; action: 'archive' | 'unarchive' | 'delete'; done: boolean; error?: string }
 	| {
 		type: 'homeSessionResults';
 		request: number;
@@ -306,9 +308,12 @@ export type WebviewMessage =
 	| { type: 'toggleRecent'; expanded: boolean }
 	| { type: 'refreshRecent' }
 	| { type: 'startTask'; cwd: string; agent: ChatAgentId; text: string; images?: DraftImage[]; model?: string; effort?: string; permission?: string }
-	| { type: 'openRecent'; id: string; state: 'active' | 'history'; agent: SessionAgentId; cwd: string; nativeId?: string }
-	| { type: 'queryHomeSessions'; request: number; cwd?: string; query: string; force?: boolean; loadMore?: boolean }
+	| { type: 'openRecent'; id: string; state: 'active' | 'history'; agent: SessionAgentId; cwd: string; nativeId?: string; archived?: boolean }
+	| { type: 'queryHomeSessions'; request: number; cwd?: string; query: string; archived?: boolean; force?: boolean; loadMore?: boolean }
 	| { type: 'openHomeSession'; request: number; id: string }
+	| { type: 'archiveHomeSession'; request?: number; id: string }
+	| { type: 'unarchiveHomeSession'; request?: number; id: string }
+	| { type: 'deleteHomeSession'; request?: number; id: string }
 	| { type: 'closeHomeSessions' }
 	| { type: 'openTui'; cwd: string }
 	| { type: 'openFreehand'; cwd: string }

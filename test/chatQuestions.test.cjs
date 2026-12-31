@@ -601,3 +601,163 @@ test('Copilot question forms honor advertised freeform support and preserve requ
 	assert.throws(() => submit({ ...answers, choice: { custom: 'outside the list' } }), /Pick one/);
 	assert.throws(() => submit({ ...answers, flag: { custom: 'maybe' } }), /Flag/);
 });
+
+test('elicitationApprovalView folds Antigravity companion Other fields into inline allowCustom options', async () => {
+	const token = { isCancellationRequested: false };
+	const question = '下午茶时间，你今天更想喝点什么？（这是一次 UI 效果测试）';
+	const singleParams = {
+		mode: 'form',
+		message: 'The agent has a question.',
+		requestedSchema: {
+			type: 'object',
+			properties: {
+				q0: {
+					type: 'string',
+					title: question,
+					enum: ['(Recommended) 乌龙茶', '美式咖啡', '拿铁咖啡', '气泡水'],
+				},
+				q0_other: {
+					type: 'string',
+					title: 'Other',
+					description: `Optional free-form answer to: ${question}`,
+				},
+			},
+		},
+	};
+
+	const view = elicitationApprovalView('agy-q-1', 'Antigravity', singleParams);
+	assert.equal(view.title, question);
+	assert.equal(view.form?.fields.length, 1);
+	assert.equal(view.form?.fields[0].id, 'q0');
+	assert.equal(view.form?.fields[0].allowCustom, true);
+	assert.deepEqual(view.decisions.map(d => d.id), ['option:0', 'option:1', 'option:2', 'option:3', 'custom', 'decline']);
+	assert.doesNotMatch(view.detail, /Optional free-form answer to:/);
+
+	assert.deepEqual(
+		await resolveElicitationSubmission(singleParams, { action: 'accept', answers: { q0: { value: '美式咖啡' } } }),
+		{ action: 'accept', content: { q0: '美式咖啡' } },
+	);
+	assert.deepEqual(
+		await resolveElicitationSubmission(singleParams, { action: 'accept', answers: { q0: { custom: '抹茶拿铁' } } }),
+		{ action: 'accept', content: { q0_other: '抹茶拿铁' } },
+	);
+	assert.deepEqual(
+		await resolveElicitationSubmission(singleParams, { action: 'accept', answers: { q0: { skipped: true } } }),
+		{ action: 'accept', content: {} },
+	);
+
+	nextInputBox = '冰美式';
+	assert.deepEqual(
+		await resolveElicitationDecision(singleParams, 'custom', token),
+		{ action: 'accept', content: { q0_other: '冰美式' } },
+	);
+
+	// Multi-question (single-select + multi-select) keeps exact 2 questions instead of 4
+	const multiParams = {
+		mode: 'form',
+		message: 'The agent has questions.',
+		requestedSchema: {
+			type: 'object',
+			properties: {
+				drink: {
+					type: 'string',
+					title: '饮品',
+					enum: ['乌龙茶', '美式咖啡', '拿铁咖啡'],
+				},
+				drink_other: {
+					type: 'string',
+					title: 'Other',
+					description: 'Optional free-form answer to: 饮品',
+					maxLength: 10,
+				},
+				toppings: {
+					type: 'array',
+					title: '配料',
+					items: { enum: ['少冰', '少糖', '加奶盖'] },
+				},
+				toppings_other: {
+					type: 'string',
+					title: 'Other',
+					description: 'Optional free-form answer to: 配料',
+				},
+			},
+		},
+	};
+	const multiView = elicitationApprovalView('agy-q-2', 'Antigravity', multiParams);
+	assert.equal(multiView.form?.fields.length, 2);
+	assert.deepEqual(multiView.form?.fields.map(f => [f.id, f.allowCustom]), [['drink', true], ['toppings', true]]);
+
+	assert.deepEqual(
+		await resolveElicitationSubmission(multiParams, {
+			action: 'accept',
+			answers: {
+				drink: { value: '乌龙茶' },
+				toppings: { value: ['少冰'], custom: '燕麦奶' },
+			},
+		}),
+		{ action: 'accept', content: { drink: '乌龙茶', toppings: ['少冰'], toppings_other: '燕麦奶' } },
+	);
+	assert.deepEqual(
+		await resolveElicitationSubmission(multiParams, {
+			action: 'accept',
+			answers: {
+				drink: { custom: '绿茶' },
+				toppings: { value: [], custom: '热饮' },
+			},
+		}),
+		{ action: 'accept', content: { drink_other: '绿茶', toppings_other: '热饮' } },
+	);
+	await assert.rejects(
+		resolveElicitationSubmission(multiParams, {
+			action: 'accept',
+			answers: { drink: { custom: '12345678901' } },
+		}),
+		/Other/,
+	);
+
+	// Grouped companion Other fields placed after all questions also fold onto their owning question
+	const groupedParams = {
+		mode: 'form',
+		requestedSchema: {
+			type: 'object',
+			properties: {
+				q0: { type: 'string', title: 'First', enum: ['A', 'B'] },
+				q1: { type: 'string', title: 'Second', enum: ['X', 'Y'] },
+				q0_other: { type: 'string', title: 'Other', description: 'Optional free-form answer to: First' },
+				q1_other: { type: 'string', title: 'Other', description: 'Optional free-form answer to: Second' },
+			},
+		},
+	};
+	const groupedView = elicitationApprovalView('agy-q-3', 'Antigravity', groupedParams);
+	assert.equal(groupedView.form?.fields.length, 2);
+	assert.deepEqual(
+		await resolveElicitationSubmission(groupedParams, {
+			action: 'accept',
+			answers: { q0: { custom: 'C' }, q1: { custom: 'Z' } },
+		}),
+		{ action: 'accept', content: { q0_other: 'C', q1_other: 'Z' } },
+	);
+
+	// Unrelated optional text fields or required single-select fields are not falsely merged
+	const unrelatedParams = {
+		mode: 'form',
+		requestedSchema: {
+			type: 'object',
+			required: ['reqChoice'],
+			properties: {
+				choice: { type: 'string', title: 'Env', enum: ['dev', 'prod'] },
+				notes: { type: 'string', title: 'Other notes', description: 'Extra details' },
+				reqChoice: { type: 'string', title: 'Region', enum: ['us', 'eu'] },
+				reqChoice_other: { type: 'string', title: 'Other' },
+			},
+		},
+	};
+	const unrelatedView = elicitationApprovalView('agy-q-4', 'Antigravity', unrelatedParams);
+	assert.equal(unrelatedView.form?.fields.length, 4);
+	assert.deepEqual(unrelatedView.form?.fields.map(f => [f.id, f.allowCustom]), [
+		['choice', false],
+		['notes', undefined],
+		['reqChoice', false],
+		['reqChoice_other', undefined],
+	]);
+});

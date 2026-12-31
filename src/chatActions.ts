@@ -54,6 +54,18 @@ export async function renameCodexChat(rpc: StdioRpc, threadId: string, name: str
 	await rpc.request('thread/name/set', { threadId, name });
 }
 
+export async function archiveCodexChat(rpc: StdioRpc, threadId: string): Promise<void> {
+	await rpc.request('thread/archive', { threadId });
+}
+
+export async function unarchiveCodexChat(rpc: StdioRpc, threadId: string): Promise<void> {
+	await rpc.request('thread/unarchive', { threadId });
+}
+
+export async function deleteCodexChat(rpc: StdioRpc, threadId: string): Promise<void> {
+	await rpc.request('thread/delete', { threadId });
+}
+
 export async function compactCodexChat(rpc: StdioRpc, threadId: string): Promise<void> {
 	await rpc.request('thread/compact/start', { threadId });
 }

@@ -343,7 +343,7 @@ function ApprovalFormCard(props: { request: () => ApprovalRequest; form: () => A
 													}}
 												</For>
 												<Show when={field().allowCustom === true}>
-													<div
+													<label
 														class="approval-option approval-option-custom"
 														data-selected={String(Boolean((customText(field().id)).trim()))}
 													>
@@ -357,7 +357,7 @@ function ApprovalFormCard(props: { request: () => ApprovalRequest; form: () => A
 															value={customText(field().id)}
 															onInput={(e) => onCustomInput(field(), e.currentTarget.value)}
 														/>
-													</div>
+													</label>
 												</Show>
 											</div>
 										</Show>
@@ -397,15 +397,21 @@ function ApprovalFormCard(props: { request: () => ApprovalRequest; form: () => A
 													}}
 												</For>
 												<Show when={field().allowCustom === true}>
-													<input
-														type="text"
-														class="approval-text-input"
-														placeholder="Add custom answer (optional)…"
-														aria-label={`Custom answer for ${heading()}`}
-														disabled={fieldDisabled()}
-														value={customText(field().id)}
-														onInput={(e) => onCustomInput(field(), e.currentTarget.value)}
-													/>
+													<label
+														class="approval-option approval-option-custom"
+														data-selected={String(Boolean((customText(field().id)).trim()))}
+													>
+														<span class="approval-custom-label" aria-hidden="true">Other</span>
+														<input
+															type="text"
+															class="approval-inline-input"
+															placeholder="Add another answer (optional)…"
+															aria-label={`Custom answer for ${heading()}`}
+															disabled={fieldDisabled()}
+															value={customText(field().id)}
+															onInput={(e) => onCustomInput(field(), e.currentTarget.value)}
+														/>
+													</label>
 												</Show>
 											</div>
 										</Show>

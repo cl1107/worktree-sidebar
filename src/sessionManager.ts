@@ -3,6 +3,7 @@ import { agentIcon } from './agentIcons';
 import { AgentDock, AgentPanel } from './agentPanel';
 import {
 	agentDisplayName,
+	ArchivedSessions,
 	CHAT_AGENTS,
 	ChatAgent,
 	HistoryEntry,
@@ -34,6 +35,7 @@ export interface SessionSummary {
 	modelLabel?: string;
 	hasNativeName?: boolean;
 	rawPreview?: string;
+	archived?: boolean;
 	panel?: AgentPanel;
 	terminal?: vscode.Terminal;
 }
@@ -45,7 +47,7 @@ export interface HistoryBatchResult {
 }
 
 export interface HistoryProviders {
-	listCodex(cwd: string, search: string, cursor?: string, signal?: AbortSignal): Promise<HistoryPage>;
+	listCodex(cwd: string, search: string, cursor?: string, signal?: AbortSignal, archived?: boolean): Promise<HistoryPage>;
 	listAgy(cwd: string, signal?: AbortSignal): Promise<HistoryPage>;
 	listAgyAll?(signal?: AbortSignal): Promise<HistoryPage>;
 	listCopilotAll(signal?: AbortSignal): Promise<HistoryPage>;
@@ -57,6 +59,9 @@ export interface SessionActions {
 	openNew?(agent: ChatAgent, cwd: string, target?: 'sidebar' | 'editor'): Promise<void>;
 	generateTitle?(summary: SessionSummary): Promise<string | undefined>;
 	backfillCodexTitles?(cwd?: string): Promise<void>;
+	archiveSession?(summary: SessionSummary): Promise<boolean>;
+	unarchiveSession?(summary: SessionSummary, options?: { silent?: boolean }): Promise<boolean>;
+	deleteSession?(summary: SessionSummary): Promise<boolean>;
 }
 
 export class ConcurrencyLimiter {
@@ -124,6 +129,7 @@ export function deduplicateAndSortHistory(
 			unread: false,
 			hasNativeName: entry.hasNativeName,
 			rawPreview: entry.rawPreview,
+			archived: entry.archived,
 		});
 	}
 	return result.sort((a, b) => {
@@ -185,8 +191,8 @@ export class SessionHistoryCache {
 		private readonly ttlMs: number = HISTORY_CACHE_TTL_MS,
 	) {}
 
-	private codexKey(cwd: string, search: string): string {
-		return JSON.stringify([cwd, search.trim()]);
+	private codexKey(cwd: string, search: string, archived = false): string {
+		return JSON.stringify([cwd, search.trim(), archived]);
 	}
 
 	invalidate(cwd?: string, agent?: ChatAgent): void {
@@ -200,8 +206,9 @@ export class SessionHistoryCache {
 			if (!cwd) {
 				this.codexCache.clear();
 			} else {
+				const prefix = JSON.stringify([cwd]).slice(0, -1) + ',';
 				for (const key of this.codexCache.keys()) {
-					if (key.startsWith(JSON.stringify([cwd, '']).slice(0, -3))) {
+					if (key.startsWith(prefix)) {
 						this.codexCache.delete(key);
 					}
 				}
@@ -250,22 +257,27 @@ export class SessionHistoryCache {
 		});
 	}
 
-	async getCodex(cwd: string, search = '', options?: { force?: boolean; loadMore?: boolean; signal?: AbortSignal }): Promise<{ items: HistoryEntry[]; hasMore: boolean }> {
-		const key = this.codexKey(cwd, search);
+	async getCodex(
+		cwd: string,
+		search = '',
+		options?: { force?: boolean; loadMore?: boolean; signal?: AbortSignal; archived?: boolean },
+	): Promise<{ items: HistoryEntry[]; hasMore: boolean }> {
+		const archived = Boolean(options?.archived);
+		const key = this.codexKey(cwd, search, archived);
 		const cached = this.codexCache.get(key);
 		const now = this.now();
 
 		if (options?.loadMore && cached && cached.nextCursor) {
 			const cursor = cached.nextCursor;
 			return this.coalesce(`codex:more:${key}:${cursor}`, 'codex', cwd, options?.signal, async signal => {
-				const page = await this.providers.listCodex(cwd, search, cursor, signal);
+				const page = await this.providers.listCodex(cwd, search, cursor, signal, archived);
 				signal.throwIfAborted();
 				const seen = new Set(cached.items.map(item => item.sessionId));
 				const merged = [...cached.items];
 				for (const item of page.items) {
 					if (!seen.has(item.sessionId)) {
 						seen.add(item.sessionId);
-						merged.push({ ...item, agent: 'codex', cwd: item.cwd ?? cwd });
+						merged.push({ ...item, agent: 'codex', cwd: item.cwd ?? cwd, archived: archived || item.archived || undefined });
 					}
 				}
 				const next: CodexCacheState = {
@@ -283,9 +295,14 @@ export class SessionHistoryCache {
 		}
 
 		return this.coalesce(`codex:${key}`, 'codex', cwd, options?.signal, async signal => {
-			const page = await this.providers.listCodex(cwd, search, undefined, signal);
+			const page = await this.providers.listCodex(cwd, search, undefined, signal, archived);
 			signal.throwIfAborted();
-			const items = page.items.map(item => ({ ...item, agent: 'codex' as const, cwd: item.cwd ?? cwd }));
+			const items = page.items.map(item => ({
+				...item,
+				agent: 'codex' as const,
+				cwd: item.cwd ?? cwd,
+				archived: archived || item.archived || undefined,
+			}));
 			const next: CodexCacheState = {
 				items,
 				nextCursor: page.nextCursor,
@@ -363,8 +380,8 @@ export class SessionHistoryCache {
 		});
 	}
 
-	hasMoreCodex(cwd: string, search = ''): boolean {
-		const cached = this.codexCache.get(this.codexKey(cwd, search));
+	hasMoreCodex(cwd: string, search = '', archived = false): boolean {
+		const cached = this.codexCache.get(this.codexKey(cwd, search, archived));
 		return Boolean(cached?.nextCursor);
 	}
 }
@@ -373,6 +390,7 @@ export class SessionManager implements vscode.Disposable {
 	readonly changed = new vscode.EventEmitter<void>();
 	readonly onDidChange = this.changed.event;
 	readonly historyCache: SessionHistoryCache;
+	readonly archivedStore: ArchivedSessions;
 	private readonly resuming = new Map<string, Promise<void>>();
 	private readonly listeners: vscode.Disposable[] = [];
 
@@ -383,8 +401,10 @@ export class SessionManager implements vscode.Disposable {
 		providers: HistoryProviders,
 		private readonly actions: SessionActions,
 		private readonly log: vscode.LogOutputChannel,
+		archivedStore?: ArchivedSessions,
 	) {
 		this.historyCache = new SessionHistoryCache(providers);
+		this.archivedStore = archivedStore ?? new ArchivedSessions();
 		this.listeners.push(
 			this.changed,
 			dock.sessionChanged.event(() => this.changed.fire()),
@@ -498,12 +518,14 @@ export class SessionManager implements vscode.Disposable {
 			search?: string;
 			force?: boolean;
 			loadMoreCodex?: boolean;
+			archived?: boolean;
 			signal?: AbortSignal;
 			onProgress?: (batch: HistoryBatchResult) => void;
 		},
 	): Promise<HistoryBatchResult> {
 		const agents = options?.agents ?? CHAT_AGENTS;
 		const search = options?.search ?? '';
+		const archived = Boolean(options?.archived);
 		const entries: HistoryEntry[] = [];
 		const errors: Partial<Record<ChatAgent, string>> = {};
 		let hasMore = false;
@@ -523,6 +545,7 @@ export class SessionManager implements vscode.Disposable {
 					const result = await this.historyCache.getCodex(cwd, search, {
 						force: options?.force,
 						loadMore: options?.loadMoreCodex,
+						archived,
 						signal: options?.signal,
 					});
 					entries.push(...result.items);
@@ -532,13 +555,23 @@ export class SessionManager implements vscode.Disposable {
 						force: options?.force,
 						signal: options?.signal,
 					});
-					entries.push(...items);
+					for (const item of items) {
+						const isArch = this.archivedStore.isArchived('agy', item.cwd ?? cwd, item.sessionId);
+						if (isArch === archived) {
+							entries.push({ ...item, archived: isArch || undefined });
+						}
+					}
 				} else if (agent === 'copilot') {
 					const items = await this.historyCache.getCopilot(cwd, {
 						force: options?.force,
 						signal: options?.signal,
 					});
-					entries.push(...items);
+					for (const item of items) {
+						const isArch = Boolean(item.archived) || this.archivedStore.isArchived('copilot', item.cwd ?? cwd, item.sessionId);
+						if (isArch === archived) {
+							entries.push({ ...item, archived: isArch || undefined });
+						}
+					}
 				}
 			} catch (error) {
 				if (options?.signal?.aborted || (error instanceof Error && error.name === 'AbortError')) {
@@ -559,16 +592,17 @@ export class SessionManager implements vscode.Disposable {
 
 	/** Query the same cached history as Recent Sessions, without opening a QuickPick. */
 	async browseSessions(
-		options: { cwd?: string; query: string; force?: boolean; loadMore?: boolean; signal: AbortSignal },
+		options: { cwd?: string; query: string; archived?: boolean; force?: boolean; loadMore?: boolean; signal: AbortSignal },
 		onUpdate: (state: HistoryBatchResult) => void,
 	): Promise<HistoryBatchResult> {
 		const { cwd, query, force, loadMore, signal } = options;
+		const archived = Boolean(options.archived);
 		const targets = [...new Set(this.actions.worktrees()
 			.filter(node => node.available && (!cwd || node.location === cwd)).map(node => node.location))];
 		const allowed = new Set(targets);
 		const batches = new Map<string, HistoryBatchResult>();
 		const snapshot = (): HistoryBatchResult => {
-			const allActive = this.activeSessions(cwd).filter(item => allowed.has(item.cwd));
+			const allActive = archived ? [] : this.activeSessions(cwd).filter(item => allowed.has(item.cwd));
 			const activeIds = new Set(allActive.map(item => item.id));
 			const errors: HistoryBatchResult['errors'] = {};
 			const history = [...batches.values()].flatMap(batch => {
@@ -594,7 +628,7 @@ export class SessionManager implements vscode.Disposable {
 		await Promise.all(targets.map(target => limiter.run(async () => {
 			if (signal.aborted) return;
 			const result = await this.listHistory(target, {
-				search: query, force, loadMoreCodex: loadMore, signal,
+				search: query, archived, force, loadMoreCodex: loadMore, signal,
 				onProgress: loadMore || force ? undefined : partial => update(target, partial),
 			});
 			if (loadMore || force) batches.set(target, result);
@@ -643,6 +677,9 @@ export class SessionManager implements vscode.Disposable {
 			return;
 		}
 		if (summary.state === 'history' && summary.nativeId && summary.agent !== 'freehand' && summary.agent !== 'terminal') {
+			if (summary.archived && this.actions.unarchiveSession) {
+				await this.actions.unarchiveSession(summary, { silent: true });
+			}
 			await this.resumeHistory(summary.agent, summary.cwd, summary.nativeId, target);
 		}
 	}
@@ -679,6 +716,7 @@ export class SessionManager implements vscode.Disposable {
 		title?: string;
 		includeActive?: boolean;
 		agents?: readonly ChatAgent[];
+		archived?: boolean;
 	}): Promise<void> {
 		const dockButton: vscode.QuickInputButton = {
 			iconPath: new vscode.ThemeIcon('layout-sidebar-right'),
@@ -688,9 +726,29 @@ export class SessionManager implements vscode.Disposable {
 			iconPath: new vscode.ThemeIcon('sparkle'),
 			tooltip: 'Generate Title with AI',
 		};
+		const archiveButton: vscode.QuickInputButton = {
+			iconPath: new vscode.ThemeIcon('archive'),
+			tooltip: 'Archive Session',
+		};
+		const unarchiveButton: vscode.QuickInputButton = {
+			iconPath: new vscode.ThemeIcon('inbox'),
+			tooltip: 'Unarchive Session',
+		};
+		const deleteButton: vscode.QuickInputButton = {
+			iconPath: new vscode.ThemeIcon('trash'),
+			tooltip: 'Delete Session',
+		};
 		const backfillButton: vscode.QuickInputButton = {
 			iconPath: new vscode.ThemeIcon('sparkle'),
 			tooltip: 'Generate Titles for Unnamed Codex History',
+		};
+		const showArchivedButton: vscode.QuickInputButton = {
+			iconPath: new vscode.ThemeIcon('archive'),
+			tooltip: 'Show Archived Sessions',
+		};
+		const showRegularButton: vscode.QuickInputButton = {
+			iconPath: new vscode.ThemeIcon('history'),
+			tooltip: 'Show Active & History Sessions',
 		};
 		const refreshButton: vscode.QuickInputButton = {
 			iconPath: new vscode.ThemeIcon('refresh'),
@@ -702,12 +760,25 @@ export class SessionManager implements vscode.Disposable {
 			| { kindType: 'retry'; agent: ChatAgent; cwds: string[] }
 		);
 
+		let showArchived = Boolean(options?.archived);
+		const baseTitle = options?.title ?? (options?.cwd ? `Sessions · ${this.worktreeLabel(options.cwd)}` : 'Search All Sessions');
 		const picker = vscode.window.createQuickPick<SearchPickItem>();
-		picker.title = options?.title ?? (options?.cwd ? `Sessions · ${this.worktreeLabel(options.cwd)}` : 'Search All Sessions');
-		picker.placeholder = 'Search by title, agent, or worktree…';
+		const syncPickerChrome = () => {
+			picker.title = showArchived ? `${baseTitle} (Archived)` : baseTitle;
+			picker.placeholder = showArchived
+				? 'Search archived sessions by title, agent, or worktree…'
+				: 'Search by title, agent, or worktree…';
+			const buttons: vscode.QuickInputButton[] = [];
+			if (!showArchived && this.actions.backfillCodexTitles) {
+				buttons.push(backfillButton);
+			}
+			buttons.push(showArchived ? showRegularButton : showArchivedButton);
+			buttons.push(refreshButton);
+			picker.buttons = buttons;
+		};
 		picker.matchOnDescription = true;
 		picker.matchOnDetail = true;
-		picker.buttons = this.actions.backfillCodexTitles ? [backfillButton, refreshButton] : [refreshButton];
+		syncPickerChrome();
 
 		const includeActive = options?.includeActive !== false;
 		const agents = options?.agents ?? CHAT_AGENTS;
@@ -733,11 +804,17 @@ export class SessionManager implements vscode.Disposable {
 			} else {
 				const time = relativeHistoryTime(summary.updatedAt);
 				if (time) statusParts.push(time);
+				if (summary.archived) statusParts.push('Archived');
 			}
+			const isChat = summary.agent !== 'terminal' && summary.agent !== 'freehand';
 			const canDock = summary.agent !== 'terminal';
-			const canName = Boolean(this.actions.generateTitle && summary.agent !== 'terminal' && summary.agent !== 'freehand');
+			const canName = Boolean(this.actions.generateTitle && isChat && !summary.archived);
+			const canManage = Boolean(isChat && summary.nativeId);
 			const buttons: vscode.QuickInputButton[] = [];
 			if (canName) buttons.push(nameButton);
+			if (canManage && summary.archived && this.actions.unarchiveSession) buttons.push(unarchiveButton);
+			if (canManage && !summary.archived && this.actions.archiveSession) buttons.push(archiveButton);
+			if (canManage && this.actions.deleteSession) buttons.push(deleteButton);
 			if (canDock) buttons.push(dockButton);
 			return {
 				kindType: 'session',
@@ -753,7 +830,7 @@ export class SessionManager implements vscode.Disposable {
 		const renderItems = (query: string) => {
 			if (closed) return;
 			const items: SearchPickItem[] = [];
-			const active = includeActive
+			const active = !showArchived && includeActive
 				? this.activeSessions(options?.cwd).filter(item => matchesSessionSearch(item, query))
 				: [];
 			if (active.length) {
@@ -774,7 +851,12 @@ export class SessionManager implements vscode.Disposable {
 			});
 
 			if (filteredHistory.length) {
-				items.push({ kindType: 'session', summary: filteredHistory[0], label: 'History', kind: vscode.QuickPickItemKind.Separator });
+				items.push({
+					kindType: 'session',
+					summary: filteredHistory[0],
+					label: showArchived ? 'Archived' : 'History',
+					kind: vscode.QuickPickItemKind.Separator,
+				});
 				for (const item of filteredHistory) {
 					items.push(toPickItem(item));
 				}
@@ -856,7 +938,12 @@ export class SessionManager implements vscode.Disposable {
 						if (closed || myRevision !== revision) return;
 						const entries: HistoryEntry[] = [];
 						for (const cwd of targetWorktrees) {
-							entries.push(...(grouped.get(cwd) ?? []));
+							for (const item of grouped.get(cwd) ?? []) {
+								const isArch = Boolean(item.archived) || this.archivedStore.isArchived('copilot', item.cwd ?? cwd, item.sessionId);
+								if (isArch === showArchived) {
+									entries.push({ ...item, archived: isArch || undefined });
+								}
+							}
 						}
 						addEntries(entries);
 					} catch (error) {
@@ -872,7 +959,7 @@ export class SessionManager implements vscode.Disposable {
 				if (queryAgents.includes('codex')) {
 					tasks.push((async () => {
 						try {
-							const page = await this.historyCache.getCodex(cwd, query, { force, signal });
+							const page = await this.historyCache.getCodex(cwd, query, { force, signal, archived: showArchived });
 							if (closed || myRevision !== revision) return;
 							addEntries(page.items);
 						} catch (error) {
@@ -888,7 +975,14 @@ export class SessionManager implements vscode.Disposable {
 						try {
 							const items = await this.historyCache.getAgy(cwd, { force, signal });
 							if (closed || myRevision !== revision) return;
-							addEntries(items);
+							const filtered: HistoryEntry[] = [];
+							for (const item of items) {
+								const isArch = this.archivedStore.isArchived('agy', item.cwd ?? cwd, item.sessionId);
+								if (isArch === showArchived) {
+									filtered.push({ ...item, archived: isArch || undefined });
+								}
+							}
+							addEntries(filtered);
 						} catch (error) {
 							if (!signal.aborted && myRevision === revision && !(error instanceof Error && error.name === 'AbortError')) {
 								failedAgents.set('agy', message(error));
@@ -908,6 +1002,7 @@ export class SessionManager implements vscode.Disposable {
 		};
 
 		let shouldBackfill = false;
+		let pendingMutation: { kind: 'archive' | 'unarchive' | 'delete'; summary: SessionSummary } | undefined;
 		const chosen = await new Promise<{ item: SearchPickItem; sidebar: boolean } | undefined>(resolve => {
 			let settled = false;
 			const finish = (value?: { item: SearchPickItem; sidebar: boolean }) => {
@@ -920,6 +1015,10 @@ export class SessionManager implements vscode.Disposable {
 				if (button === refreshButton) {
 					this.invalidateHistory(options?.cwd);
 					runQuery(picker.value, true);
+				} else if (button === showArchivedButton || button === showRegularButton) {
+					showArchived = !showArchived;
+					syncPickerChrome();
+					runQuery(picker.value);
 				} else if (button === backfillButton && this.actions.backfillCodexTitles) {
 					shouldBackfill = true;
 					finish(undefined);
@@ -942,8 +1041,8 @@ export class SessionManager implements vscode.Disposable {
 			});
 			picker.onDidTriggerItemButton(event => {
 				if (event.item.kindType !== 'session') return;
+				const targetSummary = event.item.summary;
 				if (event.button === nameButton && this.actions.generateTitle) {
-					const targetSummary = event.item.summary;
 					picker.busy = true;
 					void this.actions.generateTitle(targetSummary).then(title => {
 						if (title && !closed) {
@@ -960,6 +1059,46 @@ export class SessionManager implements vscode.Disposable {
 					});
 					return;
 				}
+				if (event.button === archiveButton && this.actions.archiveSession) {
+					if (targetSummary.working || targetSummary.waitingApproval) {
+						pendingMutation = { kind: 'archive', summary: targetSummary };
+						finish(undefined);
+						return;
+					}
+					picker.busy = true;
+					void this.actions.archiveSession(targetSummary).then(ok => {
+						if (ok && !closed) {
+							historyItems = historyItems.filter(item => item.id !== targetSummary.id);
+							renderItems(picker.value);
+						}
+					}).catch(error => {
+						this.log.error(message(error));
+						void vscode.window.showErrorMessage(`Could not archive session: ${message(error)}`);
+					}).finally(() => {
+						if (!closed) picker.busy = false;
+					});
+					return;
+				}
+				if (event.button === unarchiveButton && this.actions.unarchiveSession) {
+					picker.busy = true;
+					void this.actions.unarchiveSession(targetSummary).then(ok => {
+						if (ok && !closed) {
+							historyItems = historyItems.filter(item => item.id !== targetSummary.id);
+							renderItems(picker.value);
+						}
+					}).catch(error => {
+						this.log.error(message(error));
+						void vscode.window.showErrorMessage(`Could not unarchive session: ${message(error)}`);
+					}).finally(() => {
+						if (!closed) picker.busy = false;
+					});
+					return;
+				}
+				if (event.button === deleteButton && this.actions.deleteSession) {
+					pendingMutation = { kind: 'delete', summary: targetSummary };
+					finish(undefined);
+					return;
+				}
 				finish({ item: event.item, sidebar: true });
 			});
 			picker.onDidHide(() => finish(undefined));
@@ -972,6 +1111,14 @@ export class SessionManager implements vscode.Disposable {
 		controller?.abort();
 		picker.dispose();
 
+		if (pendingMutation) {
+			if (pendingMutation.kind === 'archive' && this.actions.archiveSession) {
+				await this.actions.archiveSession(pendingMutation.summary);
+			} else if (pendingMutation.kind === 'delete' && this.actions.deleteSession) {
+				await this.actions.deleteSession(pendingMutation.summary);
+			}
+			return;
+		}
 		if (shouldBackfill && this.actions.backfillCodexTitles) {
 			await this.actions.backfillCodexTitles(options?.cwd);
 			return;
